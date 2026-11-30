@@ -1,9 +1,13 @@
-import Alpine from 'alpinejs';
+// Livewire ships its own Alpine. Using that copy (instead of the alpinejs package) keeps a single
+// instance on the page; the layouts provide @livewireStyles and @livewireScriptConfig.
+import { Alpine, Livewire } from '../../vendor/livewire/livewire/dist/livewire.esm';
 import agentChat from './agent-chat';
+import highlight from './code-highlight';
 
 window.Alpine = Alpine;
 Alpine.data('agentChat', agentChat);
-Alpine.start();
+Alpine.directive('highlight', highlight);
+Livewire.start();
 
 const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 

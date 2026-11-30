@@ -13,6 +13,7 @@
     $initials = collect(preg_split('/\s+/', $displayName))->filter()->take(2)->map(fn ($p) => mb_strtoupper(mb_substr($p, 0, 1)))->implode('');
     $links = [
         ['label' => 'Agent', 'href' => route('chat.index'), 'active' => request()->routeIs('chat.*')],
+        ['label' => 'Workspace', 'href' => route('workspace'), 'active' => request()->routeIs('workspace')],
         ['label' => 'Investigations', 'href' => route('investigations.index'), 'active' => $onWorkspace],
     ];
 @endphp
@@ -30,7 +31,7 @@
     <div class="statusbar-inner">
         <span class="statusbar-scope"><span>{{ $environment ?? 'SIGNED LAB SCOPE' }}</span></span>
         <span class="statusbar-crumb">{{ $section ?? 'Workspace' }} / <b id="breadcrumb">{{ $breadcrumb ?? 'Overview' }}</b></span>
-        <span class="statusbar-model" title="Language model used by the agent">MODEL {{ config('agent.llm.model') }}</span>
+        <span class="statusbar-model" title="Language model used by the agent">MODEL {{ $model ?? config('agent.llm.model') }}</span>
         <span class="statusbar-agent"><i class="agent-dot" aria-hidden="true"></i><span id="agent-status">AGENT IDLE</span></span>
     </div>
 </div>
@@ -106,5 +107,6 @@
     @endif
 </div>
 {{ $scripts ?? '' }}
+@livewireScriptConfig
 </body>
 </html>

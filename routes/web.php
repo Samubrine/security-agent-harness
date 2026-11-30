@@ -3,6 +3,7 @@
 use App\Http\Controllers\ChatSessionController;
 use App\Http\Controllers\InvestigationController;
 use App\Http\Controllers\ProfileController;
+use App\Livewire\Workspace;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/', function () {
@@ -20,6 +21,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('/chat/{id}', [ChatSessionController::class, 'show'])->name('chat.show');
     Route::post('/chat/{id}/message', [ChatSessionController::class, 'sendMessage'])->name('chat.message');
     Route::post('/chat/{id}/messages/{message}/resolve', [ChatSessionController::class, 'resolveAction'])->name('chat.resolve');
+
+    // Pertemuan 12: Secure & Reactive AI Chat Hub (Livewire)
+    Route::get('/workspace', Workspace::class)->name('workspace');
 
     // Investigation workspace (the harness dashboard) and its JSON records
     Route::get('/investigations', [InvestigationController::class, 'index'])->name('investigations.index');
