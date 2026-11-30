@@ -64,11 +64,44 @@ Batas keamanan: model hanya memilih **alat** dan **alias target** (`lab-web-01`,
 
 ## 💬 Secure LLM Chat API Hub & Reactive Chat Hub (Tugas Pertemuan 11 dan 12 - PBKK)
 
-Dua antarmuka di atas satu layanan chat (`app/Services/Chat/ChatService.php`): REST API berproteksi Sanctum (Pertemuan 11) dan halaman Livewire `/workspace` (Pertemuan 12). Agen dengan alat di `/chat` tidak berubah.
+Dua antarmuka di atas satu layanan chat (`app/Services/Chat/ChatService.php`): REST API berproteksi Sanctum (Pertemuan 11) dan halaman Livewire `/workspace` (Pertemuan 12). Keduanya memakai tabel yang sudah ada (`users`, `chat_sessions`, `chat_messages`), tanpa skema chat paralel. Agen dengan alat di `/chat` tetap berjalan seperti sebelumnya.
+
+### Pertemuan 11: Secure LLM Chat API Hub
+
+| Ketentuan | Implementasi | Lokasi |
+|---|---|---|
+| Laravel Sanctum dan login token | `POST /api/login` mengembalikan token *plain text* untuk kredensial yang benar; database hanya menyimpan hash-nya | `app/Http/Controllers/Api/AuthTokenController.php` |
+| Endpoint terproteksi | `POST /api/chat-ai` berada di grup middleware `auth:sanctum` | `routes/api.php` |
+| Form Request | `prompt` wajib, string, maksimal 1000 karakter | `app/Http/Requests/Api/ChatAiRequest.php` |
+| LLM lewat Laravel HTTP Client | Ollama lokal `/api/chat`, model dari `.env`, timeout 30 detik | `app/Services/Llm/LlmGateway.php`, `config/llm.php` |
+| Penanganan galat | Kegagalan LLM ditangkap dan dijawab pesan ramah (503), aplikasi tidak *crash* | `app/Http/Controllers/Api/ChatAiController.php` |
+| Penyimpanan riwayat | Pengguna (lewat `chat_sessions.user_id`), prompt, jawaban, `model_used`, dan `token_count` | `app/Services/Chat/ChatService.php` |
+| Migrasi | Kolom *nullable* `chat_messages.model_used` | `database/migrations/2026_11_30_130000_add_model_used_to_chat_messages_table.php` |
+| API Resource | `{"status":"success","data":{session_id, model_used, prompt, ai_response, timestamp}}` | `app/Http/Resources/ChatAiResource.php` |
+| **A+** Streaming SSE | `POST /api/chat-ai/stream` (`response()->stream`, `text/event-stream`, `ob_flush()`/`flush()`) | `ChatAiController::stream` |
+| **A+** System prompt AEGIS | Peran agen investigasi keamanan, disimpan di konfigurasi, bukan di controller | `config/llm.php` |
+| **A+** Fallback otomatis | Ke Senopati AI ITS jika Ollama gagal, maksimal 3 kali ulang, tiap kegagalan dicatat `Log::warning` | `LlmGateway` |
+| Feature test | 401 tanpa token, 422 untuk prompt kosong dan >1000, jalur sukses dengan `Http::fake()`, fallback, baris tersimpan | `tests/Feature/ChatApiTest.php` |
+
+### Pertemuan 12: Secure & Reactive AI Chat Hub (Livewire)
+
+| Ketentuan | Implementasi | Lokasi |
+|---|---|---|
+| Livewire 3 dan halaman terproteksi | `/workspace` memakai autentikasi Breeze; tamu dialihkan ke login | `routes/web.php` |
+| Minimal 2 komponen yang berkomunikasi lewat event | `ChatSidebar`, `ChatBox`, `CodePanel` dengan `dispatch` dan `#[On]`, dibungkus `Workspace` | `app/Livewire/` |
+| Data per pengguna | `whereBelongsTo(auth()->user())`; sesi orang lain = 404; ID sesi `#[Locked]` | `app/Livewire/Concerns/OwnsChatSessions.php` |
+| Proteksi saat memuat | Tombol kirim `wire:loading.attr="disabled"` dengan spinner; kirim ganda juga ditolak di server (*cache lock*); input dikosongkan setelah terkirim | `chat-box.blade.php`, `ChatService` |
+| Penyimpanan fisik | Prompt lalu jawaban disimpan berurutan (`role`, `content`, `sequence_number`, `token_count`) dalam transaksi; riwayat bertahan setelah *refresh* | `ChatService`, `ChatMessage` |
+| Validasi live | `wire:model.live`, hook `updatedPrompt()`, penghitung sisa karakter (maks. 1000) berwarna merah jika lewat | `ChatBox` |
+| UI split panel | Kiri (sekitar 4 kolom): sidebar dan obrolan; kanan (sekitar 8 kolom): panel kode monospace; gelembung pengguna dan asisten kontras; responsif | `resources/css/chat-hub.css` |
+| **A+** Code Visualizer | Blok ```` ```bahasa ```` dari jawaban ditampilkan di `<pre>`, di-escape, disorot highlight.js | `app/Support/CodeBlocks.php`, `CodePanel` |
+| **A+** Animasi mengetik | Jawaban mengalir lewat `wire:stream` | `ChatBox::send` |
+| Keamanan keluaran | Tidak ada `{!! !!}` untuk teks AI; prompt maupun kode dari model tidak pernah dieksekusi | `resources/views/livewire/` |
+| Tanpa kueri berat di Blade | *Eager loading* `with()` dan `withCount()` | `ChatBox`, `ChatSidebar` |
 
 ### Instalasi lokal
 
-Prasyarat: PHP 8.3+, Composer, Node.js, dan [Ollama](https://ollama.com).
+Prasyarat: PHP 8.3+, Composer, Node.js, dan [Ollama](https://ollama.com). Jalankan semua perintah dari folder proyek (folder yang berisi `artisan`).
 
 ```bash
 composer install
@@ -94,7 +127,7 @@ Variabel `.env` (semua punya nilai bawaan kecuali kunci):
 | `SENOPATI_API_KEY` | kosong | Wajib untuk fallback. Sengaja terpisah dari `LLM_API_KEY` |
 | `SENOPATI_MODEL` | `qwen3:14b` | Model di gateway |
 
-> Laptop tanpa GPU bisa butuh lebih dari 30 detik untuk model besar. Pilih model kecil (mis. `qwen2.5:3b-instruct`).
+> Laptop tanpa GPU bisa butuh lebih dari 30 detik untuk model besar. Pilih model kecil (mis. `qwen2.5:3b-instruct`) dan panaskan sebelum demo: `ollama run qwen2.5:3b-instruct "hi"`. Jika alamat gateway kelompok berbeda dari bawaan, isi `SENOPATI_BASE_URL`.
 
 ### REST API
 
@@ -166,6 +199,22 @@ sequenceDiagram
 | `CodePanel` | **Code Visualizer**: blok kode berpagar dari jawaban, disorot highlight.js |
 
 Keamanan: semua kueri dibatasi ke pengguna yang login (sesi orang lain = 404), ID sesi `#[Locked]`, kunci cache mencegah kirim ganda, keluaran model selalu di-escape (termasuk potongan `wire:stream`), dan kode dari model hanya ditampilkan, tidak pernah dijalankan.
+
+### Cara menguji
+
+```bash
+php artisan test --filter="ChatApiTest|ChatHubLivewireTest|CodeBlocksTest"   # 42 test untuk kedua tugas
+php artisan test                                                             # seluruh test
+```
+
+Alur demo: login → **New chat** → kirim prompt → tombol terkunci dan spinner tampil → jawaban mengalir dan tersimpan → *refresh*, riwayat tetap ada. Untuk mencoba fallback, matikan Ollama lalu kirim prompt; peringatannya tercatat di `storage/logs/laravel.log`.
+
+### Keterbatasan
+
+- Jawaban dari Senopati (fallback) tidak di-stream; teksnya muncul sekaligus.
+- Gelembung obrolan menampilkan teks apa adanya, termasuk tanda pagar kode; versi yang disorot ada di Code Visualizer.
+- Chat hub tidak menjalankan alat atau pemindaian; untuk itu gunakan agen di `/chat`.
+- Tantangan `wire:poll` tidak diimplementasikan di chat hub (dipilih dua tantangan lain).
 
 ### Tangkapan layar
 
