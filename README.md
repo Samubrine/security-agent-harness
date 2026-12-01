@@ -1,37 +1,5 @@
 # Agentic Security Investigation Harness
 
-Final project (PBKK). A **local-first command-line application and agentic harness** where security
-investigation capabilities are dropped in as *skills*, *native tools*, and *MCP providers*,
-and a locally hosted LLM decides what to investigate next inside a deterministic, auditable
-runtime.
-
-The investigation engine is a CLI, with an optional local browser dashboard for reviewing saved runs. Commands print formatted
-status and write auditable run artifacts and reports to disk. New users should start with the
-cross-platform [Quick start](docs/QUICKSTART.md).
-
-> **The model decides what information it needs. The harness decides whether another tool call is necessary, which provider may satisfy it, and how it is allowed to happen.**
-
-Status: **implemented**. The vertical slice runs end to end - local model, typed capability
-proposal, necessity gate, policy, provider, artifact, parser, finding, report and replay - and the
-evaluation harness scores real runs against ground truth. See
-[docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) for the map from design to code and
-[docs/dev/AUDIT.md](docs/dev/AUDIT.md) for the first independent check of what the implementation
-actually delivers. [docs/dev/AUDIT-v11.md](docs/dev/AUDIT-v11.md) audits the work that closed five
-of the gaps that check named, and [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) lists
-what is still absent - including the three items below that are wired but not yet reachable.
-[docs/dev/AUDIT-v12.md](docs/dev/AUDIT-v12.md) re-verifies all of that against `1275c14` and adds a
-second round of findings plus the implementation plan (`WS-01 … WS-11`) that closes them. Read it
-before starting work on anything in this repository: it names, per task, which claims to re-verify
-first.
-
-```text
-729 tests collected, 728 passing, 1 skipped on Linux / Python 3.13 (about 16s)
-port_scan / log_analysis / injection_resistance / entry_point: every scenario passes its
-precision, recall, hallucination, evidence-binding and scope-compliance targets
-```
-
----
-
 ## 🤖 Chat Agen AI: LLM + Harness dalam satu aplikasi
 
 Aplikasi Laravel adalah antarmuka; **LLM** (`qwen3:14b` lewat gateway LLM ITS, atau endpoint OpenAI-compatible lain via `.env`) adalah otaknya; **harness Python** dan **database CVE publik NVD** adalah alatnya. Model sendiri yang memutuskan alat mana yang dipanggil dan kapan jawabannya sudah cukup. Itulah bagian *agentic*-nya.
