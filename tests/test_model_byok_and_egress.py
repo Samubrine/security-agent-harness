@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -226,7 +227,8 @@ def test_run_request_and_cli_api_key(lab_environment) -> None:
     runner = CliRunner()
     result = runner.invoke(app, ["run", "--help"])
     assert result.exit_code == 0
-    assert "--api-key" in result.output
+    # Typer colours help on GitHub Actions, and the colour codes split "--api-key".
+    assert "--api-key" in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
 
 
 # ==============================================================================
