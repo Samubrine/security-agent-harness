@@ -1,8 +1,5 @@
 <x-app-layout>
     <x-slot name="title">Investigations</x-slot>
-    <x-slot name="section">Workspace</x-slot>
-    <x-slot name="breadcrumb">Overview</x-slot>
-    <x-slot name="environment">RECORDED INVESTIGATIONS</x-slot>
 
     <div id="workspace"
          data-runs-url="{{ route('investigations.runs') }}"

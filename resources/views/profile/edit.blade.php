@@ -1,7 +1,5 @@
 <x-app-layout>
     <x-slot name="title">Profile</x-slot>
-    <x-slot name="section">Account</x-slot>
-    <x-slot name="breadcrumb">Profile</x-slot>
 
     <div class="page-heading">
         <div>

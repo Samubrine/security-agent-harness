@@ -1,74 +1,89 @@
 @php
-    $modeLabels = [
-        'autonomous_investigation' => 'Autonomous investigation',
-        'guided_secops_copilot' => 'Guided copilot',
-        'strict_compliance_audit' => 'Compliance audit',
-        'triage_and_containment' => 'Triage & containment',
-    ];
+    $md = fn ($text) => \Illuminate\Support\Str::markdown((string) $text, ['html_input' => 'escape', 'allow_unsafe_links' => false]);
+    $messages = $chatSession->chatMessages;
+    $lastId = $messages->last()?->id;
 @endphp
 <x-app-layout>
-    <x-slot name="title">{{ $chatSession->title }} · Livewire Workspace</x-slot>
-    <x-slot name="section">Livewire Agent</x-slot>
-    <x-slot name="breadcrumb">{{ \Illuminate\Support\Str::limit($chatSession->title, 40) }}</x-slot>
+    <x-slot name="title">{{ $chatSession->title }}</x-slot>
+    <x-slot name="chatShell">1</x-slot>
 
-    <div class="page-heading">
-        <div>
-            <p class="eyebrow">CPMK-3 · Pertemuan 12</p>
-            <h1>Reactive Agentic AI Workspace</h1>
-            <p class="subtitle" style="font-size:14px;color:var(--text-muted)">
-                Split-Panel IDE Interface (Livewire 4 + Event Bus + Real-Time wire:poll)
-            </p>
-        </div>
-        <div class="actions">
-            <a class="button" href="{{ route('chat.index') }}">Conversations Overview</a>
-            <a class="button" href="{{ route('investigations.index') }}">Investigation Workspace</a>
+    <div class="chat-shell" x-data="chatShell" :class="{ 'sidebar-closed': !open, 'is-ready': ready }">
+        @include('chat.partials.sidebar', ['activeId' => $chatSession->id])
+
+        <div class="chat-pane" x-data="agentChat">
+            @include('chat.partials.pane-bar')
+
+            <section class="chat-scroll" aria-label="Conversation">
+                <div class="thread">
+                <div class="conversation">
+                        @forelse ($messages as $msg)
+                            @if ($msg->role === 'system')
+                                <div class="msg-system" @if($msg->id === $lastId) id="latest" @endif>{{ $msg->content }}</div>
+                            @elseif ($msg->role === 'user')
+                                <div class="msg-user" @if($msg->id === $lastId) id="latest" @endif>
+                                    <div class="msg-meta">{{ preg_replace('/\s*\(.*\)/', '', $chatSession->user->name ?? 'Operator') }} · {{ $msg->created_at->format('H:i') }}</div>
+                                    <div class="msg-text">{{ $msg->content }}</div>
+                                </div>
+                            @else
+                                <article class="msg-agent" @if($msg->id === $lastId) id="latest" tabindex="-1" @endif aria-label="Agent answer">
+                                    <div class="msg-meta">
+                                        <strong>AEGIS</strong>
+                                        <span>{{ $msg->created_at->format('H:i') }}</span>
+                                        <span class="badge">{{ number_format($msg->token_count) }} tokens</span>
+                                        @if ($msg->toolExecutionLogs->isNotEmpty())<span class="badge">{{ $msg->toolExecutionLogs->count() }} tool {{ \Illuminate\Support\Str::plural('call', $msg->toolExecutionLogs->count()) }}</span>@endif
+                                    </div>
+
+                                    @if ($msg->toolExecutionLogs->isNotEmpty())
+                                        <div class="steps">
+                                            <div class="steps-title"><span>What the agent did</span><span>tool_execution_logs</span></div>
+                                            @foreach ($msg->toolExecutionLogs->sortBy('id') as $toolLog)
+                                                @include('chat.partials.tool-log', ['toolLog' => $toolLog])
+                                            @endforeach
+                                        </div>
+                                    @endif
+
+                                    @if ($msg->reasoning)
+                                        <details class="reasoning">
+                                            <summary>Show reasoning</summary>
+                                            <div class="rendered-report">{!! $md($msg->reasoning) !!}</div>
+                                        </details>
+                                    @endif
+
+                                    <div class="rendered-report">{!! $md($msg->content) !!}</div>
+
+                                    @include('chat.partials.fact-check', ['check' => $msg->claim_check])
+                                    @if (is_array($msg->pending_action))
+                                        @include('chat.partials.pending-action', ['action' => $msg->pending_action, 'message' => $msg, 'isLatest' => $msg->id === $lastId])
+                                    @endif
+                                </article>
+                            @endif
+                        @empty
+                            <div class="empty" x-show="!pending">
+                                <span class="empty-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span>
+                                <strong>Ask your first question</strong>
+                                <p>Pick a suggestion, or describe what you want checked in your own words.</p>
+                                <div class="chips" aria-label="Suggested questions">
+                                    @foreach ([
+                                        'Is lab-web-01 safe? Check it and explain the most serious risks.',
+                                        'Was Tomcat on lab-web-01 really patched? Check against the asset inventory.',
+                                        'Scan the web server.',
+                                        'Analyse lab-logs. Did someone break in?',
+                                    ] as $prompt)
+                                        <button type="button" class="button small" @click="$refs.input.value = @js($prompt); invalid = false; $refs.input.focus()">{{ $prompt }}</button>
+                                    @endforeach
+                                </div>
+                            </div>
+                        @endforelse
+                    @include('chat.partials.live-turn')
+                </div>
+                </div>
+            </section>
+
+            <section class="composer" aria-label="Message the agent">
+                <div class="composer-inner">
+                    @include('chat.partials.composer-form', ['action' => route('chat.message', $chatSession->id), 'withMode' => false])
+                </div>
+            </section>
         </div>
     </div>
-
-    {{-- 3-Column Split Panel Agentic AI Workspace (Pertemuan 12 & Challenges 1, 2, 3) --}}
-    <div class="agentic-workspace-layout mb-6">
-        {{-- Komponen 1: ChatSidebar (wire:dispatch & #[On('message-sent')]) --}}
-        <livewire:chat-sidebar :initialSessionId="$chatSession->id" />
-
-        {{-- Komponen 2: ChatBox (wire:model, wire:loading, typewriter effect, MySQL storage) --}}
-        <livewire:chat-box :initialSessionId="$chatSession->id" />
-
-        {{-- Komponen 3: CodeVisualizer (Split-panel syntax highlighter & wire:poll.2s) --}}
-        <livewire:code-visualizer :initialSessionId="$chatSession->id" />
-    </div>
-
-    {{-- Week 9 CPMK-2: Eager Loading vs N+1 Benchmark Inspector --}}
-    <details class="panel inspector acc" @if($mode === 'lazy') open @endif>
-        <summary>
-            <span>Query Inspector · Pertemuan 9 & 12 Optimization</span>
-            <span class="hint" style="font-weight:400">{{ $queryCount }} queries · {{ $executionTimeMs }} ms</span>
-        </summary>
-        <div class="inspector-body">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-                <div>
-                    <span class="badge">{{ $mode === 'optimized' ? 'Tantangan 2: Teroptimasi' : 'Mode N+1 Unoptimized' }}</span>
-                    <p class="hint" style="margin-top:8px">{{ $mode === 'optimized' ? 'Nested Eager Loading Terbukti Bebas N+1 Query' : 'Demonstrasi Masalah N+1 Query (Lazy Loading)' }}:
-                        @if ($mode === 'optimized')
-                            <code>ChatSession::with(['user', 'chatMessages.toolExecutionLogs.loggable'])</code>
-                        @else
-                            relations are loaded one by one inside the loop, without <code>with()</code>.
-                        @endif
-                    </p>
-                </div>
-                <div class="segmented">
-                    <a class="{{ $mode === 'optimized' ? 'on' : '' }}" href="{{ route('chat.show', ['id' => $chatSession->id, 'mode' => 'optimized']) }}">Eager loading</a>
-                    <a class="{{ $mode === 'lazy' ? 'on' : '' }}" href="{{ route('chat.show', ['id' => $chatSession->id, 'mode' => 'lazy']) }}">Lazy loading (N+1)</a>
-                </div>
-            </div>
-            <div class="stats">
-                <section class="stat"><div class="stat-label">SQL queries</div><div class="stat-number {{ $mode === 'lazy' ? 'critical-text' : 'ok-text' }}">{{ $queryCount }}</div></section>
-                <section class="stat"><div class="stat-label">Query time</div><div class="stat-number">{{ $executionTimeMs }}<small style="font-size:12px"> ms</small></div></section>
-                <section class="stat"><div class="stat-label">N+1 status</div><div class="stat-number" style="font-size:16px;margin-top:20px">{{ $mode === 'optimized' ? '✓ Bebas N+1 (Pass)' : '✗ Terdeteksi N+1' }}</div></section>
-                <section class="stat"><div class="stat-label">Total Messages</div><div class="stat-number">{{ $chatSession->chatMessages->count() }}</div></section>
-            </div>
-            @foreach ($queries as $index => $q)
-                <div class="query"><span>#{{ $index + 1 }} · {{ $q['time'] }} ms</span>{{ $q['query'] }}@if(! empty($q['bindings'])) <span>bindings: [{{ implode(', ', array_map(fn ($b) => is_numeric($b) ? $b : "'".$b."'", $q['bindings'])) }}]</span>@endif</div>
-            @endforeach
-        </div>
-    </details>
 </x-app-layout>

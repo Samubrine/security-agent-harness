@@ -40,8 +40,20 @@ Homestead.json
 Homestead.yaml
 npm-debug.log
 yarn-error.log
+/auth.json
+/storage/pail
+.phpactor.json
+
+# Editors, OS and local tool scratch
+/.idea
+/.vscode
+/.fleet
+/.nova
+/.zed
+.DS_Store
+Thumbs.db
+desktop.ini
+.superpowers/
 
 # Instruction and configuration files
 AGENTS.md
-
-
