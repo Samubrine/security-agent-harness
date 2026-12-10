@@ -10,7 +10,6 @@ use App\Models\ChatSession;
 use App\Models\ToolExecutionLog;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
 use Symfony\Component\HttpFoundation\Response;
@@ -21,100 +20,48 @@ class ChatSessionController extends Controller
     /**
      * The operator's conversations, plus what the agent has done across them.
      */
-    public function index(Request $request, RunArchive $archive): View
+    /** A new, empty chat: the greeting with the message box in the middle. */
+    public function index(Request $request): View
     {
-        $chatSessions = $request->user()->chatSessions()
-            ->withCount(['chatMessages'])
-            ->latest('updated_at')
-            ->paginate(12);
-
-        $ownLogs = ToolExecutionLog::whereHas('chatMessage.chatSession', fn ($q) => $q->whereBelongsTo($request->user()));
-        $toolCalls = (clone $ownLogs)->count();
-
-        // Polymorphic breakdown: which kind of agent/knowledge source handled the calls.
-        $byOwner = (clone $ownLogs)
-            ->selectRaw('loggable_type, count(*) as total')
-            ->groupBy('loggable_type')
-            ->pluck('total', 'loggable_type');
-
-        $investigations = count($archive->records());
-
-        return view('chat.index', compact('chatSessions', 'toolCalls', 'byOwner', 'investigations'));
+        return view('chat.index', ['sidebarSessions' => $this->sidebarSessions($request)]);
     }
 
-    /**
-     * Display the specified chat session with nested Eager Loading optimization.
-     *
-     * Challenge 2: Optimasi Kueri Riwayat Obrolan
-     * Allows comparing Optimized Eager Loading vs Unoptimized Lazy Loading (N+1 query problem).
-     */
     public function show(Request $request, int $id): View
     {
-        $mode = $request->query('mode', 'optimized');
+        // Nested eager loading keeps the page at a constant number of queries however long the thread.
+        $chatSession = ChatSession::with([
+            'user',
+            'chatMessages' => function ($query) {
+                $query->orderBy('sequence_number', 'asc')->orderBy('created_at', 'asc');
+            },
+            'chatMessages.toolExecutionLogs.loggable',
+            'chatMessages.toolExecutionLogs.evidenceArtifacts',
+        ])->whereBelongsTo($request->user())->findOrFail($id);
 
-        DB::enableQueryLog();
-        DB::flushQueryLog();
-        $startTime = microtime(true);
-
-        if ($mode === 'lazy') {
-            // UNOPTIMIZED QUERY: Intentionally demonstrates the N+1 Query Problem
-            $chatSession = $this->ownedSession($request, $id);
-
-            // Iterating over relations causes N+1 SQL queries to be executed on the fly
-            foreach ($chatSession->chatMessages as $message) {
-                foreach ($message->toolExecutionLogs as $toolLog) {
-                    $agent = $toolLog->loggable;
-                    $agentName = $agent?->name;
-                }
-            }
-        } else {
-            // OPTIMIZED QUERY: Nested Eager Loading with() bertingkat
-            // Solves the N+1 problem completely in a constant, minimal number of SQL queries.
-            $chatSession = ChatSession::with([
-                'user',
-                'chatMessages' => function ($query) {
-                    $query->orderBy('sequence_number', 'asc')->orderBy('created_at', 'asc');
-                },
-                'chatMessages.toolExecutionLogs.loggable',
-                'chatMessages.toolExecutionLogs.evidenceArtifacts',
-            ])->whereBelongsTo($request->user())->findOrFail($id);
-        }
-
-        $executionTimeMs = round((microtime(true) - $startTime) * 1000, 2);
-        $queries = DB::getQueryLog();
-        $queryCount = count($queries);
-
-        return view('chat.show', compact('chatSession', 'queries', 'queryCount', 'executionTimeMs', 'mode'));
+        return view('chat.show', [
+            'chatSession' => $chatSession,
+            'sidebarSessions' => $this->sidebarSessions($request),
+        ]);
     }
 
-    /**
-     * Create a new chat session.
-     */
-    public function store(Request $request): RedirectResponse
+    /** The first message of a new chat creates it, named after that message, and runs the agent. */
+    public function store(Request $request, AgentRunner $agent): Response
     {
         $validated = $request->validate([
-            'title' => 'required|string|max:255',
-            'agent_mode' => 'required|string|in:autonomous_investigation,guided_secops_copilot,strict_compliance_audit,triage_and_containment',
+            'content' => 'required|string|min:2|max:4000',
+            'agent_mode' => 'required|string|in:'.implode(',', array_keys(ChatSession::MODES)),
         ]);
 
         $session = ChatSession::create([
             'user_id' => $request->user()->id,
-            'title' => $validated['title'],
+            'title' => Str::limit(Str::squish($validated['content']), 57),
             'session_uuid' => (string) Str::uuid(),
             'status' => 'active',
             'agent_mode' => $validated['agent_mode'],
         ]);
+        $this->addUserMessage($session, $validated['content']);
 
-        // Add initial system message
-        ChatMessage::create([
-            'chat_session_id' => $session->id,
-            'role' => 'system',
-            'content' => "Agentic AI session initialized in [{$validated['agent_mode']}] mode. Ready for security investigations.",
-            'token_count' => 0,
-            'sequence_number' => 1,
-        ]);
-
-        return redirect()->route('chat.show', $session->id);
+        return $this->answer($request, $session, $agent);
     }
 
     /**
@@ -174,6 +121,12 @@ class ChatSessionController extends Controller
         return $this->answer($request, $session, $agent);
     }
 
+    /** The signed-in user's chats for the sidebar, most recently used first. */
+    private function sidebarSessions(Request $request)
+    {
+        return $request->user()->chatSessions()->latest('updated_at')->limit(100)->get(['id', 'title', 'agent_mode', 'updated_at']);
+    }
+
     private function addUserMessage(ChatSession $session, string $content): void
     {
         ChatMessage::create([
@@ -217,7 +170,8 @@ class ChatSessionController extends Controller
                     flush();
                 }
             };
-            $send(['type' => 'started']);
+            // Where to send a retry: a new chat already exists once the stream starts.
+            $send(['type' => 'started', 'message_url' => route('chat.message', $session->id)]);
             try {
                 $reply = $agent->respond($session, $send);
                 $session->touch();

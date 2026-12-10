@@ -12,9 +12,8 @@
     $displayName = trim(preg_replace('/\s*\(.*\)/', '', $user->name));
     $initials = collect(preg_split('/\s+/', $displayName))->filter()->take(2)->map(fn ($p) => mb_strtoupper(mb_substr($p, 0, 1)))->implode('');
     $links = [
-        ['label' => 'Agent Workspace', 'href' => route('chat.index'), 'active' => request()->routeIs('chat.*')],
+        ['label' => 'Agent', 'href' => route('chat.index'), 'active' => request()->routeIs('chat.*')],
         ['label' => 'Investigations', 'href' => route('investigations.index'), 'active' => $onWorkspace],
-        ['label' => 'Demo Soal 1: Cari Mahasiswa', 'href' => route('mahasiswa.index'), 'active' => request()->routeIs('mahasiswa.*')],
     ];
 @endphp
 <!DOCTYPE html>
@@ -22,20 +21,10 @@
 <head>
     @include('layouts.partials.head', ['title' => $title ?? ''])
     {{ $head ?? '' }}
-    @livewireStyles
 </head>
-<body class="has-nav">
+<body class="has-nav{{ isset($chatShell) ? ' chat-page' : '' }}">
 @include('layouts.partials.icons')
 <a class="skip-link" href="#main">Skip to content</a>
-
-<div class="statusbar" role="status">
-    <div class="statusbar-inner">
-        <span class="statusbar-scope"><span>{{ $environment ?? 'SIGNED LAB SCOPE' }}</span></span>
-        <span class="statusbar-crumb">{{ $section ?? 'Workspace' }} / <b id="breadcrumb">{{ $breadcrumb ?? 'Overview' }}</b></span>
-        <span class="statusbar-model" title="Language model used by the agent">MODEL {{ config('agent.llm.model') }}</span>
-        <span class="statusbar-agent"><i class="agent-dot" aria-hidden="true"></i><span id="agent-status">AGENT IDLE</span></span>
-    </div>
-</div>
 
 <header class="topnav" x-data="{ menu: false }" @keydown.escape.window="if (menu) { menu = false; $refs.menuButton.focus() }">
     <div class="topnav-inner">
@@ -51,6 +40,11 @@
         </nav>
 
         <div class="topnav-actions">
+            <span class="agent-pill" title="Language model the agent uses">
+                <i class="agent-dot" aria-hidden="true"></i>
+                <span class="agent-model">{{ config('agent.llm.model') }}</span>
+                <span class="sr-only" id="agent-status" role="status">Agent idle</span>
+            </span>
             <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme" title="Switch theme">
                 <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
                 <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
@@ -76,6 +70,10 @@
     </div>
 </header>
 
+@isset($chatShell)
+    {{-- Chat pages fill the screen under the nav: chat list on the left, the chat on the right. --}}
+    <main id="main" tabindex="-1" class="chat-frame">{{ $slot }}</main>
+@else
 <div class="frame">
     <main id="main" tabindex="-1">
         @isset($header)
@@ -98,6 +96,7 @@
         <footer class="legal"><span>AEGIS · Agentic Security Investigation System</span><span>Kelompok 6 · PBKK</span></footer>
     </main>
 </div>
+@endisset
 
 <div class="toasts" aria-live="polite" id="toasts">
     @if (session('status') && ! request()->routeIs('profile.*'))
@@ -108,6 +107,5 @@
     @endif
 </div>
 {{ $scripts ?? '' }}
-@livewireScripts
 </body>
 </html>

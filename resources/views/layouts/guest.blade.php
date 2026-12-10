@@ -23,9 +23,7 @@
             <p class="legal-line">Kelompok 6 · PBKK · Lab scope only</p>
         </section>
         <aside class="auth-art" aria-hidden="true">
-            <div class="glow"></div>
-            @include('partials.scope-map')
-            <div class="shield-glass"><svg viewBox="0 0 24 24"><use href="#i-shield"/></svg></div>
+            @include('partials.shield-art')
         </aside>
     </div>
 </div>

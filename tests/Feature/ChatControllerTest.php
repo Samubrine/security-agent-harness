@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\ChatMessage;
 use App\Models\ChatSession;
 use App\Models\KnowledgeSource;
 use App\Models\User;
@@ -13,46 +14,125 @@ class ChatControllerTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_authenticated_user_can_view_chat_index(): void
+    public function test_chat_index_opens_a_new_chat_greeting_the_user(): void
     {
-        $user = User::factory()->create();
-        ChatSession::factory()->count(3)->create(['user_id' => $user->id]);
+        $user = User::factory()->create(['name' => 'Fayza Humam']);
+        ChatSession::factory()->create(['user_id' => $user->id, 'title' => 'Earlier web server check']);
 
-        $response = $this->actingAs($user)->get(route('chat.index'));
-
-        $response->assertStatus(200);
-        $response->assertSee('Is your lab safe?');
+        $this->actingAs($user)->get(route('chat.index'))
+            ->assertOk()
+            ->assertSee('Hello, Fayza')
+            ->assertSee('action="'.route('chat.store').'"', false)
+            ->assertSee('name="agent_mode"', false)
+            ->assertSee('Earlier web server check')
+            ->assertSee('New chat')
+            ->assertDontSee('Is your lab safe?');
     }
 
-    public function test_authenticated_user_can_view_chat_show_optimized_and_lazy_modes(): void
+    public function test_chat_index_greets_a_user_with_no_chats_yet(): void
+    {
+        $user = User::factory()->create(['name' => 'Adi']);
+
+        $this->actingAs($user)->get(route('chat.index'))
+            ->assertOk()
+            ->assertSee('Hello, Adi')
+            ->assertSee('No chats yet');
+    }
+
+    public function test_chat_show_lists_own_chats_in_the_sidebar_and_marks_the_open_one(): void
+    {
+        $user = User::factory()->create();
+        $open = ChatSession::factory()->create(['user_id' => $user->id, 'title' => 'Open chat']);
+        ChatSession::factory()->create(['user_id' => $user->id, 'title' => 'Other chat']);
+        ChatSession::factory()->create(['title' => 'Someone else chat']);
+
+        $this->actingAs($user)->get(route('chat.show', $open->id))
+            ->assertOk()
+            ->assertSee('Other chat')
+            ->assertDontSee('Someone else chat')
+            ->assertSee('class="sidebar-item active" href="'.route('chat.show', $open->id).'"', false)
+            ->assertDontSee('Hello,');
+    }
+
+    public function test_first_message_starts_a_chat_titled_from_it_and_runs_the_agent(): void
+    {
+        $user = User::factory()->create();
+        Http::fake(['llm.test/*' => Http::response($this->llmReply('lab-web-01 exposes SSH and HTTP.'))]);
+        $question = 'Is lab-web-01 safe? Check it and explain the most serious risks, in detail please.';
+
+        $response = $this->actingAs($user)->post(route('chat.store'), [
+            'content' => $question,
+            'agent_mode' => 'triage_and_containment',
+        ]);
+
+        $session = ChatSession::whereBelongsTo($user)->sole();
+        $response->assertRedirect(route('chat.show', $session->id).'#latest');
+        $this->assertSame('triage_and_containment', $session->agent_mode);
+        $this->assertStringStartsWith('Is lab-web-01 safe?', $session->title);
+        $this->assertLessThanOrEqual(60, mb_strlen($session->title));
+        $this->assertDatabaseHas('chat_messages', ['chat_session_id' => $session->id, 'role' => 'user', 'content' => $question]);
+        $this->assertDatabaseHas('chat_messages', ['chat_session_id' => $session->id, 'role' => 'assistant', 'content' => 'lab-web-01 exposes SSH and HTTP.']);
+    }
+
+    public function test_starting_a_chat_needs_a_message(): void
+    {
+        $user = User::factory()->create();
+
+        $this->actingAs($user)->post(route('chat.store'), ['content' => '', 'agent_mode' => 'autonomous_investigation'])
+            ->assertSessionHasErrors('content');
+        $this->assertDatabaseCount('chat_sessions', 0);
+    }
+
+    public function test_chat_show_has_no_query_inspector(): void
     {
         $user = User::factory()->create();
         $session = ChatSession::factory()->create(['user_id' => $user->id]);
 
-        // Optimized mode
-        $responseOpt = $this->actingAs($user)->get(route('chat.show', ['id' => $session->id, 'mode' => 'optimized']));
-        $responseOpt->assertStatus(200);
-        $responseOpt->assertSee('Tantangan 2: Teroptimasi');
-
-        // Lazy mode
-        $responseLazy = $this->actingAs($user)->get(route('chat.show', ['id' => $session->id, 'mode' => 'lazy']));
-        $responseLazy->assertStatus(200);
-        $responseLazy->assertSee('Demonstrasi Masalah N+1 Query');
+        $this->actingAs($user)->get(route('chat.show', ['id' => $session->id, 'mode' => 'lazy']))
+            ->assertOk()
+            ->assertDontSee('Query inspector')
+            ->assertDontSee('N+1');
     }
 
-    public function test_authenticated_user_can_create_chat_session(): void
+    public function test_top_nav_shows_agent_status_instead_of_a_status_bar(): void
     {
         $user = User::factory()->create();
+        config(['agent.llm.model' => 'test-model:7b']);
 
-        $response = $this->actingAs($user)->post(route('chat.store'), [
-            'title' => 'Investigasi Zero Day Breach',
-            'agent_mode' => 'autonomous_investigation',
-        ]);
+        $this->actingAs($user)->get(route('chat.index'))
+            ->assertOk()
+            ->assertDontSee('class="statusbar"', false)
+            ->assertSee('class="agent-pill"', false)
+            ->assertSee('id="agent-status"', false)
+            ->assertSee('test-model:7b');
+    }
 
-        $session = ChatSession::where('title', 'Investigasi Zero Day Breach')->first();
-        $this->assertNotNull($session);
-        $response->assertRedirect(route('chat.show', $session->id));
-        $this->assertDatabaseHas('chat_sessions', ['title' => 'Investigasi Zero Day Breach']);
+    public function test_suggestions_appear_only_while_the_conversation_is_empty(): void
+    {
+        $user = User::factory()->create();
+        $session = ChatSession::factory()->create(['user_id' => $user->id]);
+
+        $this->actingAs($user)->get(route('chat.show', $session->id))
+            ->assertOk()
+            ->assertSee('Suggested questions');
+
+        ChatMessage::create(['chat_session_id' => $session->id, 'role' => 'user', 'content' => 'Scan the web server.', 'token_count' => 4, 'sequence_number' => 1]);
+
+        $this->actingAs($user)->get(route('chat.show', $session->id))
+            ->assertOk()
+            ->assertDontSee('Suggested questions');
+    }
+
+    public function test_agent_progress_renders_in_the_conversation_not_the_composer(): void
+    {
+        $user = User::factory()->create();
+        $session = ChatSession::factory()->create(['user_id' => $user->id]);
+
+        $html = $this->actingAs($user)->get(route('chat.show', $session->id))->assertOk()->getContent();
+
+        $composer = substr($html, strpos($html, '<section class="composer"'));
+        $this->assertStringNotContainsString('live-steps', $composer);
+        $this->assertStringContainsString('live-steps', substr($html, 0, strpos($html, '<section class="composer"')));
     }
 
     public function test_sending_a_message_runs_the_agent_and_logs_its_tool_calls(): void
@@ -108,7 +188,6 @@ class ChatControllerTest extends TestCase
         $session = ChatSession::factory()->create(['user_id' => $owner->id, 'title' => 'Owner only investigation']);
 
         $this->actingAs($intruder)->get(route('chat.show', $session->id))->assertNotFound();
-        $this->actingAs($intruder)->get(route('chat.show', ['id' => $session->id, 'mode' => 'lazy']))->assertNotFound();
         $this->actingAs($intruder)->post(route('chat.message', $session->id), ['content' => 'hello'])->assertNotFound();
         $this->actingAs($intruder)->get(route('chat.index'))->assertDontSee('Owner only investigation');
         $this->assertDatabaseMissing('chat_messages', ['content' => 'hello']);

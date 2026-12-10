@@ -14,7 +14,7 @@ class DatabaseSeeder extends Seeder
 {
     /**
      * Accounts plus the real tool owners the agent logs against. Chat sessions are created by
-     * using the app; for the Week 9 N+1 demo data run `php artisan db:seed --class=Week9DemoSeeder`.
+     * using the app.
      */
     public function run(): void
     {

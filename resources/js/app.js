@@ -3,6 +3,24 @@ import agentChat from './agent-chat';
 
 window.Alpine = Alpine;
 Alpine.data('agentChat', agentChat);
+// Chat list beside the chat: remembered open/closed on wide screens; on phones it starts closed
+// and slides in over the chat. The head script applies the same choice before first paint
+// (html.chat-list-closed), and transitions only switch on once Alpine has taken over (is-ready),
+// so a page load never animates.
+Alpine.data('chatShell', () => ({
+    open: false,
+    ready: false,
+    wide() { return window.matchMedia('(min-width: 900px)').matches; },
+    init() {
+        this.open = !document.documentElement.classList.contains('chat-list-closed');
+        requestAnimationFrame(() => requestAnimationFrame(() => { this.ready = true; }));
+    },
+    toggle() {
+        this.open = !this.open;
+        document.documentElement.classList.toggle('chat-list-closed', !this.open);
+        if (this.wide()) { try { localStorage.setItem('aegis-chat-list', this.open ? 'open' : 'closed'); } catch {} }
+    },
+}));
 Alpine.start();
 
 const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -86,7 +104,7 @@ window.aegis = {
     agent(state) {
         document.documentElement.dataset.agent = state;
         const label = document.getElementById('agent-status');
-        if (label) label.textContent = state === 'busy' ? 'AGENT WORKING' : 'AGENT IDLE';
+        if (label) label.textContent = state === 'busy' ? 'Agent working' : 'Agent idle';
     },
     pending(button, on, text) {
         if (!button) return;

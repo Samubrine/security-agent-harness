@@ -11,6 +11,14 @@ class ChatSession extends Model
 {
     use HasFactory;
 
+    /** How the agent behaves in a chat: label and one-line description. */
+    public const MODES = [
+        'autonomous_investigation' => ['Autonomous investigation', 'Runs investigations and lookups on its own, then chains follow-ups.'],
+        'guided_secops_copilot' => ['Guided copilot', 'Explains security terms in plain language as it works. Good for learning.'],
+        'strict_compliance_audit' => ['Compliance audit', 'Formal and conservative; labels anything unverified and maps issues to CWE.'],
+        'triage_and_containment' => ['Triage & containment', 'Prioritises what is urgent or exploited in the wild, with first containment steps.'],
+    ];
+
     /**
      * The attributes that are mass assignable.
      *

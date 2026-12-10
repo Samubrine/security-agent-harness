@@ -173,7 +173,6 @@ function render() {
   syncUrl();
   const titles = {overview:'Security investigation overview',findings:'Investigation findings',evidence:'Evidence records',trace:'Investigation trace',activity:'Activity log',report:'Investigation report'};
   $('#page-title').textContent = titles[view];
-  $('#breadcrumb').textContent = view === 'activity' ? 'Activity log' : view[0].toUpperCase()+view.slice(1);
   document.querySelectorAll('.nav[data-view]').forEach(button => { const on = button.dataset.view===view; button.classList.toggle('active',on); if (on) button.setAttribute('aria-current','page'); else button.removeAttribute('aria-current'); });
   const content = $('#content'); content.classList.remove('swap'); void content.offsetWidth; content.classList.add('swap');
   const counts = Object.fromEntries(levels.map(level => [level,data.findings.filter(f=>f.severity===level).length]));

@@ -5,9 +5,8 @@ use App\Http\Controllers\InvestigationController;
 use App\Http\Controllers\ProfileController;
 use Illuminate\Support\Facades\Route;
 
-Route::get('/', function () {
-    return redirect()->route('chat.index');
-});
+// Public landing page; signed-in users get a button into the agent instead of login/sign-up.
+Route::view('/', 'landing')->name('home');
 
 Route::get('/dashboard', function () {
     return redirect()->route('chat.index');
@@ -20,9 +19,6 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('/chat/{id}', [ChatSessionController::class, 'show'])->name('chat.show');
     Route::post('/chat/{id}/message', [ChatSessionController::class, 'sendMessage'])->name('chat.message');
     Route::post('/chat/{id}/messages/{message}/resolve', [ChatSessionController::class, 'resolveAction'])->name('chat.resolve');
-
-    // Livewire Pertemuan 12: Soal 1 (Pencarian Mahasiswa Real-Time Tanpa Tombol)
-    Route::get('/mahasiswa', fn () => view('mahasiswa.index'))->name('mahasiswa.index');
 
     // Investigation workspace (the harness dashboard) and its JSON records
     Route::get('/investigations', [InvestigationController::class, 'index'])->name('investigations.index');

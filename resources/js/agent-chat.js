@@ -8,8 +8,10 @@ export default () => ({
     invalid: false,
     steps: [],
     error: null,
+    pending: '',
     status: 'The agent is working.',
-    lastForm: null,
+    lastSent: null,
+    retryUrl: null,
     clock: null,
 
     // Keep the elapsed-time label current while a turn runs (text only, no animation).
@@ -28,21 +30,36 @@ export default () => ({
         window.aegis?.agent('idle');
         if (state === 'error') window.aegis?.announce('The agent could not finish. ' + (this.error || ''));
     },
-    retry() { if (this.lastForm) this.run(this.lastForm); },
+    // Resend the last turn as it was sent: the message box was cleared when it went out.
+    retry() { if (this.lastSent) this.run(this.lastSent.form, this.lastSent.body); },
+    // Keep the newest step in view; the sticky composer covers the bottom of the page.
+    follow() {
+        this.$nextTick(() => this.$refs.live?.scrollIntoView({ block: 'end', behavior: 'smooth' }));
+    },
 
-    async run(form) {
+    async run(form, resend = null) {
         if (this.busy) return;
-        if (form.content && form.content.value.trim().length < 2) {
+        if (!resend && form.content && form.content.value.trim().length < 2) {
             this.invalid = true;
             form.content.focus();
             return;
         }
         this.invalid = false;
-        this.lastForm = form;
         if (!window.fetch || !window.ReadableStream || !window.TextDecoder) {
             this.busy = true;
             form.submit();
             return;
+        }
+        const body = resend || new FormData(form);
+        // A retry after a new chat was created goes to that chat, so it is not created twice.
+        const url = (resend && this.retryUrl) || form.action;
+        this.retryUrl = null;
+        this.lastSent = { form, body };
+        // Show the question in the thread at once; approve/decline forms carry no text of their own.
+        this.pending = body.get('content') || '';
+        if (form.content) {
+            form.content.value = '';
+            form.content.style.height = '';
         }
         this.busy = true;
         this.steps = [];
@@ -50,11 +67,11 @@ export default () => ({
         window.aegis?.agent('busy');
         window.aegis?.announce('The agent is working.');
         this.startClock();
-        this.$nextTick(() => this.$refs.live?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+        this.follow();
         try {
-            const res = await fetch(form.action, {
+            const res = await fetch(url, {
                 method: 'POST',
-                body: new FormData(form),
+                body,
                 headers: { Accept: 'application/x-ndjson' },
             });
             if (!res.body || !(res.headers.get('content-type') || '').includes('ndjson')) {
@@ -82,6 +99,10 @@ export default () => ({
     },
 
     handle(event) {
+        if (event.type === 'started') {
+            this.retryUrl = event.message_url || null;
+            return;
+        }
         if (event.type === 'done') {
             this.steps.forEach((s) => { if (s.state === 'active') s.state = 'done'; });
             clearInterval(this.clock);
@@ -118,5 +139,6 @@ export default () => ({
             if (kind === 'main' && s.state === 'active') s.state = 'done';
         });
         this.steps.push({ label: event.label, kind, tool: event.tool || null, state: 'active', result: null, count: 1 });
+        this.follow();
     },
 });
