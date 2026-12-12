@@ -49,6 +49,10 @@ app.add_typer(mcp_app, name="mcp")
 config_app = typer.Typer(help="Inspect and update user preferences.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 
+from harness.siem.cli import siem_app  # noqa: E402 - sub-app registration
+
+app.add_typer(siem_app, name="siem")
+
 if sys.platform == "win32":
     try:
         if sys.stdout and hasattr(sys.stdout, "reconfigure"):
