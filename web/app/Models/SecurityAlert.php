@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class SecurityAlert extends Model
 {
@@ -15,10 +16,12 @@ class SecurityAlert extends Model
      */
     protected $fillable = [
         'user_id',
+        'server_id',
         'alert_id',
         'siem_source',
         'rule_id',
         'rule_name',
+        'rule_category',
         'siem_severity',
         'host_alias',
         'src_ip',
@@ -52,6 +55,22 @@ class SecurityAlert extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /**
+     * @return BelongsTo<Server, SecurityAlert>
+     */
+    public function server(): BelongsTo
+    {
+        return $this->belongsTo(Server::class);
+    }
+
+    /**
+     * @return HasMany<ActionApproval, SecurityAlert>
+     */
+    public function actionApprovals(): HasMany
+    {
+        return $this->hasMany(ActionApproval::class);
     }
 
     /**
