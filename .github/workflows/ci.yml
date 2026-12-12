@@ -12,9 +12,7 @@ on:
   pull_request:
   push:
     branches:
-      # `main` after the rename requested on #15; `clean-main` until then.
       - main
-      - clean-main
   workflow_dispatch:
   workflow_call:
 
