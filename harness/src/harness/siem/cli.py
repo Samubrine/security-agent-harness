@@ -42,10 +42,14 @@ def _client(config: SiemConfig, url: str | None) -> IngestClient:
     from harness.siem.config import IngestConfig
 
     settings = ingest or IngestConfig(url=url or "")
-    token, secret = settings.credentials()
-    return IngestClient(url or settings.url, token=token, secret=secret,
-                        timeout_s=settings.timeout_s,
-                        allow_http_loopback=settings.allow_http_loopback)
+    try:
+        token, secret = settings.credentials()
+        return IngestClient(url or settings.url, token=token, secret=secret,
+                            timeout_s=settings.timeout_s,
+                            allow_http_loopback=settings.allow_http_loopback)
+    except (RuntimeError, ValueError) as exc:
+        # Missing credentials or a non-HTTPS endpoint are operator errors, not crashes.
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @siem_app.command("run")
@@ -163,8 +167,11 @@ def query_cmd(
     end_dt = _parse_time(end) if end else datetime.now(UTC)
     start_dt = _parse_time(start) if start else end_dt - _parse_since(since)
     with EventStore(_db(cfg, db), read_only=True) as store:
-        rows = store.query(start=start_dt, end=end_dt, limit=limit, host=host, text=text,
-                           action=action, src_ip=src_ip)
+        try:
+            rows = store.query(start=start_dt, end=end_dt, limit=limit, host=host, text=text,
+                               action=action, src_ip=src_ip)
+        except ValueError as exc:  # range or limit outside the log.query bounds
+            raise typer.BadParameter(str(exc)) from exc
     for row in rows:
         typer.echo(json.dumps(row, ensure_ascii=False))
 
