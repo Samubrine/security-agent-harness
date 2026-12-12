@@ -90,17 +90,8 @@ jobs:
       - name: Install Composer dependencies
         run: composer install --no-interaction --no-progress --prefer-dist
 
-      # Report-only until the existing code is formatted (about 40 files; see #19). Remove
-      # continue-on-error in the PR that runs `vendor/bin/pint`.
-      - name: Check code style (Pint, report-only)
-        id: pint
-        continue-on-error: true
+      - name: Check code style (Pint)
         run: vendor/bin/pint --test
-
-      - name: Flag Pint findings
-        if: steps.pint.outcome == 'failure'
-        run: |
-          echo "::warning title=Pint (report-only)::vendor/bin/pint --test found style issues. Not blocking yet; see issue 19."
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
