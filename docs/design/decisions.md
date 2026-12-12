@@ -193,6 +193,54 @@ table in `docs/dev/IMPLEMENTATION.md` for decisions rather than defects.
 | K8, K9 — no live lab run, no third-party MCP server | **Environmental.** Neither was available on the machine this was built on; both are stated where they are measured. |
 | R2-26, R2-28, R2-30, R2-30b | **Deferred**, listed as carried-forward defects in `IMPLEMENTATION.md`: inert curator inputs, an unbounded read in `logfile`, two tests that cannot fail as written, and two loose scenario assertions. |
 
+## D28 — Unified Three-Layer Pipeline (Layer 1 Real-Time SIEM + Laravel Bridge + Layer 2/3)
+**Accepted.** Merges [`10-local-realtime-monitor.md`](10-local-realtime-monitor.md) into
+[`10-three-layer-ai-pipeline.md`](10-three-layer-ai-pipeline.md) as **Layer 1** (continuous log
+tailers with saved cursors, container/process/port snapshotters, bounded queue recording overflows
+as `EvidenceGap`, ECS-subset normalization, millisecond inline rules with zero LLM in the hot path,
+and local SQLite WAL + FTS5 storage) plus the Layer 2 **`log.query`** provider. Laravel
+([`09-agentic-chat.md`](09-agentic-chat.md)) stays as the operator UI and ingestion/approval bridge,
+receiving `siem_alert_v1` at `POST /api/v1/alerts/ingest` over per-server Bearer + HMAC-SHA256 and
+dispatching a serial, deduplicated triage queue into Layer 2 (`nmap`, `LogFileProvider`,
+`CveMatcherProvider`, `log.query`, `findings/filter.py`) and Layer 3 (`src/harness/escalation/`).
+
+## D29 — Multi-Backend LLM Support with Mandatory `K1` Egress Redaction
+**Accepted.** *Supersedes D27's deferral of K1.* The harness and chat front end support **Local
+(Ollama)**, **Senopati AI Gateway**, and **BYOK (OpenAI-compatible)**, plus deterministic scripted
+fallback. `policy/egress.py::redact_for_egress` MUST be wired before any remote LLM call
+(`Senopati` or `BYOK`), API keys are passed strictly via `HARNESS_MODEL_API_KEY` env var (never
+argv), and outbound HTTP clients MUST NOT disable TLS verification (`SVC-01`, `SVC-03`).
+
+## D30 — Owner-Approved Tier 2 Reversible Containment vs. Tier 3 Advisory-Only (`LLM06:2025` & `ASI02`)
+**Accepted.** Aligned with [`auth-and-ai-governance.md`](auth-and-ai-governance.md) and
+[`investigation_result_v1.schema.json`](../contracts/investigation_result_v1.schema.json):
+* **Tier 0 / Tier 1 (`LOW`):** Internal/read-only actions run per `PolicyEngine` (`auto_executed` or policy-gated `ask`).
+* **Tier 2 (`MEDIUM`, reversible containment):** Temporary IP block (`block_source_ip`), isolating/disconnecting a scoped container (`isolate_container`), stopping a scoped lab service (`stop_lab_service`), and revoking a scoped session (`revoke_user_session`) are enabled in v1 strictly behind explicit Owner approval (`governance_mode = "awaiting_user_approval"`, `approval_status = "pending"` / `"approved"`), restricted to allow-listed micro-actions (zero generic shell / `docker exec`), verified current-run evidence (`GOV-04`), Owner allowlist protection (cannot block `127.0.0.1` / admin access), password re-confirmation (`AUTHN-07`), `SHA-256(action_type + target_alias + canonical args)` binding (`APR-02`), 15-min expiry (`APR-03`), clearly spotlighted/quoted `T3` text, and bounded auto-rollback TTL for temporary blocks.
+* **Tier 3 (`HIGH`, irreversible/host-wide OS changes):** Modifying `sshd`, disabling password auth, `apt upgrade`, deleting data, and host-wide isolation have **no system execution path (`deny`)** and are delivered strictly as template-based `advisory` recommendations (`governance_mode = "advisory"`, `execution_result.status = "not_executed"`, `GOV-06` lockout warnings).
+
+## D31 — High/Critical Alert Non-Auto-Close Ceiling
+**Accepted.** Layer 2 noise filtering (`findings/filter.py`) may auto-close `low` and `medium`
+alerts as `false_positive` / `filtered_noise` (always recording the reason), **but MUST NOT
+auto-close `high` or `critical` alerts**—they stay open for Owner review even if uncorroborated.
+
+## D32 — Dual Ownership Verification, Demo Targets & Instant Container Onboarding
+**Accepted.** External servers keep HTTPS `https://<address>/.well-known/aegis-verify.txt`
+(`OWN-01..05`). Local Docker lab targets—explicitly including **DVWA** and **OWASP Juice Shop**
+alongside `lab-web-01` / `lab-web-02` behind unified reverse-proxy/container logging—and instant
+user-onboarded containers (discover/register container → attach to network/log collector → auto-mint
+Ed25519-signed scope) use an explicit **local/Docker verification path** (local HTTP or container
+registration + explicit password-confirmed Owner consent, `OWN-06`) without requiring public HTTPS.
+
+## D33 — Per-User Findings, Runs & Evidence Isolation (`AUTHZ-01..04`)
+**Accepted.** *Supersedes [`09-agentic-chat.md`](09-agentic-chat.md) §6's earlier shared-archive note.*
+Every server, log source, alert, chat session, run, and findings archive entry is isolated per
+`user_id`, served only through ownership-checked controllers, and returns `404` on cross-account access.
+
+## D34 — Parallel Multi-Branch, Contract-First Development Workflow
+**Accepted.** Freeze `contracts/*.schema.json` and module/interface skeletons on the base branch
+first; branch per ownership boundary; work in separate `git worktree` checkouts; and perform daily
+merges gated by schema validation, `pytest`, and `php artisan test`.
+
 ## Open questions
 
 | # | Question | Blocking? | Resolution point |

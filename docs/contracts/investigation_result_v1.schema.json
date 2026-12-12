@@ -1,0 +1,723 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aegis.local/schemas/investigation_result_v1.schema.json",
+  "title": "AEGIS Outbound Investigation & Governance-Gated Escalation Contract (v1.0)",
+  "description": "Frozen Layer 2 (AI Filtering & Investigation) + Layer 3 (AI Escalation & Incident Handling) -> UI JSON payload returned by `harness investigate-alert --json`, GET /api/v1/alerts/{alert_id}, and items inside GET /api/v1/alerts. Layer 2 runs first to filter noise with SHA-256 artifact-backed findings; Layer 3 triggers ONLY when Layer 2 confirms real evidence of a threat/breach and enforces Nugi's AI Governance policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "alert_id",
+    "detected_at",
+    "processed_at",
+    "pipeline_status",
+    "alert_summary",
+    "investigation",
+    "escalation"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Contract version. Must be \"1.0\"."
+    },
+    "alert_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:-]{4,128}$",
+      "description": "Original Layer 1 SIEM alert_id."
+    },
+    "detected_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp from the inbound SIEM alert."
+    },
+    "processed_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when the AI pipeline finished processing this alert."
+    },
+    "pipeline_status": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "investigating",
+        "filtered_noise",
+        "out_of_scope",
+        "awaiting_approval",
+        "handled",
+        "failed"
+      ],
+      "description": "Overall alert lifecycle state across Layer 2 (filtering/investigation) and Layer 3 (governance-gated escalation). Note: Layer 2 noise filtering may auto-close low/medium alerts as filtered_noise, but MUST NOT auto-close high/critical alerts (which stay open for Owner review even if uncorroborated)."
+    },
+    "alert_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["siem_source", "rule_id", "rule_name", "siem_severity", "host_alias"],
+      "description": "Compact echo of the inbound Layer 1 alert metadata for UI card rendering.",
+      "properties": {
+        "siem_source": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "rule_name": { "type": "string" },
+        "siem_severity": {
+          "type": "string",
+          "enum": ["info", "low", "medium", "high", "critical"]
+        },
+        "host_alias": { "type": "string" },
+        "src_ip": { "type": ["string", "null"] },
+        "log_file": { "type": ["string", "null"] }
+      }
+    },
+    "investigation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "skill",
+        "target_alias",
+        "objective",
+        "provider_mode",
+        "planner",
+        "status",
+        "disposition",
+        "overall_severity",
+        "executive_summary",
+        "findings",
+        "cross_checks",
+        "evidence_gaps",
+        "stats",
+        "integrity"
+      ],
+      "description": "Layer 2 (AI Filtering & Investigation) output. Runs first to separate verified threats from false positives using real tool artifacts. Null only when pipeline_status is queued, out_of_scope, or failed before harness execution.",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run-[A-Za-z0-9T-]{4,64}$",
+          "description": "Harness run identifier. Links directly to /investigations?run={run_id}."
+        },
+        "skill": {
+          "type": "string",
+          "enum": ["port_scan", "log_analysis", "version_check", "entry_point"]
+        },
+        "target_alias": {
+          "type": "string",
+          "description": "Validated signed-scope alias investigated by Layer 2."
+        },
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Deterministic investigation objective derived from the Layer 1 alert."
+        },
+        "provider_mode": {
+          "type": "string",
+          "enum": ["live", "fixture", "auto"],
+          "description": "Provider execution mode used for this run (defaults to \"live\" for SIEM alerts)."
+        },
+        "planner": {
+          "type": "string",
+          "enum": ["llm", "scripted"],
+          "description": "Which planner completed the InvestigationLoop."
+        },
+        "planner_fallback_reason": {
+          "type": ["string", "null"],
+          "description": "Non-null if the LLM planner failed and the harness fell back to scripted planning."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "failed", "budget_exhausted", "denied"],
+          "description": "Terminal status recorded by the deterministic harness FSM."
+        },
+        "stop_reason": {
+          "type": ["string", "null"]
+        },
+        "disposition": {
+          "type": "string",
+          "enum": [
+            "confirmed_threat",
+            "suspected_threat",
+            "false_positive",
+            "inconclusive"
+          ],
+          "description": "Layer 2 evidence-backed filter verdict. Only confirmed_threat and suspected_threat trigger Layer 3."
+        },
+        "overall_severity": {
+          "type": "string",
+          "enum": ["critical", "high", "medium", "low", "info", "none"],
+          "description": "Highest verified severity among validated findings (\"none\" when false_positive or no findings)."
+        },
+        "executive_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500,
+          "description": "Concise, fact-checked plain-language verdict grounded strictly in validated Layer 2 artifacts."
+        },
+        "workspace_url": {
+          "type": ["string", "null"],
+          "description": "Relative UI link to inspect the full trace and artifacts (e.g., /investigations?run=run-...&view=overview)."
+        },
+        "findings": {
+          "type": "array",
+          "description": "Validated evidence-bound findings from findings.json (zero unbacked claims or hallucinated CVEs).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "title",
+              "severity",
+              "status",
+              "cves",
+              "cpes",
+              "claims",
+              "evidence_refs"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "title": { "type": "string", "minLength": 1 },
+              "severity": {
+                "type": "string",
+                "enum": ["critical", "high", "medium", "low", "info", "unknown"]
+              },
+              "status": {
+                "type": "string",
+                "enum": ["confirmed", "possible"],
+                "description": "\"confirmed\" = directly observed in artifact; \"possible\" = inferred (e.g., version-range CVE match or temporal ordering)."
+              },
+              "cves": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^CVE-\\d{4}-\\d{4,7}$"
+                },
+                "description": "CVEs verified strictly by native:cve_matcher against the offline snapshot."
+              },
+              "cpes": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "narrative": { "type": ["string", "null"] },
+              "claims": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "statement", "assertion", "confidence", "supports"],
+                  "properties": {
+                    "id": { "type": "string" },
+                    "statement": { "type": "string" },
+                    "assertion": {
+                      "type": "string",
+                      "enum": ["observed", "rule_derived", "llm_hypothesis"]
+                    },
+                    "confidence": { "type": "string" },
+                    "supports": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": { "type": "string" },
+                      "description": "Current-run observation IDs supporting this claim."
+                    },
+                    "caveats": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  }
+                }
+              },
+              "evidence_refs": {
+                "type": "array",
+                "minItems": 1,
+                "description": "Cryptographically verifiable artifact byte spans backing this finding.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["artifact_sha256", "provider", "byte_start", "byte_end"],
+                  "properties": {
+                    "artifact_sha256": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "provider": { "type": "string" },
+                    "media_type": { "type": ["string", "null"] },
+                    "byte_start": { "type": "integer", "minimum": 0 },
+                    "byte_end": { "type": "integer", "minimum": 0 },
+                    "excerpt": { "type": ["string", "null"], "maxLength": 500 }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "cross_checks": {
+          "type": "array",
+          "description": "Multi-provider agreement/conflict records (e.g., live scan vs. asset inventory MCP).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["subject", "relation", "sources"],
+            "properties": {
+              "subject": { "type": "string" },
+              "relation": {
+                "type": "string",
+                "enum": ["agreement", "conflict", "corroboration"]
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["provider"],
+                  "properties": {
+                    "provider": { "type": "string" },
+                    "version": { "type": ["string", "null"] }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "evidence_gaps": {
+          "type": "array",
+          "description": "Explicit coverage gaps (unreachable host, missing binary, declined approval, no CPE).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "impact"],
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "type": "string" },
+              "capability": { "type": ["string", "null"] },
+              "impact": { "type": "string" }
+            }
+          }
+        },
+        "stats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["steps", "provider_calls", "observations", "findings", "gaps"],
+          "properties": {
+            "steps": { "type": "integer", "minimum": 0 },
+            "provider_calls": { "type": "integer", "minimum": 0 },
+            "observations": { "type": "integer", "minimum": 0 },
+            "findings": { "type": "integer", "minimum": 0 },
+            "gaps": { "type": "integer", "minimum": 0 },
+            "duration_ms": { "type": ["integer", "null"], "minimum": 0 }
+          }
+        },
+        "integrity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "chain_verified",
+            "all_findings_evidenced",
+            "hallucination_checks_passed",
+            "rejected_findings_count"
+          ],
+          "properties": {
+            "chain_verified": { "type": "boolean" },
+            "all_findings_evidenced": { "type": "boolean" },
+            "hallucination_checks_passed": { "type": "boolean" },
+            "rejected_findings_count": { "type": "integer", "minimum": 0 },
+            "scope_authority": {
+              "type": ["string", "null"],
+              "enum": ["anchored", "self-signed", null]
+            }
+          }
+        }
+      }
+    },
+    "escalation": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "triggered",
+        "governance_mode",
+        "priority",
+        "summary",
+        "proposed_actions"
+      ],
+      "description": "Layer 3 (AI Escalation & Incident Handling) output. Triggered ONLY when Layer 2 verifies a real threat/breach; gated strictly by Nugi's AI Governance policy (PolicyEngine + ApprovalLedger). Null only while pipeline_status is queued or investigating.",
+      "properties": {
+        "triggered": {
+          "type": "boolean",
+          "description": "True only when Layer 2 confirmed or suspected a real evidence-backed threat and invoked Layer 3."
+        },
+        "governance_mode": {
+          "type": "string",
+          "enum": [
+            "auto_executed",
+            "awaiting_user_approval",
+            "advisory",
+            "denied",
+            "not_triggered"
+          ],
+          "description": "AI Governance outcome: auto_executed (Tier 0/1 policy-allowed actions ran), awaiting_user_approval (Tier 2 reversible containment or approval-gated Tier 1 paused for Owner approval), advisory (Tier 3 host-wide/irreversible recommendations only; execution_result.status=not_executed), denied (execution request rejected by PolicyEngine), or not_triggered (Layer 2 filtered noise / out_of_scope)."
+        },
+        "priority": {
+          "type": ["string", "null"],
+          "enum": ["low", "medium", "high", "critical", null],
+          "description": "Incident handling priority derived from verified Layer 2 severity (null when not_triggered)."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Plain-language explanation of what Layer 3 executed automatically, what is waiting for operator approval, or why Layer 3 was not triggered."
+        },
+        "decision_source": {
+          "type": ["string", "null"],
+          "enum": ["llm_planner", "deterministic_policy", null],
+          "description": "Whether Layer 3 action proposals were synthesized by the LLM or deterministic fallback."
+        },
+        "model_id": {
+          "type": ["string", "null"],
+          "description": "LLM model identifier used in Layer 3, if any."
+        },
+        "proposed_actions": {
+          "type": "array",
+          "description": "Concrete containment/remediation actions proposed by Layer 3 and evaluated by Nugi's PolicyEngine. Empty when triggered is false.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "action_id",
+              "action_type",
+              "title",
+              "target_alias",
+              "supporting_finding_ids",
+              "rationale",
+              "risk_level",
+              "policy_verdict",
+              "policy_reasons",
+              "approval_status",
+              "execution_result"
+            ],
+            "properties": {
+              "action_id": {
+                "type": "string",
+                "pattern": "^act-[A-Za-z0-9_-]{4,64}$",
+                "description": "Unique action identifier used by UI approval endpoint POST /api/v1/alerts/{alert_id}/actions/{action_id}/resolve."
+              },
+              "action_type": {
+                "type": "string",
+                "enum": [
+                  "create_incident_record",
+                  "enrich_cve_advisory",
+                  "notify_admin",
+                  "tag_host_risk",
+                  "block_source_ip",
+                  "isolate_container",
+                  "stop_lab_service",
+                  "revoke_user_session",
+                  "harden_service_config",
+                  "isolate_host"
+                ],
+                "description": "Strictly allow-listed micro-action or advisory template type (zero arbitrary shell commands or docker exec)."
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "target_alias": {
+                "type": "string",
+                "description": "Signed scope alias this action applies to."
+              },
+              "parameters": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Bounded structured parameters validated against the action schema (e.g., src_ip, cve_id, duration_minutes)."
+              },
+              "supporting_finding_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Layer 2 validated finding IDs justifying this action (prohibits ungrounded actions)."
+              },
+              "rationale": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 600,
+                "description": "Plain-language reason explaining why this action mitigates the verified finding."
+              },
+              "risk_level": {
+                "type": "string",
+                "enum": ["LOW", "MEDIUM", "HIGH"],
+                "description": "Governance risk class assigned by PolicyEngine: LOW (Tier 0/1 internal or read-only), MEDIUM (Tier 2 reversible containment behind explicit Owner approval), HIGH (Tier 3 host-wide/irreversible OS changes — advisory/deny only, never executed)."
+              },
+              "policy_verdict": {
+                "type": "string",
+                "enum": ["allow", "ask", "deny"],
+                "description": "Verdict returned by Nugi's PolicyEngine."
+              },
+              "policy_reasons": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Machine-readable PolicyEngine reason codes (e.g., risk_low, tier2_reversible_ask, tier3_no_execution_path, tainted_arguments_t3)."
+              },
+              "approval_status": {
+                "type": "string",
+                "enum": [
+                  "auto_approved",
+                  "pending",
+                  "approved",
+                  "declined",
+                  "advisory",
+                  "denied_by_policy"
+                ],
+                "description": "Current approval state in ApprovalLedger (Tier 2 uses pending/approved/declined; Tier 3 uses advisory/denied_by_policy)."
+              },
+              "execution_result": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["status", "executed_at", "output_summary"],
+                "description": "Outcome of executing (or holding) this action.",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": ["executed", "not_executed", "skipped", "failed"]
+                  },
+                  "executed_at": {
+                    "type": ["string", "null"],
+                    "format": "date-time"
+                  },
+                  "output_summary": {
+                    "type": ["string", "null"],
+                    "maxLength": 600
+                  },
+                  "artifact_sha256": {
+                    "type": ["string", "null"],
+                    "pattern": "^sha256:[a-f0-9]{64}$"
+                  }
+                }
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "risk_level": { "const": "HIGH" } },
+                  "required": ["risk_level"]
+                },
+                "then": {
+                  "properties": {
+                    "policy_verdict": { "const": "deny" },
+                    "approval_status": { "enum": ["advisory", "denied_by_policy", "declined"] },
+                    "execution_result": {
+                      "properties": {
+                        "status": { "const": "not_executed" }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "error": {
+      "type": ["string", "null"],
+      "description": "Sanitized error summary when pipeline_status is \"failed\"; otherwise null."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "pipeline_status": { "const": "filtered_noise" } }
+      },
+      "then": {
+        "properties": {
+          "investigation": { "type": "object" },
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": false },
+              "governance_mode": { "const": "not_triggered" },
+              "proposed_actions": { "maxItems": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "pipeline_status": { "const": "awaiting_approval" } }
+      },
+      "then": {
+        "properties": {
+          "investigation": { "type": "object" },
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": true },
+              "governance_mode": { "const": "awaiting_user_approval" },
+              "proposed_actions": {
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "approval_status": { "enum": ["pending", "approved"] }
+                  },
+                  "required": ["approval_status"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "pipeline_status": { "const": "handled" } }
+      },
+      "then": {
+        "properties": {
+          "investigation": { "type": "object" },
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": true },
+              "governance_mode": { "enum": ["auto_executed", "advisory", "denied"] },
+              "proposed_actions": { "minItems": 1 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "governance_mode": { "const": "awaiting_user_approval" }
+            },
+            "required": ["governance_mode"]
+          }
+        },
+        "required": ["escalation"]
+      },
+      "then": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": true },
+              "proposed_actions": {
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "approval_status": { "enum": ["pending", "approved"] }
+                  },
+                  "required": ["approval_status"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "governance_mode": { "const": "advisory" }
+            },
+            "required": ["governance_mode"]
+          }
+        },
+        "required": ["escalation"]
+      },
+      "then": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": true },
+              "proposed_actions": {
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "approval_status": { "const": "advisory" },
+                    "execution_result": {
+                      "type": "object",
+                      "properties": {
+                        "status": { "const": "not_executed" }
+                      },
+                      "required": ["status"]
+                    }
+                  },
+                  "required": ["approval_status", "execution_result"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "governance_mode": { "const": "denied" }
+            },
+            "required": ["governance_mode"]
+          }
+        },
+        "required": ["escalation"]
+      },
+      "then": {
+        "properties": {
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": true },
+              "proposed_actions": {
+                "minItems": 1,
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "policy_verdict": { "const": "deny" },
+                    "approval_status": { "const": "denied_by_policy" },
+                    "execution_result": {
+                      "type": "object",
+                      "properties": {
+                        "status": { "const": "not_executed" }
+                      },
+                      "required": ["status"]
+                    }
+                  },
+                  "required": ["policy_verdict", "approval_status", "execution_result"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "pipeline_status": { "const": "out_of_scope" } }
+      },
+      "then": {
+        "properties": {
+          "investigation": { "type": "null" },
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": false },
+              "governance_mode": { "const": "not_triggered" },
+              "proposed_actions": { "maxItems": 0 }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

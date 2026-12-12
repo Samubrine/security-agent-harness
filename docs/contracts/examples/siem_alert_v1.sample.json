@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "alert_id": "siem-20261213-0042",
+  "detected_at": "2026-12-13T08:15:22Z",
+  "siem_source": "aegis-siem",
+  "rule": {
+    "id": "SIEM-SSH-001",
+    "name": "Repeated SSH authentication failures followed by login",
+    "category": "authentication",
+    "severity": "high"
+  },
+  "target": {
+    "host_alias": "lab-web-01",
+    "ip": "10.77.0.11",
+    "service_hint": "ssh",
+    "port_hint": 22
+  },
+  "actor": {
+    "src_ip": "198.51.100.44",
+    "user": "admin"
+  },
+  "evidence_context": {
+    "log_alias": "lab-logs",
+    "log_file": "auth.log",
+    "event_count": 18,
+    "window_seconds": 60,
+    "raw_excerpt": [
+      "Dec 13 08:14:25 lab-web-01 sshd[412]: Failed password for invalid user admin from 198.51.100.44 port 54321 ssh2",
+      "Dec 13 08:14:27 lab-web-01 sshd[412]: Failed password for invalid user admin from 198.51.100.44 port 54322 ssh2",
+      "Dec 13 08:15:18 lab-web-01 sshd[418]: Accepted password for deploy from 198.51.100.44 port 54380 ssh2"
+    ]
+  },
+  "metadata": {
+    "sensor": "docker-lab-collector-01",
+    "siem_rule_version": "1.2"
+  }
+}

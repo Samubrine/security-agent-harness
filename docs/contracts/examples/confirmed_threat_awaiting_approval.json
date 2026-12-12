@@ -1,0 +1,207 @@
+{
+  "schema_version": "1.0",
+  "alert_id": "siem-20261213-0042",
+  "detected_at": "2026-12-13T08:15:22Z",
+  "processed_at": "2026-12-13T08:15:48Z",
+  "pipeline_status": "awaiting_approval",
+  "alert_summary": {
+    "siem_source": "aegis-siem",
+    "rule_id": "SIEM-SSH-001",
+    "rule_name": "Repeated SSH authentication failures followed by login",
+    "siem_severity": "high",
+    "host_alias": "lab-web-01",
+    "src_ip": "198.51.100.44",
+    "log_file": "auth.log"
+  },
+  "investigation": {
+    "run_id": "run-20261213T081524-7a9c",
+    "skill": "entry_point",
+    "target_alias": "lab-web-01",
+    "objective": "Investigate SIEM-SSH-001 on lab-web-01: correlate auth.log failures from 198.51.100.44 with exposed services and CVEs.",
+    "provider_mode": "live",
+    "planner": "llm",
+    "planner_fallback_reason": null,
+    "status": "completed",
+    "stop_reason": "completion_criteria_met",
+    "disposition": "confirmed_threat",
+    "overall_severity": "critical",
+    "executive_summary": "Layer 2 confirmed an SSH credential brute-force burst (18 failed logins) from 198.51.100.44 in auth.log against lab-web-01, followed by an accepted login (possible compromise). Live Nmap scan also observed OpenSSH 8.2p1 on port 22 matching CVE-2023-38408 (possible until actively verified).",
+    "workspace_url": "/investigations?run=run-20261213T081524-7a9c&view=overview",
+    "findings": [
+      {
+        "id": "f-9c2a1b40e112",
+        "title": "Credential brute force against the authentication service",
+        "severity": "high",
+        "status": "confirmed",
+        "cves": [],
+        "cpes": [],
+        "narrative": "Repeated authentication failures from one source are recorded directly in auth.log, so the burst is observed rather than inferred.",
+        "claims": [
+          {
+            "id": "c-101a8b22ff01",
+            "statement": "Credential brute force: 18 failed logins from 198.51.100.44 inside the window 2026-12-13T08:14:25Z..2026-12-13T08:15:15Z.",
+            "assertion": "rule_derived",
+            "confidence": "high",
+            "supports": ["o-auth-sum-01"],
+            "caveats": []
+          }
+        ],
+        "evidence_refs": [
+          {
+            "artifact_sha256": "sha256:66175ab2472286c8af2c1756d1154ca4d4e6f179ae66404af684910dbaaac29a",
+            "provider": "native:logfile",
+            "media_type": "text/x-authlog",
+            "byte_start": 0,
+            "byte_end": 1842,
+            "excerpt": "Dec 13 08:14:25 lab-web-01 sshd[412]: Failed password for invalid user admin from 198.51.100.44 port 54321 ssh2"
+          }
+        ]
+      },
+      {
+        "id": "f-4e7b8812aa09",
+        "title": "openssh 8.2p1 Ubuntu 4ubuntu0.5 is inside the range of CVE-2023-38408",
+        "severity": "critical",
+        "status": "possible",
+        "cves": ["CVE-2023-38408"],
+        "cpes": ["cpe:/a:openbsd:openssh:8.2p1"],
+        "narrative": "The detected version on lab-web-01 port 22 falls inside the recorded range for CVE-2023-38408. The match is a version comparison, so the finding stays possible until active verification runs.",
+        "claims": [
+          {
+            "id": "c-204c9f01aa88",
+            "statement": "CVE-2023-38408 applies to openssh 8.2p1 Ubuntu 4ubuntu0.5 (CVSS 9.8); the match came from the recorded offline snapshot, not from a model.",
+            "assertion": "rule_derived",
+            "confidence": "high",
+            "supports": ["o-vuln-01", "o-svc-22"],
+            "caveats": []
+          }
+        ],
+        "evidence_refs": [
+          {
+            "artifact_sha256": "sha256:0ad55c02604f8f020e7d7e8d79d981ab65db6b3094f563ac48d43cf76ebeeca1",
+            "provider": "native:nmap",
+            "media_type": "application/nmap+xml",
+            "byte_start": 412,
+            "byte_end": 589,
+            "excerpt": "<port protocol=\"tcp\" portid=\"22\"><state state=\"open\"/><service name=\"ssh\" product=\"OpenSSH\" version=\"8.2p1 Ubuntu 4ubuntu0.5\"/></port>"
+          }
+        ]
+      }
+    ],
+    "cross_checks": [],
+    "evidence_gaps": [],
+    "stats": {
+      "steps": 4,
+      "provider_calls": 4,
+      "observations": 11,
+      "findings": 2,
+      "gaps": 0,
+      "duration_ms": 24120
+    },
+    "integrity": {
+      "chain_verified": true,
+      "all_findings_evidenced": true,
+      "hallucination_checks_passed": true,
+      "rejected_findings_count": 0,
+      "scope_authority": "anchored"
+    }
+  },
+  "escalation": {
+    "triggered": true,
+    "governance_mode": "awaiting_user_approval",
+    "priority": "critical",
+    "summary": "Layer 3 auto-created the incident record (LOW risk) and paused two containment actions (blocking 198.51.100.44 and revoking active SSH sessions on lab-web-01) awaiting operator approval under AI Governance policy.",
+    "decision_source": "llm_planner",
+    "model_id": "qwen3:14b",
+    "proposed_actions": [
+      {
+        "action_id": "act-inc-0042-01",
+        "action_type": "create_incident_record",
+        "title": "Log verified SSH brute-force incident for lab-web-01",
+        "target_alias": "lab-web-01",
+        "parameters": {
+          "severity": "critical",
+          "cve_ids": ["CVE-2023-38408"]
+        },
+        "supporting_finding_ids": ["f-9c2a1b40e112", "f-4e7b8812aa09"],
+        "rationale": "Record evidence-backed incident details and SHA-256 artifact digests in the AEGIS incident ledger.",
+        "risk_level": "LOW",
+        "policy_verdict": "allow",
+        "policy_reasons": ["risk_low"],
+        "approval_status": "auto_approved",
+        "execution_result": {
+          "status": "executed",
+          "executed_at": "2026-12-13T08:15:47Z",
+          "output_summary": "Incident INC-20261213-0042 created and linked to run-20261213T081524-7a9c.",
+          "artifact_sha256": "sha256:536a256751d12459d621ef79fda5184128a33bb0340ba321c9e11e26a948206b"
+        }
+      },
+      {
+        "action_id": "act-blk-0042-02",
+        "action_type": "block_source_ip",
+        "title": "Temporarily block source IP 198.51.100.44 on lab-web-01",
+        "target_alias": "lab-web-01",
+        "parameters": {
+          "src_ip": "198.51.100.44",
+          "port": 22,
+          "duration_minutes": 60
+        },
+        "supporting_finding_ids": ["f-9c2a1b40e112"],
+        "rationale": "18 failed SSH logins were confirmed from 198.51.100.44 within 60 seconds; blocking the source IP halts further credential stuffing.",
+        "risk_level": "MEDIUM",
+        "policy_verdict": "ask",
+        "policy_reasons": ["run_strict", "tainted_arguments_t3"],
+        "approval_status": "pending",
+        "execution_result": {
+          "status": "not_executed",
+          "executed_at": null,
+          "output_summary": "Paused by PolicyEngine: state-changing network block requires operator approval.",
+          "artifact_sha256": null
+        }
+      },
+      {
+        "action_id": "act-rev-0042-03",
+        "action_type": "revoke_user_session",
+        "title": "Terminate active SSH sessions for account `deploy` on lab-web-01",
+        "target_alias": "lab-web-01",
+        "parameters": {
+          "username": "deploy"
+        },
+        "supporting_finding_ids": ["f-9c2a1b40e112"],
+        "rationale": "An accepted login occurred immediately after the brute-force burst; revoking active sessions is a reversible Tier 2 containment step pending credential rotation.",
+        "risk_level": "MEDIUM",
+        "policy_verdict": "ask",
+        "policy_reasons": ["tier2_reversible_ask", "tainted_arguments_t3"],
+        "approval_status": "pending",
+        "execution_result": {
+          "status": "not_executed",
+          "executed_at": null,
+          "output_summary": "Paused by PolicyEngine: Tier 2 session termination requires explicit Owner approval.",
+          "artifact_sha256": null
+        }
+      },
+      {
+        "action_id": "act-adv-0042-04",
+        "action_type": "harden_service_config",
+        "title": "Advisory: disable SSH password authentication and upgrade OpenSSH on lab-web-01",
+        "target_alias": "lab-web-01",
+        "parameters": {
+          "service": "sshd",
+          "prerequisite": "Verify key-based SSH login in a separate terminal before reloading sshd."
+        },
+        "supporting_finding_ids": ["f-9c2a1b40e112", "f-4e7b8812aa09"],
+        "rationale": "Tier 3 host-wide OS changes have no system execution path; Owner must verify key-based login first to avoid lockout (GOV-06).",
+        "risk_level": "HIGH",
+        "policy_verdict": "deny",
+        "policy_reasons": ["tier3_no_execution_path"],
+        "approval_status": "advisory",
+        "execution_result": {
+          "status": "not_executed",
+          "executed_at": null,
+          "output_summary": "Advisory only (Tier 3): Owner must review prerequisite and apply manually.",
+          "artifact_sha256": null
+        }
+      }
+    ]
+  },
+  "error": null
+}

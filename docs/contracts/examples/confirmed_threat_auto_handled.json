@@ -1,0 +1,136 @@
+{
+  "schema_version": "1.0",
+  "alert_id": "siem-20261213-0045",
+  "detected_at": "2026-12-13T09:02:11Z",
+  "processed_at": "2026-12-13T09:02:29Z",
+  "pipeline_status": "handled",
+  "alert_summary": {
+    "siem_source": "aegis-siem",
+    "rule_id": "SIEM-HTTP-RECON-001",
+    "rule_name": "Automated scanner & path traversal probes against nginx",
+    "siem_severity": "medium",
+    "host_alias": "lab-web-02",
+    "src_ip": "203.0.113.77",
+    "log_file": "nginx_access.log"
+  },
+  "investigation": {
+    "run_id": "run-20261213T090213-b42e",
+    "skill": "log_analysis",
+    "target_alias": "lab-logs",
+    "objective": "Investigate SIEM-HTTP-RECON-001 on lab-web-02: inspect nginx_access.log for traversal, injection, or automated scanner probes from 203.0.113.77.",
+    "provider_mode": "live",
+    "planner": "llm",
+    "planner_fallback_reason": null,
+    "status": "completed",
+    "stop_reason": "completion_criteria_met",
+    "disposition": "confirmed_threat",
+    "overall_severity": "medium",
+    "executive_summary": "Layer 2 confirmed an automated HTTP reconnaissance campaign against lab-web-02 in nginx_access.log (path traversal and sensitive-path probes from 203.0.113.77). All probe requests returned HTTP 400/403 refusals, so no compromise was observed.",
+    "workspace_url": "/investigations?run=run-20261213T090213-b42e&view=overview",
+    "findings": [
+      {
+        "id": "f-71bc2049e8a1",
+        "title": "Automated reconnaissance against the web service",
+        "severity": "medium",
+        "status": "confirmed",
+        "cves": [],
+        "cpes": [],
+        "narrative": "The access log contains requests whose shape (traversal sequences and sensitive paths) shows deliberate probing. All responses were 400/403 refusals.",
+        "claims": [
+          {
+            "id": "c-88a12b45cc02",
+            "statement": "A request for /../../etc/passwd from 203.0.113.77 has a path-traversal shape and returned 400.",
+            "assertion": "rule_derived",
+            "confidence": "high",
+            "supports": ["o-http-04"],
+            "caveats": [
+              "the response status shows whether the traversal succeeded; a 4xx is a refusal"
+            ]
+          }
+        ],
+        "evidence_refs": [
+          {
+            "artifact_sha256": "sha256:7fccff0fca7955f90105eb3e2671c4ebbebbdbd4a6688efb1188ea696cfac000",
+            "provider": "native:logfile",
+            "media_type": "text/x-nginx-access",
+            "byte_start": 512,
+            "byte_end": 740,
+            "excerpt": "203.0.113.77 - - [13/Dec/2026:09:02:09 +0000] \"GET /../../etc/passwd HTTP/1.1\" 400 157 \"-\" \"Nikto/2.1.6\""
+          }
+        ]
+      }
+    ],
+    "cross_checks": [],
+    "evidence_gaps": [],
+    "stats": {
+      "steps": 2,
+      "provider_calls": 1,
+      "observations": 7,
+      "findings": 1,
+      "gaps": 0,
+      "duration_ms": 11240
+    },
+    "integrity": {
+      "chain_verified": true,
+      "all_findings_evidenced": true,
+      "hallucination_checks_passed": true,
+      "rejected_findings_count": 0,
+      "scope_authority": "anchored"
+    }
+  },
+  "escalation": {
+    "triggered": true,
+    "governance_mode": "auto_executed",
+    "priority": "medium",
+    "summary": "Layer 3 automatically handled the blocked reconnaissance event using LOW-risk governance-approved actions (incident logged, host risk tagged, and admin notified). No intrusive containment was required because Nginx rejected all probes with 4xx.",
+    "decision_source": "deterministic_policy",
+    "model_id": null,
+    "proposed_actions": [
+      {
+        "action_id": "act-inc-0045-01",
+        "action_type": "create_incident_record",
+        "title": "Record blocked web reconnaissance campaign on lab-web-02",
+        "target_alias": "lab-web-02",
+        "parameters": {
+          "severity": "medium",
+          "src_ip": "203.0.113.77"
+        },
+        "supporting_finding_ids": ["f-71bc2049e8a1"],
+        "rationale": "Preserve audit trail and SHA-256 artifact references for confirmed scanner reconnaissance.",
+        "risk_level": "LOW",
+        "policy_verdict": "allow",
+        "policy_reasons": ["risk_low"],
+        "approval_status": "auto_approved",
+        "execution_result": {
+          "status": "executed",
+          "executed_at": "2026-12-13T09:02:28Z",
+          "output_summary": "Incident INC-20261213-0045 created and linked to run-20261213T090213-b42e.",
+          "artifact_sha256": "sha256:998b6efec58d4c3b2b1a3536f17028bda95f4e45a5dbf4aee8d730a9de35f6b2"
+        }
+      },
+      {
+        "action_id": "act-ntf-0045-02",
+        "action_type": "notify_admin",
+        "title": "Notify server administrator of blocked Nikto probes on lab-web-02",
+        "target_alias": "lab-web-02",
+        "parameters": {
+          "channel": "dashboard_feed",
+          "summary": "Blocked traversal probes from 203.0.113.77 (all 400/403)."
+        },
+        "supporting_finding_ids": ["f-71bc2049e8a1"],
+        "rationale": "Provide administrator visibility into recurring external reconnaissance without disrupting service availability.",
+        "risk_level": "LOW",
+        "policy_verdict": "allow",
+        "policy_reasons": ["risk_low"],
+        "approval_status": "auto_approved",
+        "execution_result": {
+          "status": "executed",
+          "executed_at": "2026-12-13T09:02:29Z",
+          "output_summary": "Notification queued for dashboard feed.",
+          "artifact_sha256": null
+        }
+      }
+    ]
+  },
+  "error": null
+}

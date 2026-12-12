@@ -1,0 +1,113 @@
+{
+  "schema_version": "1.0",
+  "alert_id": "siem-20261213-0046",
+  "detected_at": "2026-12-13T10:05:00Z",
+  "processed_at": "2026-12-13T10:05:19Z",
+  "pipeline_status": "handled",
+  "alert_summary": {
+    "siem_source": "aegis-siem",
+    "rule_id": "SIEM-SSH-CONFIG-001",
+    "rule_name": "Vulnerable OpenSSH version exposed on lab-web-01",
+    "siem_severity": "high",
+    "host_alias": "lab-web-01",
+    "src_ip": null,
+    "log_file": "auth.log"
+  },
+  "investigation": {
+    "run_id": "run-20261213T100502-9d1a",
+    "skill": "port_scan",
+    "target_alias": "lab-web-01",
+    "objective": "Investigate SIEM-SSH-CONFIG-001 on lab-web-01: verify exposed SSH service version and CVE matches.",
+    "provider_mode": "live",
+    "planner": "scripted",
+    "planner_fallback_reason": null,
+    "status": "completed",
+    "stop_reason": "completion_criteria_met",
+    "disposition": "suspected_threat",
+    "overall_severity": "critical",
+    "executive_summary": "Layer 2 observed OpenSSH 8.2p1 on port 22 of lab-web-01 matching CVE-2023-38408 (possible until actively verified). Because patching/sshd changes are Tier 3 host-wide OS mutations, Layer 3 emitted a template-based advisory recommendation with lockout prerequisites.",
+    "workspace_url": "/investigations?run=run-20261213T100502-9d1a&view=overview",
+    "findings": [
+      {
+        "id": "f-4e7b8812aa09",
+        "title": "openssh 8.2p1 Ubuntu 4ubuntu0.5 is inside the range of CVE-2023-38408",
+        "severity": "critical",
+        "status": "possible",
+        "cves": ["CVE-2023-38408"],
+        "cpes": ["cpe:/a:openbsd:openssh:8.2p1"],
+        "narrative": "The detected version on lab-web-01 port 22 falls inside the recorded range for CVE-2023-38408.",
+        "claims": [
+          {
+            "id": "c-204c9f01aa88",
+            "statement": "CVE-2023-38408 applies to openssh 8.2p1 Ubuntu 4ubuntu0.5 (CVSS 9.8); the match came from the recorded offline snapshot.",
+            "assertion": "rule_derived",
+            "confidence": "high",
+            "supports": ["o-vuln-01", "o-svc-22"],
+            "caveats": []
+          }
+        ],
+        "evidence_refs": [
+          {
+            "artifact_sha256": "sha256:0ad55c02604f8f020e7d7e8d79d981ab65db6b3094f563ac48d43cf76ebeeca1",
+            "provider": "native:nmap",
+            "media_type": "application/nmap+xml",
+            "byte_start": 412,
+            "byte_end": 589,
+            "excerpt": "<port protocol=\"tcp\" portid=\"22\"><state state=\"open\"/><service name=\"ssh\" product=\"OpenSSH\" version=\"8.2p1 Ubuntu 4ubuntu0.5\"/></port>"
+          }
+        ]
+      }
+    ],
+    "cross_checks": [],
+    "evidence_gaps": [],
+    "stats": {
+      "steps": 2,
+      "provider_calls": 2,
+      "observations": 4,
+      "findings": 1,
+      "gaps": 0,
+      "duration_ms": 9410
+    },
+    "integrity": {
+      "chain_verified": true,
+      "all_findings_evidenced": true,
+      "hallucination_checks_passed": true,
+      "rejected_findings_count": 0,
+      "scope_authority": "anchored"
+    }
+  },
+  "escalation": {
+    "triggered": true,
+    "governance_mode": "advisory",
+    "priority": "critical",
+    "summary": "Layer 3 logged the Tier 3 advisory recommendation for OpenSSH hardening/upgrade on lab-web-01. No system execution path exists for Tier 3 host-wide OS changes.",
+    "decision_source": "deterministic_policy",
+    "model_id": null,
+    "proposed_actions": [
+      {
+        "action_id": "act-adv-0046-01",
+        "action_type": "harden_service_config",
+        "title": "Advisory: upgrade OpenSSH and review sshd configuration on lab-web-01",
+        "target_alias": "lab-web-01",
+        "parameters": {
+          "service": "sshd",
+          "cve_id": "CVE-2023-38408",
+          "prerequisite": "Verify key-based login in a separate session before restarting sshd."
+        },
+        "supporting_finding_ids": ["f-4e7b8812aa09"],
+        "rationale": "Tier 3 host-wide package upgrades and sshd changes have no system execution path (GOV-01); delivered strictly as an Owner advisory with lockout prerequisite (GOV-06).",
+        "risk_level": "HIGH",
+        "policy_verdict": "deny",
+        "policy_reasons": ["tier3_no_execution_path"],
+        "approval_status": "advisory",
+        "execution_result": {
+          "status": "not_executed",
+          "executed_at": null,
+          "output_summary": "Advisory only (Tier 3): Owner must verify prerequisite and apply manually.",
+          "artifact_sha256": null
+        }
+      }
+    ]
+  },
+  "error": null
+}

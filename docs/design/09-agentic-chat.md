@@ -59,12 +59,14 @@ added without touching `tool_execution_logs`.
 
 ### Planner choice inside the harness
 
-With `HARNESS_PLANNER=llm`, `run_investigation` asks the harness to plan with the same LLM
-(`--model-backend openai --allow-remote-egress`, with the key in `HARNESS_MODEL_API_KEY`). If that
-run crashes, or ends in any status other than `completed` (the harness ends with
-`budget_exhausted` and zero findings after three unparseable proposals), the investigation is
-rerun with the scripted planner. The tool result says which planner produced the findings and
-why. The answer must not depend on a 14B model writing perfect JSON in a demo.
+With `HARNESS_PLANNER=llm`, `run_investigation` asks the harness to plan with the configured LLM
+(Local Ollama, **Senopati AI Gateway**, or **BYOK** OpenAI-compatible; remote backends use
+`--model-backend openai --allow-remote-egress`, pass the key via `HARNESS_MODEL_API_KEY`, and pass
+prompts through `policy/egress.py::redact_for_egress` per `K1`). If that run crashes, or ends in any
+status other than `completed` (the harness ends with `budget_exhausted` and zero findings after
+three unparseable proposals), the investigation is rerun with the scripted planner. The tool result
+says which planner produced the findings and why. The answer must not depend on a 14B model
+writing perfect JSON in a demo.
 
 ## 4. Model compatibility
 
@@ -98,7 +100,10 @@ why. The answer must not depend on a 14B model writing perfect JSON in a demo.
 * Replies are synchronous: the request waits for the whole loop, typically 20–90 s with an
   investigation. A queued job with streamed progress would be the next step if that becomes a
   problem.
-* The findings archive is shared by everyone who uses the same installation, not per user.
+* **Per-user isolation (`AUTHZ-01..04`, supersedes earlier shared-archive shortcut):** Every
+  findings archive entry, run directory, evidence artifact, alert, and chat session MUST be
+  isolated per `user_id` (`storage/app` artifacts served only through ownership-checked controllers;
+  cross-account access returns `404`), aligned with [`auth-and-ai-governance.md`](auth-and-ai-governance.md) §10 and `D33`.
 * `search_cves` is NVD keyword search. Its results are candidates, not proof that a host is
   affected, and the system prompt says so.
 
