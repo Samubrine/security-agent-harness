@@ -270,7 +270,7 @@ def _pair(live: Sequence[_Row], replayed: Sequence[_Row]) -> tuple[dict[str, str
             live_map[live_row.key] = live_row.digest
             replay_map[live_row.key] = match.digest
 
-        for live_row, replay_row in zip(left, right):
+        for live_row, replay_row in zip(left, right, strict=False):
             live_map[live_row.key] = live_row.digest
             replay_map[live_row.key] = replay_row.digest
             problems.append(

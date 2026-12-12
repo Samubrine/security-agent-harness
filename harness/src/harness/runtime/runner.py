@@ -316,7 +316,10 @@ def _persist(
     )
     # Provider-call telemetry (design 08 section 9). Written in the shape the evaluation harness
     # reads, so provider efficiency and necessity precision are measured rather than asserted.
-    telemetry = [getattr(item, "model_dump", lambda **_: item)(mode="json") for item in getattr(state, "telemetry", [])]
+    telemetry = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else item
+        for item in getattr(state, "telemetry", [])
+    ]
     _write_jsonl(run_dir / "telemetry.jsonl", telemetry)
     # ``trace.jsonl`` is the run's single trace per the design's layout: prompts and provider
     # telemetry next to the token ledger. The ledger appended its own lines during the run, so the
