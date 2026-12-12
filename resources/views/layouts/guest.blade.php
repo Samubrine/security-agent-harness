@@ -29,5 +29,6 @@
         </aside>
     </div>
 </div>
+@livewireScriptConfig
 </body>
 </html>

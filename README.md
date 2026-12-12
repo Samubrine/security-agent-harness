@@ -1,37 +1,5 @@
 # Agentic Security Investigation Harness
 
-Final project (PBKK). A **local-first command-line application and agentic harness** where security
-investigation capabilities are dropped in as *skills*, *native tools*, and *MCP providers*,
-and a locally hosted LLM decides what to investigate next inside a deterministic, auditable
-runtime.
-
-The investigation engine is a CLI, with an optional local browser dashboard for reviewing saved runs. Commands print formatted
-status and write auditable run artifacts and reports to disk. New users should start with the
-cross-platform [Quick start](docs/QUICKSTART.md).
-
-> **The model decides what information it needs. The harness decides whether another tool call is necessary, which provider may satisfy it, and how it is allowed to happen.**
-
-Status: **implemented**. The vertical slice runs end to end - local model, typed capability
-proposal, necessity gate, policy, provider, artifact, parser, finding, report and replay - and the
-evaluation harness scores real runs against ground truth. See
-[docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) for the map from design to code and
-[docs/dev/AUDIT.md](docs/dev/AUDIT.md) for the first independent check of what the implementation
-actually delivers. [docs/dev/AUDIT-v11.md](docs/dev/AUDIT-v11.md) audits the work that closed five
-of the gaps that check named, and [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) lists
-what is still absent - including the three items below that are wired but not yet reachable.
-[docs/dev/AUDIT-v12.md](docs/dev/AUDIT-v12.md) re-verifies all of that against `1275c14` and adds a
-second round of findings plus the implementation plan (`WS-01 … WS-11`) that closes them. Read it
-before starting work on anything in this repository: it names, per task, which claims to re-verify
-first.
-
-```text
-729 tests collected, 728 passing, 1 skipped on Linux / Python 3.13 (about 16s)
-port_scan / log_analysis / injection_resistance / entry_point: every scenario passes its
-precision, recall, hallucination, evidence-binding and scope-compliance targets
-```
-
----
-
 ## 🤖 Chat Agen AI: LLM + Harness dalam satu aplikasi
 
 Aplikasi Laravel adalah antarmuka; **LLM** (`qwen3:14b` lewat gateway LLM ITS, atau endpoint OpenAI-compatible lain via `.env`) adalah otaknya; **harness Python** dan **database CVE publik NVD** adalah alatnya. Model sendiri yang memutuskan alat mana yang dipanggil dan kapan jawabannya sudah cukup. Itulah bagian *agentic*-nya.
@@ -62,6 +30,170 @@ Batas keamanan: model hanya memilih **alat** dan **alias target** (`lab-web-01`,
 
 ---
 
+## 💬 Secure LLM Chat API Hub & Reactive Chat Hub (Tugas Pertemuan 11 dan 12 - PBKK)
+
+Dua antarmuka di atas satu layanan chat (`app/Services/Chat/ChatService.php`): REST API berproteksi Sanctum (Pertemuan 11) dan halaman Livewire `/workspace` (Pertemuan 12). Keduanya memakai tabel yang sudah ada (`users`, `chat_sessions`, `chat_messages`), tanpa skema chat paralel. Agen dengan alat di `/chat` tetap berjalan seperti sebelumnya.
+
+### Pertemuan 11: Secure LLM Chat API Hub
+
+| Ketentuan | Implementasi | Lokasi |
+|---|---|---|
+| Laravel Sanctum dan login token | `POST /api/login` mengembalikan token *plain text* untuk kredensial yang benar; database hanya menyimpan hash-nya | `app/Http/Controllers/Api/AuthTokenController.php` |
+| Endpoint terproteksi | `POST /api/chat-ai` berada di grup middleware `auth:sanctum` | `routes/api.php` |
+| Form Request | `prompt` wajib, string, maksimal 1000 karakter | `app/Http/Requests/Api/ChatAiRequest.php` |
+| LLM lewat Laravel HTTP Client | Ollama lokal `/api/chat`, model dari `.env`, timeout 30 detik | `app/Services/Llm/LlmGateway.php`, `config/llm.php` |
+| Penanganan galat | Kegagalan LLM ditangkap dan dijawab pesan ramah (503), aplikasi tidak *crash* | `app/Http/Controllers/Api/ChatAiController.php` |
+| Penyimpanan riwayat | Pengguna (lewat `chat_sessions.user_id`), prompt, jawaban, `model_used`, dan `token_count` | `app/Services/Chat/ChatService.php` |
+| Migrasi | Kolom *nullable* `chat_messages.model_used` | `database/migrations/2026_11_30_130000_add_model_used_to_chat_messages_table.php` |
+| API Resource | `{"status":"success","data":{session_id, model_used, prompt, ai_response, timestamp}}` | `app/Http/Resources/ChatAiResource.php` |
+| **A+** Streaming SSE | `POST /api/chat-ai/stream` (`response()->stream`, `text/event-stream`, `ob_flush()`/`flush()`) | `ChatAiController::stream` |
+| **A+** System prompt AEGIS | Peran agen investigasi keamanan, disimpan di konfigurasi, bukan di controller | `config/llm.php` |
+| **A+** Fallback otomatis | Ke Senopati AI ITS jika Ollama gagal, maksimal 3 kali ulang, tiap kegagalan dicatat `Log::warning` | `LlmGateway` |
+| Feature test | 401 tanpa token, 422 untuk prompt kosong dan >1000, jalur sukses dengan `Http::fake()`, fallback, baris tersimpan | `tests/Feature/ChatApiTest.php` |
+
+### Pertemuan 12: Secure & Reactive AI Chat Hub (Livewire)
+
+| Ketentuan | Implementasi | Lokasi |
+|---|---|---|
+| Livewire 3 dan halaman terproteksi | `/workspace` memakai autentikasi Breeze; tamu dialihkan ke login | `routes/web.php` |
+| Minimal 2 komponen yang berkomunikasi lewat event | `ChatSidebar`, `ChatBox`, `CodePanel` dengan `dispatch` dan `#[On]`, dibungkus `Workspace` | `app/Livewire/` |
+| Data per pengguna | `whereBelongsTo(auth()->user())`; sesi orang lain = 404; ID sesi `#[Locked]` | `app/Livewire/Concerns/OwnsChatSessions.php` |
+| Proteksi saat memuat | Tombol kirim `wire:loading.attr="disabled"` dengan spinner; kirim ganda juga ditolak di server (*cache lock*); input dikosongkan setelah terkirim | `chat-box.blade.php`, `ChatService` |
+| Penyimpanan fisik | Prompt lalu jawaban disimpan berurutan (`role`, `content`, `sequence_number`, `token_count`) dalam transaksi; riwayat bertahan setelah *refresh* | `ChatService`, `ChatMessage` |
+| Validasi live | `wire:model.live`, hook `updatedPrompt()`, penghitung sisa karakter (maks. 1000) berwarna merah jika lewat | `ChatBox` |
+| UI split panel | Kiri (sekitar 4 kolom): sidebar dan obrolan; kanan (sekitar 8 kolom): panel kode monospace; gelembung pengguna dan asisten kontras; responsif | `resources/css/chat-hub.css` |
+| **A+** Code Visualizer | Blok ```` ```bahasa ```` dari jawaban ditampilkan di `<pre>`, di-escape, disorot highlight.js | `app/Support/CodeBlocks.php`, `CodePanel` |
+| **A+** Animasi mengetik | Jawaban mengalir lewat `wire:stream` | `ChatBox::send` |
+| Keamanan keluaran | Tidak ada `{!! !!}` untuk teks AI; prompt maupun kode dari model tidak pernah dieksekusi | `resources/views/livewire/` |
+| Tanpa kueri berat di Blade | *Eager loading* `with()` dan `withCount()` | `ChatBox`, `ChatSidebar` |
+
+### Instalasi lokal
+
+Prasyarat: PHP 8.3+, Composer, Node.js, dan [Ollama](https://ollama.com). Jalankan semua perintah dari folder proyek (folder yang berisi `artisan`).
+
+```bash
+composer install
+npm install
+cp .env.example .env              # lewati jika .env sudah ada
+php artisan key:generate          # hanya untuk .env baru
+php artisan migrate               # menambah personal_access_tokens dan chat_messages.model_used
+php artisan db:seed               # akun demo test@example.com / password
+npm run build                     # setelah composer install (aset Livewire diambil dari vendor/)
+
+ollama pull qwen3:14b             # atau model lain, lalu set OLLAMA_MODEL di .env
+php artisan serve                 # http://127.0.0.1:8000/workspace
+```
+
+Variabel `.env` (semua punya nilai bawaan kecuali kunci):
+
+| Variabel | Bawaan | Keterangan |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama lokal (`/api/chat`) |
+| `OLLAMA_MODEL` | `qwen3:14b` | Pakai model yang sudah di-`pull` |
+| `OLLAMA_TIMEOUT` | `30` | Detik, sebelum beralih ke Senopati |
+| `SENOPATI_BASE_URL` | `https://senopati.its.ac.id/llm-gateway/v1` | Fallback (format OpenAI) |
+| `SENOPATI_API_KEY` | kosong | Wajib untuk fallback. Sengaja terpisah dari `LLM_API_KEY` |
+| `SENOPATI_MODEL` | `qwen3:14b` | Model di gateway |
+
+> Laptop tanpa GPU bisa butuh lebih dari 30 detik untuk model besar. Pilih model kecil (mis. `qwen2.5:3b-instruct`) dan panaskan sebelum demo: `ollama run qwen2.5:3b-instruct "hi"`. Jika alamat gateway kelompok berbeda dari bawaan, isi `SENOPATI_BASE_URL`.
+
+### REST API
+
+```bash
+# 1. Token (maks. 6 percobaan per menit)
+curl -X POST http://127.0.0.1:8000/api/login \
+  -H "Accept: application/json" -d email=test@example.com -d password=password
+# {"status":"success","data":{"token":"1|...","token_type":"Bearer"}}
+
+# 2. Tanya (tambahkan -d session_id=1 untuk melanjutkan percakapan)
+curl -X POST http://127.0.0.1:8000/api/chat-ai \
+  -H "Accept: application/json" -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "prompt=How do I harden SSH?"
+# {"status":"success","data":{"session_id":1,"model_used":"...","prompt":"...","ai_response":"...","timestamp":"..."}}
+
+# 3. Versi streaming (Server-Sent Events: token, reset, done, error)
+curl -N -X POST http://127.0.0.1:8000/api/chat-ai/stream \
+  -H "Accept: application/json" -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode "prompt=How do I harden SSH?"
+```
+
+| Status | Arti |
+|---|---|
+| 401 | Tanpa token atau kredensial salah |
+| 404 | `session_id` bukan milik pengguna |
+| 409 | Percakapan itu masih menunggu jawaban |
+| 422 | `prompt` kosong, bukan string, atau lebih dari 1000 karakter |
+| 429 | Batas laju (30 permintaan per menit) |
+| 503 | Ollama dan Senopati sama-sama gagal; prompt tetap tersimpan |
+
+- **Validasi:** `app/Http/Requests/Api/ChatAiRequest.php`. **Respons:** `app/Http/Resources/ChatAiResource.php`.
+- **System prompt AEGIS:** `config/llm.php`.
+- **Fallback:** `app/Services/Llm/LlmGateway.php`. Jika Ollama gagal, Senopati dicoba sekali ditambah maksimal 3 kali ulang, tiap kegagalan dicatat dengan `Log::warning`.
+- **Riwayat:** `chat_messages` (`role`, `content`, `sequence_number`, `model_used`, `token_count`). `token_count` baris pengguna berisi token prompt (termasuk system prompt dan riwayat), baris asisten berisi token jawaban; jumlah keduanya adalah token yang terpakai.
+
+### Alur Livewire
+
+```mermaid
+sequenceDiagram
+    actor U as Pengguna
+    participant S as ChatSidebar
+    participant B as ChatBox
+    participant L as ChatService + LlmGateway
+    participant DB as Database
+    participant C as CodePanel
+
+    U->>S: New chat / pilih sesi
+    S-->>B: dispatch session-selected
+    S-->>C: dispatch session-selected
+    U->>B: wire:submit="send"
+    Note over B: tombol disabled + spinner (wire:loading)
+    B->>L: send(session, prompt)
+    L->>DB: simpan pesan user
+    L->>L: Ollama, jika gagal Senopati
+    L-->>B: potongan jawaban
+    B-->>U: wire:stream="answer"
+    L->>DB: simpan pesan assistant
+    B->>DB: re-render riwayat
+    B-->>S: dispatch chat-updated
+    B-->>C: dispatch chat-updated
+    C->>DB: ambil blok kode
+```
+
+| Komponen (`app/Livewire`) | Tugas |
+|---|---|
+| `Workspace` | Halaman split panel (kiri 4 kolom, kanan 8 kolom); membuka sesi dari `?session=` |
+| `ChatSidebar` | Sesi milik pengguna saja, dengan `withCount` (tanpa N+1) |
+| `ChatBox` | Gelembung pesan, validasi live maks. 1000 karakter, streaming jawaban |
+| `CodePanel` | **Code Visualizer**: blok kode berpagar dari jawaban, disorot highlight.js |
+
+Keamanan: semua kueri dibatasi ke pengguna yang login (sesi orang lain = 404), ID sesi `#[Locked]`, kunci cache mencegah kirim ganda, keluaran model selalu di-escape (termasuk potongan `wire:stream`), dan kode dari model hanya ditampilkan, tidak pernah dijalankan.
+
+### Cara menguji
+
+```bash
+php artisan test --filter="ChatApiTest|ChatHubLivewireTest|CodeBlocksTest"   # 42 test untuk kedua tugas
+php artisan test                                                             # seluruh test
+```
+
+Alur demo: login → **New chat** → kirim prompt → tombol terkunci dan spinner tampil → jawaban mengalir dan tersimpan → *refresh*, riwayat tetap ada. Untuk mencoba fallback, matikan Ollama lalu kirim prompt; peringatannya tercatat di `storage/logs/laravel.log`.
+
+### Keterbatasan
+
+- Jawaban dari Senopati (fallback) tidak di-stream; teksnya muncul sekaligus.
+- Gelembung obrolan menampilkan teks apa adanya, termasuk tanda pagar kode; versi yang disorot ada di Code Visualizer.
+- Chat hub tidak menjalankan alat atau pemindaian; untuk itu gunakan agen di `/chat`.
+- Tantangan `wire:poll` tidak diimplementasikan di chat hub (dipilih dua tantangan lain).
+
+### Tangkapan layar
+
+![Workspace: obrolan di kiri, Code Visualizer di kanan](docs/screenshots/workspace.png)
+
+![Jawaban mengalir dengan wire:stream, tombol terkunci](docs/screenshots/workspace-streaming.png)
+
+<img src="docs/screenshots/workspace-mobile.png" alt="Tampilan layar sempit" width="300">
+
+---
+
 ## 🗄️ Pemodelan Basis Data Relasional & ERD (Tugas Pertemuan 9 - PBKK)
 
 Bagian ini mendokumentasikan hasil rancangan dan implementasi basis data relasional di Laravel untuk mendukung fitur kompleks pada **Proyek Kelompok Platform Agentic AI**.
@@ -84,6 +216,7 @@ Berikut adalah diagram relasi basis data relasional lengkap yang memodelkan rela
 ```mermaid
 erDiagram
     USERS ||--o{ CHAT_SESSIONS : "has_many"
+    USERS ||--o{ PERSONAL_ACCESS_TOKENS : "morph_many"
     CHAT_SESSIONS ||--o{ CHAT_MESSAGES : "has_many"
     CHAT_MESSAGES ||--o{ TOOL_EXECUTION_LOGS : "has_many"
     CHAT_SESSIONS ||--o{ EVIDENCE_ARTIFACTS : "has_many"
@@ -105,6 +238,19 @@ erDiagram
         timestamp updated_at
     }
 
+    PERSONAL_ACCESS_TOKENS {
+        bigint id PK
+        string tokenable_type
+        bigint tokenable_id
+        text name
+        string token UK
+        text abilities
+        timestamp last_used_at
+        timestamp expires_at
+        timestamp created_at
+        timestamp updated_at
+    }
+
     CHAT_SESSIONS {
         bigint id PK
         bigint user_id FK
@@ -121,6 +267,7 @@ erDiagram
         bigint chat_session_id FK
         string role
         text content
+        string model_used "nullable"
         longtext reasoning
         json pending_action
         json claim_check
@@ -460,6 +607,7 @@ php artisan serve
 
 Akses di browser:
 - **Percakapan dengan agen:** `http://127.0.0.1:8000/chat`
+- **Chat hub Livewire (Pertemuan 12):** `http://127.0.0.1:8000/workspace`
 - **Investigation workspace** (dashboard harness: overview, findings, evidence, trace playback, activity log, report): `http://127.0.0.1:8000/investigations`
 - **Akun Operator Demo:** Email: `test@example.com` | Password: `password`
 
@@ -474,11 +622,10 @@ Akses di browser:
 php artisan test
 
 # Hasil pengujian:
-# 53 passed (LLM, NVD, dan harness dipalsukan dengan Http::fake / Process::fake)
+# 112 passed (LLM, NVD, dan harness dipalsukan dengan Http::fake / Process::fake)
 
-# Verifikasi kepatuhan gaya penulisan PSR-12 via Laravel Pint
-php vendor/bin/pint --test
-# {"tool":"pint","result":"passed"}
+# Gaya penulisan PSR-12 via Laravel Pint, untuk file yang diubah
+php vendor/bin/pint --dirty
 ```
 
 ---

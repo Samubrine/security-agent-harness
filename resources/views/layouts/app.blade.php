@@ -12,7 +12,8 @@
     $displayName = trim(preg_replace('/\s*\(.*\)/', '', $user->name));
     $initials = collect(preg_split('/\s+/', $displayName))->filter()->take(2)->map(fn ($p) => mb_strtoupper(mb_substr($p, 0, 1)))->implode('');
     $links = [
-        ['label' => 'Agent Workspace', 'href' => route('chat.index'), 'active' => request()->routeIs('chat.*')],
+        ['label' => 'Agent', 'href' => route('chat.index'), 'active' => request()->routeIs('chat.*')],
+        ['label' => 'Workspace', 'href' => route('workspace'), 'active' => request()->routeIs('workspace')],
         ['label' => 'Investigations', 'href' => route('investigations.index'), 'active' => $onWorkspace],
         ['label' => 'Demo Soal 1: Cari Mahasiswa', 'href' => route('mahasiswa.index'), 'active' => request()->routeIs('mahasiswa.*')],
     ];
@@ -22,7 +23,6 @@
 <head>
     @include('layouts.partials.head', ['title' => $title ?? ''])
     {{ $head ?? '' }}
-    @livewireStyles
 </head>
 <body class="has-nav">
 @include('layouts.partials.icons')
@@ -32,7 +32,7 @@
     <div class="statusbar-inner">
         <span class="statusbar-scope"><span>{{ $environment ?? 'SIGNED LAB SCOPE' }}</span></span>
         <span class="statusbar-crumb">{{ $section ?? 'Workspace' }} / <b id="breadcrumb">{{ $breadcrumb ?? 'Overview' }}</b></span>
-        <span class="statusbar-model" title="Language model used by the agent">MODEL {{ config('agent.llm.model') }}</span>
+        <span class="statusbar-model" title="Language model used by the agent">MODEL {{ $model ?? config('agent.llm.model') }}</span>
         <span class="statusbar-agent"><i class="agent-dot" aria-hidden="true"></i><span id="agent-status">AGENT IDLE</span></span>
     </div>
 </div>
@@ -108,6 +108,6 @@
     @endif
 </div>
 {{ $scripts ?? '' }}
-@livewireScripts
+@livewireScriptConfig
 </body>
 </html>

@@ -19,8 +19,6 @@ use Illuminate\Support\Str;
  */
 class LlmClient
 {
-    private const RATE_LIMIT_RETRIES = 3;
-
     private const MAX_RETRY_WAIT_SECONDS = 20.0;
 
     public function __construct(
@@ -29,6 +27,7 @@ class LlmClient
         private readonly string $model,
         private readonly float $temperature = 0.2,
         private readonly int $timeout = 120,
+        private readonly int $rateLimitRetries = 3,
     ) {}
 
     public static function fromConfig(): self
@@ -110,7 +109,7 @@ class LlmClient
                 }
             }
 
-            if ($response->status() !== 429 || $attempt >= self::RATE_LIMIT_RETRIES) {
+            if ($response->status() !== 429 || $attempt >= $this->rateLimitRetries) {
                 break;
             }
             usleep((int) (self::retryDelaySeconds($response) * 1_000_000));

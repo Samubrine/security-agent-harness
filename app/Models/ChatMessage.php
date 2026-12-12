@@ -20,6 +20,7 @@ class ChatMessage extends Model
         'chat_session_id',
         'role',
         'content',
+        'model_used',
         'reasoning',
         'pending_action',
         'claim_check',

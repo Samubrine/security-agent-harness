@@ -14,4 +14,5 @@
         document.documentElement.classList.add('js');
     })();
 </script>
-@vite(['resources/css/app.css', 'resources/css/aegis.css', 'resources/js/app.js'])
+@livewireStyles
+@vite(['resources/css/app.css', 'resources/css/aegis.css', 'resources/css/chat-hub.css', 'resources/js/app.js'])
