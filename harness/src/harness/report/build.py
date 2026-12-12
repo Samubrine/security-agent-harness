@@ -143,7 +143,7 @@ def build_report(*, run_dir: Path) -> tuple[str, dict[str, Any]]:
         "refusals": refusals,
         "retrieved": [
             {"id": entry_id, "kind": kind}
-            for entry_id, kind in zip(retrieved_ids, retrieved_kinds + [""] * len(retrieved_ids))
+            for entry_id, kind in zip(retrieved_ids, retrieved_kinds + [""] * len(retrieved_ids), strict=False)
         ],
         "integrity": integrity,
     }

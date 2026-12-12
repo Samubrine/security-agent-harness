@@ -220,7 +220,7 @@ def parse_mcp_json(
     if isinstance(result, dict):
         raw_gaps = result.get("gaps")
     if isinstance(raw_gaps, list):
-        for index, entry in enumerate(raw_gaps):
+        for entry in raw_gaps:
             if not isinstance(entry, dict):
                 continue
             # A gap kind outside the vocabulary used to raise a pydantic ValidationError, which the

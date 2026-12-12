@@ -19,6 +19,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-timeout>=2.3",
+    "ruff==0.17.7",
 ]
 
 [project.scripts]
@@ -38,6 +39,15 @@ markers = [
     "integration: end-to-end runs that use the scripted model client",
     "docker: requires a running docker daemon and the local lab",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+# Error classes only (pyflakes, syntax errors, bugbear). No style rules: CI fails on likely bugs,
+# not on formatting. See #19.
+select = ["F", "E9", "B"]
 
 [tool.uv]
 package = true
