@@ -1,8 +1,8 @@
 """One-command setup for teammates:  python scripts/setup.py
 
 Works on Windows, macOS and Linux with nothing but Python. It checks the tools you need, tells you
-exactly what to install when one is missing or too old, then builds everything: Python harness,
-signed lab scope, Laravel (.env, key, database, seed), frontend and (if PHP cannot verify HTTPS)
+exactly what to install when one is missing or too old, then builds everything: Python harness
+(harness/.venv), signed lab scope, Laravel in web/ (.env, key, database, seed), frontend and (if PHP cannot verify HTTPS)
 a CA bundle so you never have to edit php.ini.
 
     python scripts/setup.py            # full setup
@@ -21,9 +21,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+HARNESS = ROOT / "harness"  # Python harness
+WEB = ROOT / "web"  # Laravel app
 IS_WINDOWS = os.name == "nt"
-VENV_PY = ROOT / ".venv" / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
-CA_BUNDLE = ROOT / "storage" / "app" / "cacert.pem"
+VENV_PY = HARNESS / ".venv" / ("Scripts/python.exe" if IS_WINDOWS else "bin/python")
+CA_BUNDLE = WEB / "storage" / "app" / "cacert.pem"
 CA_URL = "https://curl.se/ca/cacert.pem"
 MIN_PHP = (8, 3)
 MIN_PYTHON = (3, 12)
@@ -40,13 +42,13 @@ def bad(msg: str, fix: str) -> None:
     problems.append(msg)
 
 
-def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, cwd=ROOT, text=True, **kw)
+def run(cmd: list[str], cwd: Path = WEB, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=cwd, text=True, **kw)
 
 
-def step(title: str, cmd: list[str], env: dict | None = None) -> None:
+def step(title: str, cmd: list[str], env: dict | None = None, cwd: Path = WEB) -> None:
     print(f"\n==> {title}")
-    result = run(cmd, env={**os.environ, **(env or {})})
+    result = run(cmd, cwd=cwd, env={**os.environ, **(env or {})})
     if result.returncode != 0:
         sys.exit(f"\nStep failed: {title}\nFix the error above, then run this script again (it is safe to repeat).")
 
@@ -124,7 +126,7 @@ def ensure_ca_bundle() -> None:
 
 
 def set_env(key: str, value: str) -> None:
-    path = ROOT / ".env"
+    path = WEB / ".env"
     text = path.read_text(encoding="utf-8")
     line = f"{key}={value}"
     if re.search(rf"^#?\s*{key}=.*$", text, re.M):
@@ -140,17 +142,18 @@ def setup() -> None:
     scope_env = {"XDG_CONFIG_HOME": str(scope_dir.parent)}
 
     if not VENV_PY.exists():
-        step("Creating the Python virtual environment (.venv)", [sys.executable, "-m", "venv", ".venv"])
-    step("Installing the security harness", [py, "-m", "pip", "install", "-q", "-e", ".[dev]"])
+        step("Creating the Python virtual environment (harness/.venv)", [sys.executable, "-m", "venv", ".venv"],
+             cwd=HARNESS)
+    step("Installing the security harness", [py, "-m", "pip", "install", "-q", "-e", ".[dev]"], cwd=HARNESS)
     step("Creating the signing keypair (outside the repo)",
-         [py, "-m", "scripts.gen_scope_keypair", "--skip-if-exists"], scope_env)
-    step("Signing the lab scope", [py, "-m", "scripts.sign_lab_scope"], scope_env)
+         [py, "-m", "scripts.gen_scope_keypair", "--skip-if-exists"], scope_env, cwd=HARNESS)
+    step("Signing the lab scope", [py, "-m", "scripts.sign_lab_scope"], scope_env, cwd=HARNESS)
 
     step("Installing PHP packages", [tool("composer"), "install", "--no-interaction"])
-    env_file = ROOT / ".env"
+    env_file = WEB / ".env"
     if not env_file.exists():
-        shutil.copy(ROOT / ".env.example", env_file)
-        print("\n==> Created .env from .env.example")
+        shutil.copy(WEB / ".env.example", env_file)
+        print("\n==> Created web/.env from web/.env.example")
     step("Generating the app key", ["php", "artisan", "key:generate", "--force"])
     ensure_ca_bundle()
     step("Creating the database and demo accounts", ["php", "artisan", "migrate:fresh", "--seed", "--force"])
@@ -163,9 +166,9 @@ def setup() -> None:
     print("\n" + "=" * 60)
     print("Setup finished.\n")
     if not has_key:
-        print("LAST STEP: open .env and set LLM_API_KEY (and LLM_BASE_URL / LLM_MODEL if you do not use the ITS")
+        print("LAST STEP: open web/.env and set LLM_API_KEY (and LLM_BASE_URL / LLM_MODEL if you do not use the ITS")
         print("gateway; .env.example shows a free Groq alternative). Ask your team for the shared key.\n")
-    print("Start the app:   php artisan serve")
+    print("Start the app:   cd web && php artisan serve")
     print("Open:            http://127.0.0.1:8000   (login: test@example.com / password)")
 
 

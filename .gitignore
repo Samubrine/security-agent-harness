@@ -13,9 +13,9 @@ htmlcov/
 
 # Runtime output of investigations (local, never committed)
 runs/
-memory/long_term/
-memory/archive/
-eval/results/
+harness/memory/long_term/
+harness/memory/archive/
+harness/eval/results/
 lab/.state/
 *.sqlite
 *.sqlite-journal
@@ -23,15 +23,15 @@ lab/.state/
 # Local keys - the scope signing private key never enters the repo
 *.key
 *.pem
-!tests/fixtures/keys/*.pub
+!harness/tests/fixtures/keys/*.pub
 
-# Laravel
-/node_modules
-/public/build
-/public/hot
-/public/storage
-/storage/*.key
-/vendor
+# Laravel (web/)
+/web/node_modules
+/web/public/build
+/web/public/hot
+/web/public/storage
+/web/storage/*.key
+/web/vendor
 .env
 .env.backup
 .env.production
@@ -40,8 +40,8 @@ Homestead.json
 Homestead.yaml
 npm-debug.log
 yarn-error.log
-/auth.json
-/storage/pail
+/web/auth.json
+/web/storage/pail
 .phpactor.json
 
 # Editors, OS and local tool scratch
