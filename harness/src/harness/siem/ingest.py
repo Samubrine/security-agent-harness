@@ -14,8 +14,11 @@ server keeps only a SHA-256 hash of the token (ING-01) and so cannot use the tok
 key. Neither value is ever logged or put on argv; both come from environment variables.
 
 The alerts table is the outbox. ``202`` (new) and ``200`` (duplicate ``alert_id``, ING-05) both
-mark an alert as delivered; ``401/403/422`` are permanent refusals recorded with their status;
-``429``, ``5xx`` and transport errors are retried with capped exponential backoff.
+mark an alert as delivered; ``401/403/413/422`` are permanent refusals recorded with their
+status; ``429``, ``5xx`` and transport errors are retried with capped exponential backoff.
+
+Every attempt, retries included, takes a fresh timestamp and signature: a backed-off retry that
+reused its first headers would fall outside the receiver's 300 s window and come back ``401``.
 """
 
 from __future__ import annotations
@@ -116,7 +119,7 @@ class IngestClient:
     def send(self, payload: dict[str, Any]) -> SendResult:
         alert_id = str(payload.get("alert_id", ""))
         body = canonical_body(payload)
-        ts = int(self._clock())
+        ts = int(self._clock())  # per attempt, never cached: see the module docstring
         headers = {
             "Authorization": f"Bearer {self._token}",
             "X-AEGIS-Timestamp": str(ts),
