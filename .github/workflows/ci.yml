@@ -99,7 +99,8 @@ jobs:
 
       - name: Flag Pint findings
         if: steps.pint.outcome == 'failure'
-        run: echo "::warning title=Pint (report-only)::vendor/bin/pint --test found style issues. Not blocking yet; see #19."
+        run: |
+          echo "::warning title=Pint (report-only)::vendor/bin/pint --test found style issues. Not blocking yet; see issue 19."
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
