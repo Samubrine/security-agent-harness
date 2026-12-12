@@ -172,6 +172,103 @@ def _parse_answers(raw: str | None) -> tuple[bool, ...]:
     return tuple(answers)
 
 
+@app.command("investigate-alert")
+def investigate_alert_cmd(
+    alert_file: Annotated[Path, typer.Option("--alert-file", help="Path to inbound siem_alert_v1 JSON file.")],
+    scope: Annotated[Path, typer.Option("--scope", help="Signed Ed25519 scope record.")] = DEFAULT_SCOPE,
+    public_key: Annotated[Path | None, typer.Option("--public-key", help="Ed25519 public key trust anchor.")] = None,
+    dev_embedded_key: Annotated[
+        bool,
+        typer.Option("--dev-embedded-key", help="Development only: verify scope against its embedded key."),
+    ] = False,
+    provider_mode: Annotated[
+        str,
+        typer.Option("--provider-mode", help="live (default for SIEM) | fixture | auto"),
+    ] = "live",
+    model_backend: Annotated[
+        str,
+        typer.Option("--model-backend", help="scripted | ollama | openai | deepseek | openrouter | groq | replay"),
+    ] = "scripted",
+    model: Annotated[str, typer.Option("--model", help="Model id for the chosen backend.")] = "scripted-planner",
+    endpoint: Annotated[str | None, typer.Option("--endpoint", help="LLM endpoint URL (Ollama, Senopati, BYOK).")] = None,
+    allow_remote: Annotated[
+        bool,
+        typer.Option("--allow-remote-egress", help="Permit a non-loopback model endpoint (enforces K1 redact_for_egress)."),
+    ] = False,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict/--no-strict", help="Ask before MEDIUM-risk calls as well as HIGH-risk ones."),
+    ] = True,
+    mcp_config: Annotated[Path | None, typer.Option("--mcp-config", help="JSON file of MCP servers to register.")] = None,
+    out: Annotated[Path | None, typer.Option("--out", help="Write the run directory here instead of under runs/.")] = None,
+    run_id: Annotated[str | None, typer.Option("--run-id", help="Override the generated run id.")] = None,
+    snapshot: Annotated[Path | None, typer.Option("--vuln-snapshot", help="Offline vulnerability snapshot JSON.")] = None,
+    log_root: Annotated[Path | None, typer.Option("--log-root", help="Override log directory for LogFileProvider.")] = None,
+    events_db: Annotated[Path | None, typer.Option("--events-db", help="Layer 1 SQLite events DB for log.query.")] = None,
+    triage_queue_db: Annotated[
+        Path | None,
+        typer.Option("--triage-queue-db", help="Optional SQLite DB for serial deduplicated triage queueing."),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Print the validated investigation_result_v1 JSON.")] = False,
+) -> None:
+    """Run the Layer 2 alert-driven investigation & filtering pipeline (emits investigation_result_v1)."""
+    from harness.escalation.models import SiemAlertPayload
+    from harness.escalation.router import AlertTriageQueue
+    from harness.findings.filter import investigate_alert
+
+    try:
+        raw_alert = json.loads(Path(alert_file).read_text(encoding="utf-8"))
+        alert = SiemAlertPayload.model_validate(raw_alert)
+    except Exception as exc:  # noqa: BLE001
+        console.print(Panel.fit(f"[red]Invalid alert file[/red]\n{exc}", title="investigate-alert failed"))
+        raise typer.Exit(code=2) from exc
+
+    queue = AlertTriageQueue(triage_queue_db) if triage_queue_db is not None else None
+    result = investigate_alert(
+        alert,
+        scope_path=scope,
+        public_key_path=public_key,
+        dev_embedded_key=dev_embedded_key,
+        root=_repo_root(),
+        run_dir=out,
+        run_id=run_id,
+        provider_mode=provider_mode,
+        model_backend=model_backend,
+        model_id=model,
+        endpoint=endpoint,
+        allow_remote=allow_remote,
+        # SVC-01: API keys come strictly from HARNESS_MODEL_API_KEY env var, never CLI flags.
+        api_key=None,
+        strict=strict,
+        mcp_config=mcp_config,
+        snapshot_path=snapshot,
+        log_root=log_root,
+        events_db_path=events_db,
+        triage_queue=queue,
+    )
+
+    payload_json = result.model_dump_json(indent=2)
+    if json_output:
+        sys.stdout.write(payload_json + "\n")
+        sys.stdout.flush()
+    else:
+        table = Table(title=f"alert {result.alert_id}", show_header=False)
+        table.add_row("pipeline_status", result.pipeline_status)
+        if result.investigation:
+            table.add_row("run_id", result.investigation.run_id)
+            table.add_row("disposition", result.investigation.disposition)
+            table.add_row("findings", str(len(result.investigation.findings)))
+        if result.escalation:
+            table.add_row("governance_mode", result.escalation.governance_mode)
+            table.add_row("actions", str(len(result.escalation.proposed_actions)))
+        if result.error:
+            table.add_row("error", result.error)
+        console.print(table)
+
+    if result.pipeline_status == "failed":
+        raise typer.Exit(code=2)
+
+
 @app.command()
 def skills(
     json_output: Annotated[bool, typer.Option("--json", help="Print the skills as JSON.")] = False,

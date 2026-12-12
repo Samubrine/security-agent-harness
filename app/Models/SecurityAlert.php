@@ -1,0 +1,88 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class SecurityAlert extends Model
+{
+    use HasFactory;
+
+    /**
+     * @var list<string>
+     */
+    protected $fillable = [
+        'user_id',
+        'alert_id',
+        'siem_source',
+        'rule_id',
+        'rule_name',
+        'siem_severity',
+        'host_alias',
+        'src_ip',
+        'log_file',
+        'pipeline_status',
+        'disposition',
+        'run_id',
+        'detected_at',
+        'processed_at',
+        'inbound_payload',
+        'result_payload',
+        'error_message',
+    ];
+
+    /**
+     * @return array<string, string>
+     */
+    protected function casts(): array
+    {
+        return [
+            'detected_at' => 'datetime',
+            'processed_at' => 'datetime',
+            'inbound_payload' => 'array',
+            'result_payload' => 'array',
+        ];
+    }
+
+    /**
+     * @return BelongsTo<User, SecurityAlert>
+     */
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    /**
+     * Return a payload conforming to docs/contracts/investigation_result_v1.schema.json.
+     *
+     * @return array<string, mixed>
+     */
+    public function toContractArray(): array
+    {
+        if (is_array($this->result_payload) && isset($this->result_payload['schema_version'])) {
+            return $this->result_payload;
+        }
+
+        return [
+            'schema_version' => '1.0',
+            'alert_id' => $this->alert_id,
+            'detected_at' => $this->detected_at?->utc()->toIso8601String(),
+            'processed_at' => ($this->processed_at ?? $this->updated_at ?? now())->utc()->toIso8601String(),
+            'pipeline_status' => $this->pipeline_status,
+            'alert_summary' => [
+                'siem_source' => $this->siem_source,
+                'rule_id' => $this->rule_id,
+                'rule_name' => $this->rule_name,
+                'siem_severity' => $this->siem_severity,
+                'host_alias' => $this->host_alias,
+                'src_ip' => $this->src_ip,
+                'log_file' => $this->log_file,
+            ],
+            'investigation' => null,
+            'escalation' => null,
+            'error' => $this->error_message,
+        ];
+    }
+}

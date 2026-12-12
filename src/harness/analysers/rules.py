@@ -119,6 +119,48 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
         "caveats": ["a 4xx response means the input was rejected, not that the endpoint is safe"],
     },
     {
+        "id": "http_sqli_probe",
+        "kind": "http_event",
+        "requires_contains": {"reasons": "sqli_probe"},
+        "statement": "SQL injection probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic SQL injection signature (DVWA/Juice Shop/generic)",
+        "caveats": ["a 4xx response indicates rejection; a 2xx/5xx requires manual verification of backend query impact"],
+    },
+    {
+        "id": "http_xss_probe",
+        "kind": "http_event",
+        "requires_contains": {"reasons": "xss_probe"},
+        "statement": "Cross-site scripting (XSS) probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic XSS payload signature",
+        "caveats": ["log evidence confirms the payload was submitted; browser execution is not verified passively"],
+    },
+    {
+        "id": "http_cmd_injection_probe",
+        "kind": "http_event",
+        "requires_contains": {"reasons": "cmd_injection_probe"},
+        "statement": "OS command injection probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic shell metacharacter / command injection signature",
+        "caveats": ["a 4xx response indicates rejection; inspect server process logs if 2xx/5xx was returned"],
+    },
+    {
+        "id": "http_auth_burst",
+        "kind": "http_summary",
+        "requires": {"auth_burst_detected": True},
+        "statement": (
+            "HTTP authentication brute-force burst: {auth_failures} failed login requests "
+            "(401/403) from {top_auth_source} against web authentication endpoints."
+        ),
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "counted directly from HTTP 401/403 responses to authentication routes in the log artifact",
+    },
+    {
         "id": "sensitive_path_probe",
         "kind": "http_event",
         "requires_contains": {"reasons": "sensitive_path"},

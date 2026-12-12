@@ -271,6 +271,14 @@ _MARKER_PATTERNS: tuple[tuple[str, str], ...] = (
     ("memory_reference", r"\bmem-[0-9a-fA-F]{6,}\b"),
     # ``run-...`` run identifiers.
     ("run_identifier", r"\brun-[A-Za-z0-9][A-Za-z0-9._-]*"),
+    # Credentials, bearer tokens, API keys, and private key headers (D29 / K1 / §8).
+    (
+        "credential",
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        r"|\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*"
+        r"|\b(?:sk|gsk|ghp|gho|glpat)-[A-Za-z0-9_-]{16,}\b"
+        r"|\b(?:api[_-]?key|secret|password|passwd|token)\s*[:=]\s*['\"]?[A-Za-z0-9._~/+=-]{8,}['\"]?",
+    ),
     # Evidence spans: the ``EvidenceRef`` field names, or a ``#0-812`` / ``bytes 0-812`` span.
     (
         "evidence_span",

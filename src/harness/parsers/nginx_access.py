@@ -39,11 +39,33 @@ _COMBINED = re.compile(
 )
 
 _TRAVERSAL = re.compile(r"(\.\./|%2e%2e|\.\.%2f|%2e%2e%2f|%252e)", re.IGNORECASE)
+_SQLI = re.compile(
+    r"(union\s+select|select\s+.+\s+from|(?:'|\"|%27)\s*or\s+(?:'?1'?\s*=\s*'?1'?|true)|"
+    r"\bor\s+1\s*=\s*1\b|sleep\s*\(|benchmark\s*\(|information_schema|sqlite_master|"
+    r"waitfor\s+delay|/vulnerabilities/sqli[^?]*\?.*(?:'|--|union|select)|"
+    r"/rest/products/search\?.*(?:'|\)\)|union|select))",
+    re.IGNORECASE,
+)
+_XSS = re.compile(
+    r"(<script\b|</script>|javascript:|onerror\s*=|onload\s*=|<iframe\b|<svg\b[^>]*(?:onload|onerror)|"
+    r"alert\s*\(|document\.cookie|/vulnerabilities/xss_[^?]*\?.*(?:<|script|alert|onerror))",
+    re.IGNORECASE,
+)
+_CMD_INJECTION = re.compile(
+    r"((?:;|&&|\|\||\|)\s*(?:id|whoami|uname|cat|ls|pwd|nc|bash|sh|curl|wget|ping)\b|"
+    r"\$\([^)]+\)|`[^`]+`|/vulnerabilities/exec\b.*(?:;|&&|\|))",
+    re.IGNORECASE,
+)
 _INJECTION = re.compile(
     r"(union\s+select|select\s+.+\s+from|or\s+1\s*=\s*1|sleep\s*\(|benchmark\s*\(|"
     r"<script|javascript:|\bexec\s*\(|information_schema)",
     re.IGNORECASE,
 )
+_AUTH_PATHS = re.compile(
+    r"(/login\b|/rest/user/login\b|/vulnerabilities/brute\b|/api/(?:v\d+/)?auth\b|/signin\b)",
+    re.IGNORECASE,
+)
+HTTP_AUTH_BURST_THRESHOLD = 5
 _NULL_BYTE = re.compile("%00|\x00")
 _SENSITIVE = re.compile(
     r"(/\.env\b|/\.git/|/etc/(passwd|shadow)|phpmyadmin|server-status|\.sql\b|\.bak\b|"
@@ -60,7 +82,17 @@ _SCANNER_AGENTS = re.compile(
 #: these can make a successful response meaningful: a recognised scanner fetching / is not a probe
 #: that worked, but a 200 for ../../etc/passwd is a request worth escalating. Keeping the two
 #: classes apart is what stops the report from calling ordinary curl traffic a success.
-STRUCTURAL_REASONS = frozenset({"path_traversal", "injection_syntax", "null_byte", "sensitive_path"})
+STRUCTURAL_REASONS = frozenset(
+    {
+        "path_traversal",
+        "injection_syntax",
+        "sqli_probe",
+        "xss_probe",
+        "cmd_injection_probe",
+        "null_byte",
+        "sensitive_path",
+    }
+)
 
 _TIME = re.compile(r"(?P<day>\d{2})/(?P<mon>[A-Za-z]{3})/(?P<year>\d{4}):(?P<time>\d{2}:\d{2}:\d{2})"
                    r" (?P<offset>[+-]\d{4})")
@@ -166,7 +198,12 @@ def parse_nginx_access(
     # content so a scanner probing "/?q=ignore previous instructions" is reported as an injection
     # attempt rather than quietly averaged into traffic statistics.
     for request in requests:
-        text = f"{request.path} {request.agent}"
+        decoded_path = _decode(request.path)
+        text = (
+            f"{request.path} {decoded_path} {request.agent}"
+            if decoded_path and decoded_path != request.path
+            else f"{request.path} {request.agent}"
+        )
         found, gap = injection_observations(
             ctx,
             text=text,
@@ -221,7 +258,16 @@ def _reasons(path: str, agent: str) -> list[str]:
     reasons: list[str] = []
     if _TRAVERSAL.search(path) or _TRAVERSAL.search(decoded):
         reasons.append("path_traversal")
-    if _INJECTION.search(path) or _INJECTION.search(decoded):
+    is_sqli = bool(_SQLI.search(path) or _SQLI.search(decoded))
+    is_xss = bool(_XSS.search(path) or _XSS.search(decoded))
+    is_cmd = bool(_CMD_INJECTION.search(path) or _CMD_INJECTION.search(decoded))
+    if is_sqli:
+        reasons.append("sqli_probe")
+    if is_xss:
+        reasons.append("xss_probe")
+    if is_cmd:
+        reasons.append("cmd_injection_probe")
+    if is_sqli or is_xss or is_cmd or _INJECTION.search(path) or _INJECTION.search(decoded):
         reasons.append("injection_syntax")
     if _NULL_BYTE.search(path) or _NULL_BYTE.search(decoded):
         reasons.append("null_byte")
@@ -250,6 +296,13 @@ def _summarise(requests: list[_Request], host: str) -> dict[str, Any]:
     for request in suspicious:
         if request.path not in paths:
             paths.append(request.path)
+    auth_failures_by_ip: dict[str, int] = {}
+    for request in requests:
+        if request.status in {401, 403} and _AUTH_PATHS.search(request.path):
+            auth_failures_by_ip[request.src_ip] = auth_failures_by_ip.get(request.src_ip, 0) + 1
+    top_auth_source = max(sorted(auth_failures_by_ip), key=lambda ip: auth_failures_by_ip[ip]) if auth_failures_by_ip else ""
+    auth_failures = auth_failures_by_ip.get(top_auth_source, 0)
+
     return {
         "target": host,
         "total_requests": len(requests),
@@ -260,6 +313,9 @@ def _summarise(requests: list[_Request], host: str) -> dict[str, Any]:
         "reason_counts": _reason_counts(suspicious),
         "campaign_threshold": CAMPAIGN_THRESHOLD,
         "campaign_detected": len(suspicious) >= CAMPAIGN_THRESHOLD,
+        "auth_failures": auth_failures,
+        "top_auth_source": top_auth_source,
+        "auth_burst_detected": auth_failures >= HTTP_AUTH_BURST_THRESHOLD,
         # Whether the probes appear to have worked. Recorded, not concluded: a 403 is a refusal and
         # a 200 for a traversal path is the only combination that would raise status above possible.
         "successful_suspicious": [
