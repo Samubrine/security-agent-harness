@@ -1,0 +1,181 @@
+# Layer 1 inline detection rules (issue #8, design 10 section 3.4).
+#
+# Rules are data: adding a detection is an entry here, not a branch in the engine. Field names are
+# the ECS subset produced by harness/siem/normalize.py. Severity is assigned here and only here
+# (D6); Layer 2/3 may re-grade it from verified evidence but never from model opinion.
+#
+# Thresholds are deliberate, stated values (the same spirit as auth_log.BURST_THRESHOLD), not tuned
+# ones. Tuning is open question O-R5.
+
+rules:
+  # ---------------------------------------------------------------- authentication (sshd, sudo)
+  - id: SIEM-SSH-001
+    name: SSH brute force - repeated failed passwords from one source
+    category: authentication
+    severity: high
+    type: window
+    selection: {event.action: failed_password}
+    group_by: [source.ip]
+    threshold: 8
+    window_seconds: 300
+    service: ssh
+    port: 22
+
+  - id: SIEM-SSH-002
+    name: Successful SSH login after a failed-password burst from the same source
+    category: authentication
+    severity: critical
+    type: sequence
+    selection: {event.action: failed_password}
+    followed_by: {event.action: accepted_login}
+    group_by: [source.ip]
+    threshold: 8
+    window_seconds: 600
+    service: ssh
+    port: 22
+
+  - id: SIEM-AUTH-010
+    name: Local account added to a privileged group
+    category: authentication
+    severity: high
+    type: single
+    selection:
+      event.action: user_added_to_group
+      group.name: [sudo, wheel, admin, adm, root, docker]
+    group_by: [user.name, group.name]
+
+  - id: SIEM-AUTH-011
+    name: New local account created
+    category: authentication
+    severity: medium
+    type: single
+    selection: {event.action: user_created}
+    group_by: [user.name]
+
+  - id: SIEM-AUTH-012
+    name: Repeated sudo denials for one user
+    category: authentication
+    severity: medium
+    type: window
+    selection: {event.action: sudo_denied}
+    group_by: [user.name]
+    threshold: 3
+    window_seconds: 300
+
+  # ---------------------------------------------------------------- web (nginx, DVWA, Juice Shop)
+  - id: NGINX-SQLI-001
+    name: SQL injection probe burst from one source
+    category: web_attack
+    severity: high
+    type: window
+    selection: {event.action: http_request, tags: injection_syntax}
+    group_by: [source.ip]
+    threshold: 3
+    window_seconds: 60
+    service: http
+
+  - id: NGINX-XSS-001
+    name: Cross-site scripting probe burst from one source
+    category: web_attack
+    severity: high
+    type: window
+    selection: {event.action: http_request, tags: xss}
+    group_by: [source.ip]
+    threshold: 3
+    window_seconds: 60
+    service: http
+
+  - id: NGINX-TRAV-001
+    name: Path traversal probe burst from one source
+    category: web_attack
+    severity: high
+    type: window
+    selection: {event.action: http_request, tags: path_traversal}
+    group_by: [source.ip]
+    threshold: 2
+    window_seconds: 60
+    service: http
+
+  - id: NGINX-PROBE-001
+    name: Burst of probe-shaped HTTP requests from one source
+    category: web_attack
+    severity: medium
+    type: window
+    selection: {event.action: http_request, tags: probe_shaped}
+    group_by: [source.ip]
+    threshold: 5
+    window_seconds: 60
+    service: http
+
+  - id: NGINX-404-001
+    name: HTTP 404 burst from one source (content discovery / scanning)
+    category: web_attack
+    severity: medium
+    type: window
+    selection: {event.action: http_request, http.response.status_code: 404}
+    group_by: [source.ip]
+    threshold: 20
+    window_seconds: 60
+    service: http
+
+  - id: NGINX-SENS-001
+    name: Sensitive path or traversal request answered with success
+    category: web_attack
+    severity: high
+    type: single
+    selection:
+      event.action: http_request
+      tags: [sensitive_path, path_traversal]
+      http.response.status_code|lt: 300
+    filter: {url.original|re: '^/(robots\.txt|favicon\.ico)$'}
+    group_by: [source.ip, url.original]
+    service: http
+
+  - id: NGINX-SCAN-001
+    name: Known scanner user agent
+    category: web_attack
+    severity: low
+    type: single
+    selection: {event.action: http_request, tags: scanner_user_agent}
+    group_by: [source.ip]
+    service: http
+
+  # ---------------------------------------------------------------- hostile text in logs
+  - id: SIEM-INJ-001
+    name: Instruction-shaped text in an attacker-controlled log field
+    category: other
+    severity: medium
+    type: single
+    selection: {tags: instruction_shaped}
+    group_by: [source.ip]
+
+  # ---------------------------------------------------------------- baseline drift (snapshotters)
+  - id: SIEM-DRIFT-001
+    name: New listening port after the baseline period
+    category: service_anomaly
+    severity: medium
+    type: baseline
+    selection: {event.action: port_opened}
+    learn: {event.action: port_listening}
+    key: [destination.port, network.transport]
+    learning_seconds: 600
+
+  - id: SIEM-DRIFT-002
+    name: New container started after the baseline period
+    category: policy_drift
+    severity: low
+    type: baseline
+    selection: {event.action: container_started}
+    learn: {event.action: container_running}
+    key: [container.name, container.image.name]
+    learning_seconds: 600
+
+  # ---------------------------------------------------------------- collector health
+  - id: SIEM-COLL-001
+    name: Collector queue overflow - events dropped (evidence gap)
+    category: other
+    severity: medium
+    type: single
+    selection: {event.action: collector_overflow}
+    group_by: [aegis.source]
+    dedup_seconds: 3600

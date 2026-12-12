@@ -1,0 +1,71 @@
+# Layer 1 collector config for `harness siem run -c config/siem.example.yaml` (issue #8).
+#
+# Relative paths resolve against this file's directory. Secrets never live here: the ingest
+# bearer token and HMAC signing secret come from the environment variables named below.
+#
+#   export AEGIS_INGEST_TOKEN=...    # per-server token issued by Laravel (shown once, ING-01)
+#   export AEGIS_INGEST_SECRET=...   # per-server HMAC signing secret
+
+siem_source: aegis-siem
+sensor: docker-lab-collector-01
+db_path: ../runs/siem/events.sqlite
+queue_size: 10000
+batch_size: 500
+retention_days: 14
+retention_max_events: 2000000
+
+# Optional advisory target.ip per host alias (tools still resolve IPs from the signed scope).
+target_ips:
+  lab-web-01: 10.77.0.11
+  lab-web-02: 10.77.0.12
+
+ingest:
+  url: http://127.0.0.1:8000/api/v1/alerts/ingest   # HTTPS required for non-local hosts (ING-06)
+  token_env: AEGIS_INGEST_TOKEN
+  secret_env: AEGIS_INGEST_SECRET
+  flush_seconds: 2
+
+sources:
+  # sshd / sudo / useradd events from the SSH lab target (bind-mount its /var/log).
+  - id: lab-web-01-auth
+    type: file
+    path: /var/log/aegis-lab/lab-web-01/auth.log
+    format: auth
+    host_alias: lab-web-01
+    log_alias: lab-logs
+    log_file: auth.log
+
+  # Reverse-proxy access log in front of lab-web-02 / DVWA / Juice Shop.
+  - id: lab-web-02-nginx
+    type: file
+    path: /var/log/aegis-lab/lab-web-02/access.log
+    format: access
+    host_alias: lab-web-02
+    log_alias: lab-logs
+    log_file: nginx_access.log
+
+  # Container stdout/stderr via `docker logs --timestamps` (Apache combined / morgan combined).
+  - id: dvwa
+    type: docker_logs
+    container: dvwa
+    format: access
+    host_alias: dvwa
+    poll_seconds: 1
+
+  - id: juice-shop
+    type: docker_logs
+    container: juice-shop
+    format: access
+    host_alias: juice-shop
+    poll_seconds: 1
+
+  # Baseline drift: new containers and new listening ports.
+  - id: docker-ps
+    type: docker_ps
+    host_alias: docker-lab
+    poll_seconds: 15
+
+  - id: host-ports
+    type: listen_ports
+    host_alias: docker-lab
+    poll_seconds: 15
