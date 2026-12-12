@@ -1,54 +1,84 @@
-name: Build and release
+name: CI
+
+# The D34 merge gate: Python (ruff + pytest), Contracts (schema validation of the frozen v1
+# examples) and Laravel (pint + vite build + php artisan test). Package builds the wheel and
+# installs it on all three OSes. release.yml calls this workflow on v* tags, so a release
+# always ships the exact distribution these jobs built and checked.
+#
+# No path filters: a required check that is skipped never reports, and GitHub then blocks the
+# merge waiting for it.
 
 on:
   pull_request:
   push:
     branches:
+      # `main` after the rename requested on #15; `clean-main` until then.
       - main
-    tags:
-      - "v*"
+      - clean-main
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test package
+  python:
+    name: Python
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: harness
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: harness/pyproject.toml
 
-      - name: Install the package and test dependencies
+      - name: Install the package and dev dependencies
         run: python -m pip install ".[dev]"
+
+      - name: Lint (ruff, error classes only)
+        run: python -m ruff check --output-format=github .
 
       - name: Run the test suite
         run: python -m pytest
 
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install jsonschema
+        run: python -m pip install "jsonschema[format-nongpl]==4.26.0"
+
+      - name: Validate docs/contracts/examples against their schemas
+        run: python .github/scripts/check_contracts.py
+
   laravel:
-    name: Test web app (Laravel)
+    name: Laravel
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up PHP
         uses: shivammathur/setup-php@v2
@@ -60,6 +90,29 @@ jobs:
       - name: Install Composer dependencies
         run: composer install --no-interaction --no-progress --prefer-dist
 
+      # Report-only until the existing code is formatted (about 40 files; see #19). Remove
+      # continue-on-error in the PR that runs `vendor/bin/pint`.
+      - name: Check code style (Pint, report-only)
+        id: pint
+        continue-on-error: true
+        run: vendor/bin/pint --test
+
+      - name: Flag Pint findings
+        if: steps.pint.outcome == 'failure'
+        run: echo "::warning title=Pint (report-only)::vendor/bin/pint --test found style issues. Not blocking yet; see #19."
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build frontend assets
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
       - name: Prepare environment
         run: |
           cp .env.example .env
@@ -68,18 +121,18 @@ jobs:
       - name: Run PHPUnit
         run: php artisan test
 
-  build:
-    name: Build distribution
+  package:
+    name: Package
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: harness
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -117,7 +170,7 @@ jobs:
         run: sha256sum dist/* > dist/SHA256SUMS.txt
 
       - name: Upload distribution artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-distribution
           path: harness/dist/
@@ -125,7 +178,7 @@ jobs:
 
   install:
     name: Install on ${{ matrix.os }}
-    needs: build
+    needs: package
     strategy:
       fail-fast: false
       matrix:
@@ -136,12 +189,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Download the built distribution
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: python-distribution
           path: dist
@@ -162,30 +215,3 @@ jobs:
         run: |
           harness --help
           python -c "from importlib.metadata import version; import harness; from harness.report.build import TEMPLATES; from harness.skills.loader import load_skill; assert harness.__version__ == version('security-agent-harness'); assert load_skill('port_scan').name == 'port_scan'; assert (TEMPLATES / 'report.md.j2').is_file()"
-
-  release:
-    name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs:
-      - test
-      - install
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download the verified distribution
-        uses: actions/download-artifact@v4
-        with:
-          name: python-distribution
-          path: dist
-
-      - name: Create or update the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
-          fi
