@@ -23,6 +23,25 @@ from typing import Any, Sequence
 from harness.models import Claim, Observation
 from harness.util import new_id
 
+#: Mapping from Layer 1 inline SIEM rule IDs (PR #18) to Layer 2 deep corroboration rules.
+LAYER1_CORROBORATION_MAP: dict[str, tuple[str, ...]] = {
+    "NGINX-SQLI-001": ("http_sqli_probe", "http_injection_probe", "http_probe_campaign"),
+    "NGINX-XSS-001": ("http_xss_probe", "http_injection_probe", "http_probe_campaign"),
+    "NGINX-CMDI-001": ("http_cmd_injection_probe", "http_injection_probe", "http_probe_campaign"),
+    "NGINX-TRAV-001": ("http_traversal_probe", "http_probe_campaign"),
+    "NGINX-PROBE-001": ("http_probe_campaign", "scanner_user_agent"),
+    "NGINX-404-001": ("http_404_burst", "http_probe_campaign"),
+    "NGINX-SENS-001": ("sensitive_path_probe", "http_probe_campaign"),
+    "SIEM-SSH-001": ("auth_bruteforce",),
+    "SIEM-SSH-002": ("auth_success_after_burst", "auth_bruteforce"),
+}
+
+
+def corroboration_rules_for(siem_rule_id: str) -> tuple[str, ...]:
+    """Return the Layer 2 deep corroboration rule IDs matching a Layer 1 SIEM rule ID."""
+    return LAYER1_CORROBORATION_MAP.get(siem_rule_id.strip().upper(), ())
+
+
 #: The shipped rule set. Each entry is declarative on purpose: its thresholds live in the parser
 #: that computed them, so a rule cannot disagree with the evidence it cites about what it counted.
 DEFAULT_RULES: tuple[dict[str, Any], ...] = (
@@ -60,6 +79,7 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "auth_bruteforce",
+        "siem_rule_ids": ["SIEM-SSH-001", "SIEM-SSH-002"],
         "kind": "auth_summary",
         "requires": {"burst_detected": True},
         "statement": (
@@ -72,6 +92,7 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "auth_success_after_burst",
+        "siem_rule_ids": ["SIEM-SSH-002"],
         "kind": "auth_summary",
         "requires": {"success_after_burst": True},
         "statement": (
@@ -88,6 +109,7 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "http_probe_campaign",
+        "siem_rule_ids": ["NGINX-PROBE-001", "NGINX-SQLI-001", "NGINX-XSS-001", "NGINX-CMDI-001", "NGINX-TRAV-001", "NGINX-404-001", "NGINX-SENS-001"],
         "kind": "http_summary",
         "requires": {"campaign_detected": True},
         "statement": (
@@ -100,6 +122,7 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "http_traversal_probe",
+        "siem_rule_ids": ["NGINX-TRAV-001"],
         "kind": "http_event",
         "requires_contains": {"reasons": "path_traversal"},
         "statement": "A request for {path} from {src_ip} has a path-traversal shape and returned {status}.",
@@ -110,6 +133,7 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "http_injection_probe",
+        "siem_rule_ids": ["NGINX-SQLI-001", "NGINX-XSS-001", "NGINX-CMDI-001"],
         "kind": "http_event",
         "requires_contains": {"reasons": "injection_syntax"},
         "statement": "A request from {src_ip} carries injection syntax in {path} and returned {status}.",
@@ -119,7 +143,67 @@ DEFAULT_RULES: tuple[dict[str, Any], ...] = (
         "caveats": ["a 4xx response means the input was rejected, not that the endpoint is safe"],
     },
     {
+        "id": "http_sqli_probe",
+        "siem_rule_ids": ["NGINX-SQLI-001"],
+        "kind": "http_event",
+        "requires_contains": {"reasons": "sqli_probe"},
+        "statement": "SQL injection probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic SQL injection signature (DVWA/Juice Shop/generic)",
+        "caveats": ["a 4xx response indicates rejection; a 2xx/5xx requires manual verification of backend query impact"],
+    },
+    {
+        "id": "http_xss_probe",
+        "siem_rule_ids": ["NGINX-XSS-001"],
+        "kind": "http_event",
+        "requires_contains": {"reasons": "xss_probe"},
+        "statement": "Cross-site scripting (XSS) probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic XSS payload signature",
+        "caveats": ["log evidence confirms the payload was submitted; browser execution is not verified passively"],
+    },
+    {
+        "id": "http_cmd_injection_probe",
+        "siem_rule_ids": ["NGINX-CMDI-001"],
+        "kind": "http_event",
+        "requires_contains": {"reasons": "cmd_injection_probe"},
+        "statement": "OS command injection probe from {src_ip} targeting {path} returned HTTP {status}.",
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "the request line matches a deterministic shell metacharacter / command injection signature",
+        "caveats": ["a 4xx response indicates rejection; inspect server process logs if 2xx/5xx was returned"],
+    },
+    {
+        "id": "http_auth_burst",
+        "kind": "http_summary",
+        "requires": {"auth_burst_detected": True},
+        "statement": (
+            "HTTP authentication brute-force burst: {auth_failures} failed login requests "
+            "(401/403) from {top_auth_source} against web authentication endpoints."
+        ),
+        "assertion": "rule_derived",
+        "confidence": "high",
+        "confidence_basis": "counted directly from HTTP 401/403 responses to authentication routes in the log artifact",
+    },
+    {
+        "id": "http_404_burst",
+        "siem_rule_ids": ["NGINX-404-001"],
+        "kind": "http_summary",
+        "requires": {"http_404_burst_detected": True},
+        "statement": (
+            "HTTP 404 enumeration burst: {http_404_count} not-found responses from {top_404_source}, "
+            "consistent with directory or endpoint brute-forcing."
+        ),
+        "assertion": "rule_derived",
+        "confidence": "medium",
+        "confidence_basis": "counted directly from HTTP 404 responses in the log artifact",
+        "caveats": ["a broken frontend asset or crawler can also generate elevated 404 counts"],
+    },
+    {
         "id": "sensitive_path_probe",
+        "siem_rule_ids": ["NGINX-SENS-001"],
         "kind": "http_event",
         "requires_contains": {"reasons": "sensitive_path"},
         "statement": "A request for {path} from {src_ip} targets a sensitive path and returned {status}.",

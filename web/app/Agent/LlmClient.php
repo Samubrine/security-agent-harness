@@ -94,20 +94,16 @@ class LlmClient
 
                 $response = $http->post($this->baseUrl.'/chat/completions', $payload);
             } catch (ConnectionException $e) {
-                // If SSL certificate verification fails on Windows (cURL error 60), retry gracefully without verifying
+                // SVC-03: Outbound HTTP clients MUST NOT disable TLS verification.
                 if (str_contains($e->getMessage(), 'cURL error 60') || str_contains($e->getMessage(), 'certificate')) {
-                    try {
-                        $response = Http::timeout($this->timeout)
-                            ->withoutVerifying()
-                            ->acceptJson()
-                            ->when($this->apiKey, fn ($h) => $h->withToken($this->apiKey))
-                            ->post($this->baseUrl.'/chat/completions', $payload);
-                    } catch (ConnectionException $e2) {
-                        throw new LlmException('Could not reach the LLM gateway at '.$this->baseUrl.': '.$e2->getMessage(), 0, $e2);
-                    }
-                } else {
-                    throw new LlmException('Could not reach the LLM gateway at '.$this->baseUrl.': '.$e->getMessage(), 0, $e);
+                    throw new LlmException(
+                        'TLS certificate verification failed for the LLM gateway at '.$this->baseUrl
+                        .'. Run `python scripts/setup.py` or set AGENT_CA_BUNDLE to a valid PEM bundle.',
+                        0,
+                        $e,
+                    );
                 }
+                throw new LlmException('Could not reach the LLM gateway at '.$this->baseUrl.': '.$e->getMessage(), 0, $e);
             }
 
             if ($response->status() !== 429 || $attempt >= self::RATE_LIMIT_RETRIES) {

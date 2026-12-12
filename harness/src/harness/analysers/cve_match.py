@@ -44,6 +44,11 @@ _VERSION_HEAD = re.compile(
 )
 
 
+def default_web_snapshot_path() -> Path:
+    """Path to the bundled offline CVE snapshot covering lab services + DVWA/Juice Shop (D8)."""
+    return Path(__file__).resolve().parents[1] / "data" / "vuln_snapshot_2026.json"
+
+
 def severity_from_cvss(cvss: float) -> str:
     for threshold, label in SEVERITY_BANDS:
         if cvss >= threshold:

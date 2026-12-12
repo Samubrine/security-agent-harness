@@ -1,0 +1,186 @@
+<?php
+
+namespace App\Jobs;
+
+use App\Models\SecurityAlert;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Str;
+use Throwable;
+
+/**
+ * Asynchronous Layer 2 bridge: runs `python -m harness.cli investigate-alert --json`
+ * for an ingested SIEM alert and persists the validated `investigation_result_v1` payload.
+ */
+class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
+{
+    use Queueable;
+
+    public int $tries = 1;
+
+    public int $timeout = 240;
+
+    public function __construct(public readonly int $securityAlertId) {}
+
+    public function uniqueId(): string
+    {
+        return 'security-alert-'.$this->securityAlertId;
+    }
+
+    public function handle(): void
+    {
+        $alert = SecurityAlert::find($this->securityAlertId);
+        if ($alert === null) {
+            return;
+        }
+
+        $alert->update(['pipeline_status' => 'investigating', 'error_message' => null]);
+
+        $harness = config('agent.harness');
+        $llm = config('agent.llm');
+
+        $alertsDir = storage_path('app/harness-alerts');
+        if (! is_dir($alertsDir)) {
+            mkdir($alertsDir, 0775, true);
+        }
+
+        $safeName = preg_replace('/[^A-Za-z0-9._-]/', '_', $alert->alert_id) ?: ('alert-'.$alert->id);
+        $alertFile = $alertsDir.DIRECTORY_SEPARATOR.$safeName.'-'.Str::lower(Str::random(6)).'.json';
+        $runId = 'run-'.now()->utc()->format('Ymd\THis').'-'.Str::lower(Str::random(4));
+        $runsRoot = $harness['runs_dir'] ?? storage_path('app/harness-runs');
+        if (! is_dir($runsRoot)) {
+            mkdir($runsRoot, 0775, true);
+        }
+        $runDir = $runsRoot.DIRECTORY_SEPARATOR.$runId;
+
+        file_put_contents(
+            $alertFile,
+            json_encode($alert->inbound_payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT),
+        );
+
+        try {
+            $providerMode = (string) ($harness['provider_mode'] ?? 'live');
+            $command = [
+                (string) ($harness['python'] ?? 'python'),
+                '-m', 'harness.cli', 'investigate-alert',
+                '--alert-file', $alertFile,
+                '--scope', (string) ($harness['scope'] ?? ''),
+                '--public-key', (string) ($harness['public_key'] ?? ''),
+                '--provider-mode', $providerMode,
+                '--run-id', $runId,
+                '--out', $runDir,
+                '--json',
+            ];
+
+            if (! empty($harness['strict'])) {
+                $command[] = '--strict';
+            }
+
+            $mcp = (string) ($harness['mcp_config'] ?? '');
+            if ($mcp !== '' && is_file($mcp)) {
+                array_push($command, '--mcp-config', $mcp);
+            }
+
+            $eventsDb = (string) ($harness['events_db'] ?? '');
+            if ($eventsDb !== '' && is_file($eventsDb)) {
+                array_push($command, '--events-db', $eventsDb);
+            }
+
+            $queueDb = (string) ($harness['triage_queue_db'] ?? '');
+            if ($queueDb !== '') {
+                array_push($command, '--triage-queue-db', $queueDb);
+            }
+
+            $harnessRoot = (string) ($harness['root'] ?? base_path('../harness'));
+            $env = [
+                'PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src',
+                'PYTHONIOENCODING' => 'utf-8',
+                'COLUMNS' => '400',
+            ];
+
+            $planner = (string) ($harness['planner'] ?? 'scripted');
+            $baseUrl = (string) ($llm['base_url'] ?? '');
+            $apiKey = (string) ($llm['api_key'] ?? '');
+            if ($planner === 'llm' && $baseUrl !== '') {
+                $isLocal = str_contains($baseUrl, '127.0.0.1') || str_contains($baseUrl, 'localhost');
+                $backend = str_contains($baseUrl, ':11434') && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
+                array_push(
+                    $command,
+                    '--model-backend', $backend,
+                    '--model', (string) ($llm['model'] ?? 'qwen3:14b'),
+                    '--endpoint', $baseUrl,
+                );
+                if (! $isLocal) {
+                    $command[] = '--allow-remote-egress';
+                }
+                if ($apiKey !== '') {
+                    // SVC-01: credentials passed strictly via environment variable, never CLI args.
+                    $env['HARNESS_MODEL_API_KEY'] = $apiKey;
+                }
+            }
+
+            $result = Process::path($harnessRoot)
+                ->env($env)
+                ->timeout((int) ($harness['timeout'] ?? 180))
+                ->run($command);
+
+            $payload = $this->parseJsonPayload($result->output());
+            if (! $result->successful() || $payload === null) {
+                $why = trim($result->errorOutput()) ?: trim($result->output());
+                $alert->update([
+                    'pipeline_status' => 'failed',
+                    'processed_at' => now()->utc(),
+                    'error_message' => Str::limit(preg_replace('/\s+/', ' ', $why) ?: 'Harness exited '.$result->exitCode(), 500),
+                ]);
+
+                return;
+            }
+
+            // D31 / §8 defense-in-depth ceiling: high/critical alerts MUST NEVER auto-close as filtered_noise.
+            $pipelineStatus = (string) ($payload['pipeline_status'] ?? 'failed');
+            if ($pipelineStatus === 'filtered_noise' && in_array($alert->siem_severity, ['high', 'critical'], true)) {
+                $pipelineStatus = 'awaiting_review';
+                $payload['pipeline_status'] = 'awaiting_review';
+            }
+
+            $alert->update([
+                'pipeline_status' => $pipelineStatus,
+                'disposition' => $payload['investigation']['disposition'] ?? null,
+                'run_id' => $payload['investigation']['run_id'] ?? null,
+                'processed_at' => now()->utc(),
+                'result_payload' => $payload,
+                'error_message' => $payload['error'] ?? null,
+            ]);
+        } catch (Throwable $e) {
+            report($e);
+            $alert->update([
+                'pipeline_status' => 'failed',
+                'processed_at' => now()->utc(),
+                'error_message' => Str::limit($e->getMessage(), 500),
+            ]);
+        } finally {
+            if (is_file($alertFile)) {
+                @unlink($alertFile);
+            }
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function parseJsonPayload(string $output): ?array
+    {
+        $start = strpos($output, '{');
+        $end = strrpos($output, '}');
+        if ($start === false || $end === false) {
+            return null;
+        }
+        $decoded = json_decode(substr($output, $start, $end - $start + 1), true);
+
+        return is_array($decoded) && isset($decoded['schema_version'], $decoded['pipeline_status'])
+            ? $decoded
+            : null;
+    }
+}

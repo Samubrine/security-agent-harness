@@ -26,9 +26,14 @@ CLASS_SEVERITY: dict[str, str] = {
     "injection_attempt_observed": "medium",
     "auth_bruteforce": "high",
     "auth_success_after_burst": "high",
+    "http_auth_burst": "high",
+    "http_404_burst": "medium",
     "http_probe_campaign": "medium",
     "http_traversal_probe": "medium",
     "http_injection_probe": "high",
+    "http_sqli_probe": "high",
+    "http_xss_probe": "medium",
+    "http_cmd_injection_probe": "high",
     "sensitive_path_probe": "low",
     "scanner_user_agent": "info",
     "entry_point_cross_source": "high",
@@ -81,20 +86,34 @@ CLASSES: tuple[_Class, ...] = (
         ),
     ),
     _Class(
+        key="http_auth_burst",
+        title="HTTP credential brute force against web login endpoints",
+        rules=("http_auth_burst",),
+        status="confirmed",
+        narrative=(
+            "Repeated HTTP 401/403 authentication failures against web login routes are recorded "
+            "directly in the access log artifact."
+        ),
+    ),
+    _Class(
         key="http_probe_campaign",
         title="Automated reconnaissance against the web service",
         rules=(
             "http_probe_campaign",
+            "http_404_burst",
             "http_traversal_probe",
             "http_injection_probe",
+            "http_sqli_probe",
+            "http_xss_probe",
+            "http_cmd_injection_probe",
             "sensitive_path_probe",
             "scanner_user_agent",
         ),
         status="confirmed",
         narrative=(
-            "The access log contains requests whose shape - traversal sequences, injection syntax, "
-            "sensitive paths, self-declared scanners - shows deliberate probing. Response codes are "
-            "recorded with each request, so a refusal is not reported as a compromise."
+            "The access log contains requests whose shape - traversal sequences, SQLi/XSS/command "
+            "injection syntax, sensitive paths, self-declared scanners - shows deliberate probing. "
+            "Response codes are recorded with each request, so a refusal is not reported as a compromise."
         ),
     ),
     _Class(

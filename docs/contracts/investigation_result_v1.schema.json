@@ -42,12 +42,13 @@
         "queued",
         "investigating",
         "filtered_noise",
+        "awaiting_review",
         "out_of_scope",
         "awaiting_approval",
         "handled",
         "failed"
       ],
-      "description": "Overall alert lifecycle state across Layer 2 (filtering/investigation) and Layer 3 (governance-gated escalation). Note: Layer 2 noise filtering may auto-close low/medium alerts as filtered_noise, but MUST NOT auto-close high/critical alerts (which stay open for Owner review even if uncorroborated)."
+      "description": "Overall alert lifecycle state across Layer 2 (filtering/investigation) and Layer 3 (governance-gated escalation). Note: Layer 2 noise filtering may auto-close low/medium alerts as filtered_noise, but MUST NOT auto-close high/critical alerts (which stay open as awaiting_review for Owner review even if uncorroborated)."
     },
     "alert_summary": {
       "type": "object",
@@ -524,6 +525,24 @@
     {
       "if": {
         "properties": { "pipeline_status": { "const": "filtered_noise" } }
+      },
+      "then": {
+        "properties": {
+          "investigation": { "type": "object" },
+          "escalation": {
+            "type": "object",
+            "properties": {
+              "triggered": { "const": false },
+              "governance_mode": { "const": "not_triggered" },
+              "proposed_actions": { "maxItems": 0 }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "pipeline_status": { "const": "awaiting_review" } }
       },
       "then": {
         "properties": {
