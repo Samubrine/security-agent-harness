@@ -1,10 +1,16 @@
 # Layer 1 collector config for `harness siem run -c config/siem.example.yaml` (issue #8).
 #
-# Relative paths resolve against this file's directory. Secrets never live here: the ingest
-# bearer token and HMAC signing secret come from the environment variables named below.
+# Relative paths resolve against this file's directory. Secrets never live here: each server's
+# ingest bearer token and HMAC signing secret come from environment variables. Laravel binds a
+# token to one server and refuses an alert for any other host alias with 403 (ING-02), so every
+# alias below gets its own pair, named after it:
 #
-#   export AEGIS_INGEST_TOKEN=...    # per-server token issued by Laravel (shown once, ING-01)
-#   export AEGIS_INGEST_SECRET=...   # per-server HMAC signing secret
+#   export AEGIS_INGEST_TOKEN_LAB_WEB_01=...    # lab-web-01's token (shown once, ING-01)
+#   export AEGIS_INGEST_SECRET_LAB_WEB_01=...   # lab-web-01's HMAC signing secret
+#   ... and the same for LAB_WEB_02, DVWA, JUICE_SHOP and DOCKER_LAB.
+#
+# A server whose variables are missing stops `harness siem run` at start-up. To leave one out,
+# drop it from `servers`: its alerts are still stored and wait in the outbox until it is added.
 
 siem_source: aegis-siem
 sensor: docker-lab-collector-01
@@ -24,8 +30,15 @@ target_ips:
 
 ingest:
   url: http://127.0.0.1:8000/api/v1/alerts/ingest   # HTTPS required for non-local hosts (ING-06)
-  token_env: AEGIS_INGEST_TOKEN
-  secret_env: AEGIS_INGEST_SECRET
+  # One entry per host alias. `{}` derives the variable names from the alias; set `token_env` /
+  # `secret_env` to use others. A collector that watches a single server can skip `servers` and
+  # use AEGIS_INGEST_TOKEN / AEGIS_INGEST_SECRET instead.
+  servers:
+    lab-web-01: {}
+    lab-web-02: {}
+    dvwa: {}
+    juice-shop: {}
+    docker-lab: {}     # docker_ps / listen_ports drift alerts for the lab host itself
   flush_seconds: 2
 
 # The collector runs on the host (labnet is `internal: true`). Lab logs it tails as files are

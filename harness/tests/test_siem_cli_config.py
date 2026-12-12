@@ -240,6 +240,9 @@ def test_load_config_resolves_paths_against_the_config_file(tmp_path: Path, suff
         ({"sources": [_source(type="docker_logs", container="--privileged")]}, ValidationError),
         ({"sources": [_source(format="xml")]}, ValidationError),
         ({"sources": [_source(log_file="../../etc/passwd x")]}, ValidationError),
+        ({"ingest": {"url": "https://a.test/x", "servers": {"bad alias!": {}}}}, ValidationError),
+        ({"ingest": {"url": "https://a.test/x", "servers": {"h": {"token": "inline"}}}},
+         ValidationError),
         ({"queue_size": 1}, ValidationError),
         ({"surprise": True}, ValidationError),
     ],
@@ -331,10 +334,10 @@ def test_monitor_wires_the_sender_from_ingest_config(tmp_path: Path, monkeypatch
     monitor = Monitor(config)
     try:
         assert monitor.sender is not None
-        assert monitor.sender.client.url == "https://aegis.test/api/v1/alerts/ingest"
+        default = monitor.sender.router.default
+        assert default is not None and default.url == "https://aegis.test/api/v1/alerts/ingest"
     finally:
-        monitor.sender.client.close()  # type: ignore[union-attr]
-        monitor.store.close()
+        monitor.stop()  # closes the sender's clients and the store
 
 
 # --------------------------------------------------------------------------- ss fallback

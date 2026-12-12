@@ -23,7 +23,7 @@ from harness.siem.collectors import (
     ListenPortSnapshotter,
 )
 from harness.siem.config import SiemConfig, SourceConfig
-from harness.siem.ingest import IngestClient, IngestSender
+from harness.siem.ingest import IngestClient, IngestRouter, IngestSender
 from harness.siem.pipeline import Pipeline
 from harness.siem.rules import load_rules
 from harness.siem.store import EventStore
@@ -53,7 +53,7 @@ def build_collector(source: SourceConfig, config: SiemConfig, store: EventStore)
 
 
 class Monitor:
-    def __init__(self, config: SiemConfig, *, client: IngestClient | None = None,
+    def __init__(self, config: SiemConfig, *, client: IngestClient | IngestRouter | None = None,
                  on_batch: Callable[[object], None] | None = None) -> None:
         self.config = config
         self.store = EventStore(config.db)
@@ -64,11 +64,19 @@ class Monitor:
         self.collectors = [(s, build_collector(s, config, self.store)) for s in config.sources]
         self.source_hosts = {s.id: s.host_alias for s in config.sources}
         if client is None and config.ingest is not None:
-            token, secret = config.ingest.credentials()
-            client = IngestClient(config.ingest.url, token=token, secret=secret,
-                                  timeout_s=config.ingest.timeout_s,
-                                  allow_http_loopback=config.ingest.allow_http_loopback)
+            try:
+                client = IngestRouter.from_config(config.ingest)
+            except Exception:
+                self.store.close()
+                raise
         self.sender = IngestSender(self.store, client) if client is not None else None
+        if self.sender is not None:
+            unrouted = sorted({s.host_alias for s in config.sources
+                               if self.sender.router.client_for(s.host_alias) is None})
+            if unrouted:
+                log.warning("no ingest credentials for %s: their alerts are stored and held "
+                            "until those servers are added under ingest.servers",
+                            ", ".join(unrouted))
         self.stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
         self._on_batch = on_batch
@@ -85,6 +93,8 @@ class Monitor:
         self.stop_event.set()
         for thread in self._threads:
             thread.join(timeout=timeout_s)
+        if self.sender is not None:
+            self.sender.close()
         self.store.close()
 
     def run_forever(self) -> None:

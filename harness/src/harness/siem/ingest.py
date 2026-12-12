@@ -19,6 +19,11 @@ status; ``429``, ``5xx`` and transport errors are retried with capped exponentia
 
 Every attempt, retries included, takes a fresh timestamp and signature: a backed-off retry that
 reused its first headers would fall outside the receiver's 300 s window and come back ``401``.
+
+Each token is bound to one server, and an alert for any other ``target.host_alias`` is refused
+with a permanent ``403`` (ING-02). ``IngestRouter`` therefore picks the client by the alert's
+alias. An alert for an alias it holds no credentials for is never sent with the wrong token: it
+stays in the outbox until that server's credentials are configured.
 """
 
 from __future__ import annotations
@@ -29,12 +34,15 @@ import ipaddress
 import json
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 from urllib.parse import urlsplit
 
 import httpx
 
 from harness.siem.store import PERMANENT_STATUSES, EventStore
+
+if TYPE_CHECKING:
+    from harness.siem.config import IngestConfig
 
 SIGNATURE_VERSION = "v1"
 BACKOFF_BASE_S = 2.0
@@ -139,19 +147,77 @@ class IngestClient:
         return SendResult(alert_id, status, False, status in PERMANENT_STATUSES, error)
 
 
-class IngestSender:
-    """Drains the alert outbox through an ``IngestClient``."""
+class IngestRouter:
+    """One ``IngestClient`` per server alias (ING-02), plus an optional fallback for the rest.
 
-    def __init__(self, store: EventStore, client: IngestClient,
+    ``default`` is the single-server client: a collector that watches one host needs nothing
+    else. With ``servers`` and no ``default``, only the listed aliases are sent.
+    """
+
+    def __init__(self, default: IngestClient | None = None,
+                 servers: Mapping[str, IngestClient] | None = None) -> None:
+        self.default = default
+        self.servers = dict(servers or {})
+
+    @classmethod
+    def from_config(cls, settings: IngestConfig, *, url: str | None = None,
+                    factory: Callable[..., IngestClient] = IngestClient) -> IngestRouter:
+        """Build every client the config names. Raises if a listed server's variables are unset."""
+        def make(token: str, secret: str) -> IngestClient:
+            return factory(url or settings.url, token=token, secret=secret,
+                           timeout_s=settings.timeout_s,
+                           allow_http_loopback=settings.allow_http_loopback)
+
+        router = cls()
+        try:
+            for alias in settings.servers:
+                router.servers[alias] = make(*settings.server_credentials(alias))
+            default = settings.default_credentials()
+            if default is not None:
+                router.default = make(*default)
+        except Exception:
+            router.close()
+            raise
+        return router
+
+    def client_for(self, alias: str) -> IngestClient | None:
+        return self.servers.get(alias, self.default)
+
+    def hosts(self) -> frozenset[str] | None:
+        """The aliases this router can send for; None means every alias (there is a default)."""
+        return None if self.default is not None else frozenset(self.servers)
+
+    def close(self) -> None:
+        for client in {id(c): c for c in [self.default, *self.servers.values()] if c}.values():
+            client.close()
+
+
+class IngestSender:
+    """Drains the alert outbox, sending each alert with its own server's credentials."""
+
+    def __init__(self, store: EventStore, client: IngestClient | IngestRouter,
                  clock: Callable[[], float] = time.time) -> None:
         self.store = store
-        self.client = client
+        self.router = client if isinstance(client, IngestRouter) else IngestRouter(client)
         self._clock = clock
+
+    def close(self) -> None:
+        self.router.close()
+
+    def held(self) -> dict[str, int]:
+        """Unsent alerts per alias that no configured credential can send."""
+        return {host: n for host, n in self.store.unsent_by_host().items()
+                if self.router.client_for(host) is None}
 
     def flush(self, *, limit: int = 50) -> list[SendResult]:
         results: list[SendResult] = []
-        for alert in self.store.pending_alerts(limit=limit, now=self._clock()):
-            result = self.client.send(alert.payload)
+        hosts = self.router.hosts()
+        for alert in self.store.pending_alerts(limit=limit, now=self._clock(), hosts=hosts):
+            alias = str((alert.payload.get("target") or {}).get("host_alias") or alert.host)
+            client = self.router.client_for(alias)
+            if client is None:
+                continue  # no credentials for this server: wait, never send with another's
+            result = client.send(alert.payload)
             retry_at = None
             if not result.delivered and not result.permanent:
                 delay = min(BACKOFF_MAX_S, BACKOFF_BASE_S * (2 ** min(alert.send_attempts, 8)))

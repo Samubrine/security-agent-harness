@@ -68,7 +68,7 @@ rules:
     category: web_attack
     severity: high
     type: window
-    selection: {event.action: http_request, tags: injection_syntax}
+    selection: {event.action: http_request, tags: sqli_probe}
     group_by: [source.ip]
     threshold: 3
     window_seconds: 60

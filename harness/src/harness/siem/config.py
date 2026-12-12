@@ -2,12 +2,17 @@
 
 Secrets are never stored in this file: the ingest token and signing secret are read from the
 environment variables it names (``AEGIS_INGEST_TOKEN`` / ``AEGIS_INGEST_SECRET`` by default).
+
+Laravel binds each ingest token to one server and refuses an alert for any other
+``target.host_alias`` with a permanent ``403`` (ING-02). A collector that watches several hosts
+therefore lists them under ``ingest.servers``, each with its own token and secret.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -43,21 +48,64 @@ class SourceConfig(_Cfg):
         return value
 
 
+class ServerIngest(_Cfg):
+    """Where one server's ingest credentials live. Unset names derive from the alias:
+    ``juice-shop`` -> ``AEGIS_INGEST_TOKEN_JUICE_SHOP`` / ``AEGIS_INGEST_SECRET_JUICE_SHOP``."""
+
+    token_env: str | None = None
+    secret_env: str | None = None
+
+
 class IngestConfig(_Cfg):
     url: str
+    #: The single-server pair: used for every alias not listed in ``servers``.
     token_env: str = "AEGIS_INGEST_TOKEN"
     secret_env: str = "AEGIS_INGEST_SECRET"
+    #: Per-server credentials keyed by ``host_alias`` (ING-02: one token per server).
+    servers: dict[str, ServerIngest] = Field(default_factory=dict)
     timeout_s: float = 10.0
     allow_http_loopback: bool = True
     flush_seconds: float = 2.0
 
+    @field_validator("servers")
+    @classmethod
+    def _server_aliases(cls, value: dict[str, ServerIngest]) -> dict[str, ServerIngest]:
+        for alias in value:
+            if not re.fullmatch(ALIAS_PATTERN, alias):
+                raise ValueError(f"invalid server alias {alias!r}")
+        return value
+
     def credentials(self) -> tuple[str, str]:
-        token = os.environ.get(self.token_env, "")
-        secret = os.environ.get(self.secret_env, "")
-        if not token or not secret:
-            raise RuntimeError(
-                f"ingest needs ${self.token_env} and ${self.secret_env} set in the environment")
-        return token, secret
+        """The single-server pair. Raises if either variable is unset."""
+        return _read_pair(self.token_env, self.secret_env)
+
+    def default_credentials(self) -> tuple[str, str] | None:
+        """The single-server pair, or None when ``servers`` covers the hosts and it is unset.
+
+        With no ``servers`` it is the only credential there is, so a missing value is an error.
+        """
+        if not self.servers:
+            return self.credentials()
+        token, secret = os.environ.get(self.token_env, ""), os.environ.get(self.secret_env, "")
+        return (token, secret) if token and secret else None
+
+    def server_env(self, alias: str) -> tuple[str, str]:
+        entry = self.servers[alias]
+        suffix = re.sub(r"[^A-Z0-9]", "_", alias.upper())
+        return (entry.token_env or f"AEGIS_INGEST_TOKEN_{suffix}",
+                entry.secret_env or f"AEGIS_INGEST_SECRET_{suffix}")
+
+    def server_credentials(self, alias: str) -> tuple[str, str]:
+        """One listed server's pair. Raises if either variable is unset."""
+        return _read_pair(*self.server_env(alias))
+
+
+def _read_pair(token_env: str, secret_env: str) -> tuple[str, str]:
+    token = os.environ.get(token_env, "")
+    secret = os.environ.get(secret_env, "")
+    if not token or not secret:
+        raise RuntimeError(f"ingest needs ${token_env} and ${secret_env} set in the environment")
+    return token, secret
 
 
 class SiemConfig(_Cfg):

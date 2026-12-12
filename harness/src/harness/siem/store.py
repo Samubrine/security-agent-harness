@@ -23,7 +23,7 @@ import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Collection, Iterable, Iterator, Sequence
 
 from harness.siem.events import SiemEvent, iso
 
@@ -423,18 +423,38 @@ class EventStore:
                 "SELECT * FROM alerts WHERE status != 'closed' ORDER BY last_seen").fetchall()
         return [_alert_row(r) for r in rows]
 
-    def pending_alerts(self, *, limit: int = 50, now: float | None = None) -> list[AlertRow]:
-        """The outbox: alerts not yet accepted and not permanently refused, due for an attempt."""
+    def pending_alerts(self, *, limit: int = 50, now: float | None = None,
+                       hosts: Collection[str] | None = None) -> list[AlertRow]:
+        """The outbox: alerts not yet accepted and not permanently refused, due for an attempt.
+
+        ``hosts`` limits it to alerts the sender holds credentials for, so alerts for an
+        unconfigured server wait in place instead of filling every batch.
+        """
         due = now if now is not None else datetime.now(UTC).timestamp()
         marks = ",".join(str(s) for s in sorted(PERMANENT_STATUSES))
+        where, params = "", []
+        if hosts is not None:
+            if not hosts:
+                return []
+            where = f" AND host IN ({','.join('?' * len(hosts))})"
+            params = sorted(hosts)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM alerts WHERE sent_at IS NULL AND next_attempt_at <= ? AND "
-                f"(last_status IS NULL OR last_status NOT IN ({marks})) "
+                f"(last_status IS NULL OR last_status NOT IN ({marks})){where} "
                 "ORDER BY created_at, alert_id LIMIT ?",
-                (due, limit),
+                (due, *params, limit),
             ).fetchall()
         return [_alert_row(r) for r in rows]
+
+    def unsent_by_host(self) -> dict[str, int]:
+        """Alerts still in the outbox (not accepted, not refused), counted per host."""
+        marks = ",".join(str(s) for s in sorted(PERMANENT_STATUSES))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT host, COUNT(*) FROM alerts WHERE sent_at IS NULL AND "
+                f"(last_status IS NULL OR last_status NOT IN ({marks})) GROUP BY host").fetchall()
+        return {str(host): int(count) for host, count in rows}
 
     def record_send(
         self,

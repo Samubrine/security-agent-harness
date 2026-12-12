@@ -13,7 +13,14 @@ import httpx
 import pytest
 
 from harness.siem.alerts import SiemAlertV1
-from harness.siem.ingest import IngestClient, IngestSender, canonical_body, sign, verify
+from harness.siem.ingest import (
+    IngestClient,
+    IngestRouter,
+    IngestSender,
+    canonical_body,
+    sign,
+    verify,
+)
 from harness.siem.pipeline import Pipeline, replay_file
 from harness.siem.store import EventStore
 
@@ -24,6 +31,11 @@ CONTRACTS = Path(__file__).resolve().parents[2] / "docs" / "contracts"
 TOKEN = "tok-lab-web-01-test"
 SECRET = "sig-secret-test"
 NOW = 1_797_000_000
+URL = "https://aegis.test/api/v1/alerts/ingest"
+ALIASES = ("lab-web-01", "lab-web-02", "dvwa", "juice-shop")
+#: One token + signing secret per registered server, as Laravel issues them (ING-01/02).
+SERVERS = {alias: (f"tok-{alias}-test", SECRET if alias == "lab-web-01" else f"sig-{alias}-test")
+           for alias in ALIASES}
 
 STREAMS = [
     (FIXTURES / "logs" / "auth.log", "lab-web-01", "auth"),
@@ -158,11 +170,17 @@ def test_https_is_required_except_local_dev() -> None:
 
 
 class FakeLaravel:
-    """Implements the receiving side of section 9.2 (ING-03/04/05) for the sender tests."""
+    """Implements the receiving side of section 9.2 (ING-02/03/04/05) for the sender tests.
+
+    Like PR #22's controller, each token belongs to one server, and an alert whose
+    ``target.host_alias`` is not that server's alias is refused with ``403`` (ING-02).
+    """
 
     def __init__(self, schema: dict, *, fail_first: int = 0, status_override: int | None = None,
-                 clock=lambda: NOW):
+                 clock=lambda: NOW, servers: dict[str, tuple[str, str]] | None = None):
         self.validator = _validator(schema)
+        # token -> (secret, alias)
+        self.tokens = {tok: (sec, alias) for alias, (tok, sec) in (servers or SERVERS).items()}
         self.seen: dict[str, dict] = {}
         self.requests: list[httpx.Request] = []
         self.fail_first = fail_first
@@ -176,26 +194,36 @@ class FakeLaravel:
             return httpx.Response(503, json={"error": "busy"})
         if self.status_override:
             return httpx.Response(self.status_override, json={"error": "nope"})
-        if request.headers.get("Authorization") != f"Bearer {TOKEN}":
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if token not in self.tokens:
             return httpx.Response(401)
+        secret, alias = self.tokens[token]
         raw = request.content  # verify over the raw body before parsing (ING-03)
         ts = int(request.headers["X-AEGIS-Timestamp"])
-        if not verify(raw, secret=SECRET, timestamp=ts,
+        if not verify(raw, secret=secret, timestamp=ts,
                       signature=request.headers["X-AEGIS-Signature"], now=int(self.clock())):
             return httpx.Response(401)
         payload = json.loads(raw)
         if list(self.validator.iter_errors(payload)):
             return httpx.Response(422)
+        if payload["target"]["host_alias"] != alias:
+            return httpx.Response(403, json={"error": "host_alias does not match token"})
         if payload["alert_id"] in self.seen:
             return httpx.Response(200, json={"status": "duplicate"})
         self.seen[payload["alert_id"]] = payload
         return httpx.Response(202, json={"status": "accepted"})
 
 
-def _sender(store: EventStore, app: FakeLaravel, clock=lambda: NOW) -> IngestSender:
-    client = IngestClient("https://aegis.test/api/v1/alerts/ingest", token=TOKEN, secret=SECRET,
-                          transport=httpx.MockTransport(app), clock=clock)
-    return IngestSender(store, client, clock=clock)
+def _client(app: FakeLaravel, alias: str, clock=lambda: NOW) -> IngestClient:
+    token, secret = SERVERS[alias]
+    return IngestClient(URL, token=token, secret=secret, transport=httpx.MockTransport(app),
+                        clock=clock)
+
+
+def _sender(store: EventStore, app: FakeLaravel, clock=lambda: NOW,
+            aliases: tuple[str, ...] = ALIASES) -> IngestSender:
+    router = IngestRouter(servers={a: _client(app, a, clock) for a in aliases})
+    return IngestSender(store, router, clock=clock)
 
 
 def test_outbox_delivers_signed_schema_valid_alerts(populated: EventStore, schema: dict) -> None:
@@ -272,6 +300,79 @@ def test_rate_limit_is_retried_not_refused(populated: EventStore, schema: dict) 
     assert populated.retry_refused() == 0
 
 
+def test_one_token_for_every_host_is_refused_by_ing02(populated: EventStore,
+                                                     schema: dict) -> None:
+    # The bug the router exists for: lab-web-01's token used as the only credential.
+    app = FakeLaravel(schema)
+    sender = IngestSender(populated, _client(app, "lab-web-01"))
+    results = sender.flush(limit=500)
+    hosts = {r.alert_id: populated.get_alert(r.alert_id).host for r in results}  # type: ignore[union-attr]
+    assert {r.status for r in results if hosts[r.alert_id] == "lab-web-01"} == {202}
+    others = [r for r in results if hosts[r.alert_id] != "lab-web-01"]
+    assert others and all(r.status == 403 and r.permanent for r in others)
+
+
+def test_each_alert_is_sent_with_its_own_servers_credentials(populated: EventStore,
+                                                            schema: dict) -> None:
+    app = FakeLaravel(schema)
+    results = _sender(populated, app).flush(limit=500)
+    assert results and all(r.status == 202 for r in results)
+    for request in app.requests:
+        alias = json.loads(request.content)["target"]["host_alias"]
+        assert request.headers["Authorization"] == f"Bearer {SERVERS[alias][0]}"
+    assert {p["target"]["host_alias"] for p in app.seen.values()} == set(ALIASES)
+
+
+def test_alerts_for_an_unconfigured_server_are_held_not_refused(populated: EventStore,
+                                                                schema: dict) -> None:
+    app = FakeLaravel(schema)
+    first = _sender(populated, app, aliases=("lab-web-01",))
+    sent = first.flush(limit=500)
+    assert sent and all(r.status == 202 for r in sent)
+    assert {p["target"]["host_alias"] for p in app.seen.values()} == {"lab-web-01"}
+    held = first.held()
+    assert set(held) == {"lab-web-02", "dvwa", "juice-shop"}
+    assert populated.retry_refused() == 0  # waiting, not refused
+    # Once the other servers are registered, the held alerts go out with their own tokens.
+    later = _sender(populated, app).flush(limit=500)
+    assert len(later) == sum(held.values()) and all(r.status == 202 for r in later)
+    assert _sender(populated, app).held() == {}
+
+
+def test_router_from_config_reads_each_servers_environment(monkeypatch) -> None:
+    from harness.siem.config import IngestConfig
+
+    settings = IngestConfig(url=URL, servers={"lab-web-01": {}, "juice-shop": {
+        "token_env": "JS_TOKEN", "secret_env": "JS_SECRET"}})
+    for name in ("AEGIS_INGEST_TOKEN", "AEGIS_INGEST_SECRET", "AEGIS_INGEST_TOKEN_LAB_WEB_01",
+                 "AEGIS_INGEST_SECRET_LAB_WEB_01", "JS_TOKEN", "JS_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError, match="AEGIS_INGEST_TOKEN_LAB_WEB_01"):
+        IngestRouter.from_config(settings)
+    monkeypatch.setenv("AEGIS_INGEST_TOKEN_LAB_WEB_01", "t1")
+    monkeypatch.setenv("AEGIS_INGEST_SECRET_LAB_WEB_01", "s1")
+    with pytest.raises(RuntimeError, match="JS_TOKEN"):
+        IngestRouter.from_config(settings)
+    monkeypatch.setenv("JS_TOKEN", "t2")
+    monkeypatch.setenv("JS_SECRET", "s2")
+    router = IngestRouter.from_config(settings)
+    try:
+        # No single-server pair set: only the listed servers are sendable.
+        assert router.default is None
+        assert router.hosts() == {"lab-web-01", "juice-shop"}
+        assert router.client_for("dvwa") is None
+        assert router.client_for("juice-shop") is not router.client_for("lab-web-01")
+    finally:
+        router.close()
+    monkeypatch.setenv("AEGIS_INGEST_TOKEN", "t0")
+    monkeypatch.setenv("AEGIS_INGEST_SECRET", "s0")
+    router = IngestRouter.from_config(settings)
+    try:
+        assert router.hosts() is None and router.client_for("dvwa") is router.default
+    finally:
+        router.close()
+
+
 # --------------------------------------------------------------------------- live monitor
 def test_monitor_tails_detects_and_sends_in_real_time(tmp_path: Path, schema: dict) -> None:
     import time
@@ -288,9 +389,7 @@ def test_monitor_tails_detects_and_sends_in_real_time(tmp_path: Path, schema: di
                               log_file="auth.log", poll_seconds=0.05)],
     )
     app = FakeLaravel(schema)
-    client = IngestClient("https://aegis.test/api/v1/alerts/ingest", token=TOKEN, secret=SECRET,
-                          transport=httpx.MockTransport(app), clock=lambda: NOW)
-    monitor = Monitor(config, client=client)
+    monitor = Monitor(config, client=_client(app, "lab-web-01"))
     monitor.start()
     try:
         lines = (FIXTURES / "logs" / "auth.log").read_text(encoding="utf-8").splitlines()

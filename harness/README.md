@@ -52,8 +52,12 @@ restart neither loses nor duplicates a line. Queue overflow is counted, stored a
 
 New alerts become `siem_alert_v1` payloads in an outbox and are posted to
 `POST /api/v1/alerts/ingest` with `Authorization: Bearer`, `X-AEGIS-Timestamp` and
-`X-AEGIS-Signature: v1=<hex HMAC-SHA256(secret, "<ts>.<raw body>")>`. Token and signing secret are
-read from `AEGIS_INGEST_TOKEN` / `AEGIS_INGEST_SECRET`.
+`X-AEGIS-Signature: v1=<hex HMAC-SHA256(secret, "<ts>.<raw body>")>`. Laravel binds each token to
+one server and refuses alerts for any other `target.host_alias` (ING-02), so each alert is sent with
+its own server's token and signing secret: `ingest.servers` in the config lists the aliases, read
+from `AEGIS_INGEST_TOKEN_<ALIAS>` / `AEGIS_INGEST_SECRET_<ALIAS>` (e.g. `..._JUICE_SHOP`). Alerts
+for an alias with no credentials wait in the outbox. A single-server collector can use
+`AEGIS_INGEST_TOKEN` / `AEGIS_INGEST_SECRET` instead.
 
 ```bash
 harness siem replay tests/fixtures/logs/auth.log --host lab-web-01 --format auth --log-alias lab-logs --db runs/siem.sqlite

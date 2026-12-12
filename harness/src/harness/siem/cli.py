@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from harness.siem.config import SiemConfig, load_config
-from harness.siem.ingest import IngestClient, IngestSender
+from harness.siem.ingest import IngestClient, IngestRouter, IngestSender
 from harness.siem.pipeline import SUPPRESSIONS_STATE_KEY, Pipeline, replay_file
 from harness.siem.rules import load_rules
 from harness.siem.store import QUERY_MAX_LIMIT, EventStore
@@ -35,7 +35,7 @@ def _db(config: SiemConfig, db: Path | None) -> Path:
     return db if db is not None else config.db
 
 
-def _client(config: SiemConfig, url: str | None) -> IngestClient:
+def _client(config: SiemConfig, url: str | None) -> IngestRouter:
     ingest = config.ingest
     if url is None and ingest is None:
         raise typer.BadParameter("no ingest url: pass --url or set ingest.url in the config")
@@ -43,10 +43,8 @@ def _client(config: SiemConfig, url: str | None) -> IngestClient:
 
     settings = ingest or IngestConfig(url=url or "")
     try:
-        token, secret = settings.credentials()
-        return IngestClient(url or settings.url, token=token, secret=secret,
-                            timeout_s=settings.timeout_s,
-                            allow_http_loopback=settings.allow_http_loopback)
+        # Looked up through this module so tests can swap the transport.
+        return IngestRouter.from_config(settings, url=url, factory=IngestClient)
     except (RuntimeError, ValueError) as exc:
         # Missing credentials or a non-HTTPS endpoint are operator errors, not crashes.
         raise typer.BadParameter(str(exc)) from exc
@@ -115,15 +113,19 @@ def flush_cmd(
         _flush(store, _client(cfg, url))
 
 
-def _flush(store: EventStore, client: IngestClient) -> None:
+def _flush(store: EventStore, router: IngestRouter) -> None:
+    sender = IngestSender(store, router)
     try:
-        results = IngestSender(store, client).flush(limit=500)
+        results = sender.flush(limit=500)
+        held = sender.held()
     finally:
-        client.close()
+        sender.close()
     for result in results:
         mark = "ok" if result.delivered else ("refused" if result.permanent else "retry")
         console.print(f"{mark:7} {result.alert_id} {result.status or '-'} {result.error or ''}")
-    if not results:
+    for host, count in sorted(held.items()):
+        console.print(f"held    {count} alert(s) for {host}: no ingest credentials for that server")
+    if not results and not held:
         console.print("nothing to send")
 
 

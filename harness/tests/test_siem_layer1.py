@@ -186,6 +186,27 @@ def test_other_sources_do_not_share_a_window() -> None:
     assert all(engine.evaluate(decode(_failed(i, ip="10.77.0.45"))) == [] for i in range(4, 8))
 
 
+def _web(i: int, query: str) -> RawRecord:
+    return rec(f'10.77.0.44 - - [13/Dec/2026:08:31:{i:02d} +0000] "GET /search?q={query} '
+               f'HTTP/1.1" 200 12 "-" "curl/8"', "access", host="dvwa", origin=f"w:{query}:{i}")
+
+
+@pytest.mark.parametrize(
+    ("query", "fires"),
+    [
+        ("1%27%20UNION%20SELECT%20user,password%20FROM%20users--", True),
+        ("%3Cscript%3Ealert(1)%3C/script%3E", False),   # XSS: NGINX-XSS-001's job
+        ("127.0.0.1;cat%20/etc/passwd", False),          # command injection
+    ],
+)
+def test_sqli_rule_fires_only_on_sqli_probes(query: str, fires: bool) -> None:
+    probe = decode(_web(0, query))
+    assert "injection_syntax" in probe.tags  # all three share the umbrella tag
+    engine = _engine("NGINX-SQLI-001")
+    changes = [c for i in range(3) for c in engine.evaluate(decode(_web(i, query)))]
+    assert bool(changes) is fires
+
+
 def test_success_after_burst_sequence_rule() -> None:
     engine = _engine("SIEM-SSH-002")
     for i in range(8):
