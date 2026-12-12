@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Agent\Harness\RunOwnership;
 use App\Models\SecurityAlert;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -54,6 +55,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             mkdir($runsRoot, 0775, true);
         }
         $runDir = $runsRoot.DIRECTORY_SEPARATOR.$runId;
+        if ($alert->user_id !== null) {
+            // The run belongs to the alert's owner, and only they can open it (AUTHZ-01, D33).
+            app(RunOwnership::class)->record($runId, 'alert_pipeline', (int) $alert->user_id);
+        }
 
         file_put_contents(
             $alertFile,

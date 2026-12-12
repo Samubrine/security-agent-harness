@@ -4,7 +4,11 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Jobs\ProcessSecurityAlertJob;
+use App\Models\IngestToken;
 use App\Models\SecurityAlert;
+use App\Security\IngestRequestVerifier;
+use App\Support\Audit;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -13,14 +17,32 @@ class AlertIngestController extends Controller
     /**
      * POST /api/v1/alerts/ingest (siem_alert_v1)
      *
-     * Validates Bearer/HMAC when configured (ING-01..04), enforces alert_id idempotency (ING-05),
-     * persists SecurityAlert, and dispatches ProcessSecurityAlertJob asynchronously (202 Accepted).
+     * Order of checks, each answered with the status the Layer 1 sender expects:
+     *   413 body over the size limit (permanent)
+     *   401 unknown/revoked token, missing or stale timestamp, bad signature (ING-01..04, permanent)
+     *   422 payload fails siem_alert_v1 (permanent)
+     *   403 alert names a server other than the token's own (ING-02, permanent)
+     *   200 alert_id already received for this server (ING-05)
+     *   202 accepted; ProcessSecurityAlertJob runs asynchronously
+     * 429 comes from the `ingest` rate limiter before this method runs (ING-06).
      */
-    public function ingest(Request $request): JsonResponse
+    public function ingest(Request $request, IngestRequestVerifier $verifier): JsonResponse
     {
-        if (! $this->verifyIngestAuth($request)) {
+        $maxBytes = (int) config('agent.ingest.max_body_bytes', 1_048_576);
+        if (strlen($request->getContent()) > $maxBytes) {
+            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => 'body_too_large']);
+
+            return response()->json(['message' => 'Payload too large.'], 413);
+        }
+
+        [$token, $failure] = $verifier->verify($request);
+        if ($token === null) {
+            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => $failure]);
+
             return response()->json(['message' => 'Unauthorized ingest request.'], 401);
         }
+
+        $token->forceFill(['last_used_at' => now()])->saveQuietly();
 
         $validated = $request->validate([
             'schema_version' => ['required', 'string', 'in:1.0'],
@@ -51,31 +73,44 @@ class AlertIngestController extends Controller
             'metadata' => ['nullable', 'array'],
         ]);
 
-        // ING-05: idempotent on alert_id — duplicates return 200 OK without dispatching a new job.
-        $existing = SecurityAlert::where('alert_id', $validated['alert_id'])->first();
-        if ($existing !== null) {
-            return response()->json([
-                'alert_id' => $existing->alert_id,
-                'pipeline_status' => $existing->pipeline_status,
-                'duplicate' => true,
-                'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
-            ], 200);
+        // ING-02: a token speaks only for its own server.
+        $server = $token->server;
+        if ($server === null || $server->alias !== $validated['target']['host_alias']) {
+            Audit::record('ingest.rejected', $token->user_id, 'siem_token', $token, [
+                'reason' => 'server_mismatch',
+                'host_alias' => $validated['target']['host_alias'],
+            ]);
+
+            return response()->json(['message' => 'This token is not bound to the alert\'s server.'], 403);
         }
 
-        $alert = SecurityAlert::create([
-            'user_id' => $request->user()?->id,
-            'alert_id' => $validated['alert_id'],
-            'siem_source' => $validated['siem_source'],
-            'rule_id' => $validated['rule']['id'],
-            'rule_name' => $validated['rule']['name'],
-            'siem_severity' => $validated['rule']['severity'],
-            'host_alias' => $validated['target']['host_alias'],
-            'src_ip' => $validated['actor']['src_ip'] ?? null,
-            'log_file' => $validated['evidence_context']['log_file'] ?? null,
-            'pipeline_status' => 'queued',
-            'detected_at' => $validated['detected_at'],
-            'inbound_payload' => $validated,
-        ]);
+        // ING-05: idempotent per server — duplicates return 200 OK without dispatching a new job.
+        $existing = $this->existing($token, $validated['alert_id']);
+        if ($existing !== null) {
+            return $this->duplicate($existing);
+        }
+
+        try {
+            $alert = SecurityAlert::create([
+                'user_id' => $token->user_id,
+                'server_id' => $server->id,
+                'alert_id' => $validated['alert_id'],
+                'siem_source' => $validated['siem_source'],
+                'rule_id' => $validated['rule']['id'],
+                'rule_name' => $validated['rule']['name'],
+                'rule_category' => $validated['rule']['category'] ?? null,
+                'siem_severity' => $validated['rule']['severity'],
+                'host_alias' => $validated['target']['host_alias'],
+                'src_ip' => $validated['actor']['src_ip'] ?? null,
+                'log_file' => $validated['evidence_context']['log_file'] ?? null,
+                'pipeline_status' => 'queued',
+                'detected_at' => $validated['detected_at'],
+                'inbound_payload' => $validated,
+            ]);
+        } catch (UniqueConstraintViolationException) {
+            // Two deliveries of the same alert raced past the check above.
+            return $this->duplicate($this->existing($token, $validated['alert_id']));
+        }
 
         ProcessSecurityAlertJob::dispatch($alert->id);
 
@@ -113,31 +148,18 @@ class AlertIngestController extends Controller
         return response()->json($alert->toContractArray());
     }
 
-    private function verifyIngestAuth(Request $request): bool
+    private function existing(IngestToken $token, string $alertId): ?SecurityAlert
     {
-        $expectedToken = (string) config('agent.ingest.token', '');
-        $hmacSecret = (string) config('agent.ingest.hmac_secret', '');
-        $maxSkew = (int) config('agent.ingest.skew_seconds', 300);
+        return SecurityAlert::where('server_id', $token->server_id)->where('alert_id', $alertId)->first();
+    }
 
-        if ($expectedToken !== '') {
-            $provided = (string) $request->bearerToken();
-            if ($provided === '' || ! hash_equals($expectedToken, $provided)) {
-                return false;
-            }
-        }
-
-        if ($hmacSecret !== '') {
-            $timestamp = (string) $request->header('X-AEGIS-Timestamp', '');
-            $signature = (string) $request->header('X-AEGIS-Signature', '');
-            if ($timestamp === '' || ! ctype_digit($timestamp) || abs(time() - (int) $timestamp) > $maxSkew) {
-                return false;
-            }
-            $expectedSig = 'v1='.hash_hmac('sha256', $timestamp.'.'.$request->getContent(), $hmacSecret);
-            if ($signature === '' || ! hash_equals($expectedSig, $signature)) {
-                return false;
-            }
-        }
-
-        return true;
+    private function duplicate(SecurityAlert $existing): JsonResponse
+    {
+        return response()->json([
+            'alert_id' => $existing->alert_id,
+            'pipeline_status' => $existing->pipeline_status,
+            'duplicate' => true,
+            'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
+        ], 200);
     }
 }

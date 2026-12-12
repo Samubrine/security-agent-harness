@@ -22,7 +22,7 @@ $notImplemented = fn (string $issue) => fn () => response()->json([
 Route::prefix('v1/alerts')->name('api.v1.alerts.')->group(function () use ($notImplemented) {
     // Layer 1 -> Laravel. Per-server Bearer token + X-AEGIS-Timestamp + X-AEGIS-Signature (ING-01..07).
     Route::post('ingest', [AlertIngestController::class, 'ingest'])
-        ->middleware('throttle:60,1')
+        ->middleware('throttle:ingest')
         ->name('ingest');
 
     // Alert feed and detail, isolated per user_id (AUTHZ-01..04).

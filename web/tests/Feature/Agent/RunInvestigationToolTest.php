@@ -6,6 +6,7 @@ use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\ToolException;
 use App\Models\LogAnalyzer;
 use App\Models\SecurityScanner;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Process\PendingProcess;
 use Illuminate\Support\Facades\File;
@@ -15,6 +16,14 @@ use Tests\TestCase;
 class RunInvestigationToolTest extends TestCase
 {
     use RefreshDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // The tool runs for a signed-in owner; the runs it starts belong to them (D33).
+        $this->actingAs(User::factory()->create());
+    }
 
     /** Pretend to be the harness: write the recorded run where --out points, print the summary. */
     private function fakeHarness(string $status = 'completed', int $exit = 0): void

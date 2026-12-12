@@ -5,8 +5,11 @@ namespace Tests\Feature;
 use App\Agent\LlmClient;
 use App\Agent\LlmException;
 use App\Jobs\ProcessSecurityAlertJob;
+use App\Models\IngestToken;
 use App\Models\SecurityAlert;
+use App\Models\Server;
 use App\Models\User;
+use App\Security\IngestRequestVerifier;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Facades\Http;
@@ -57,22 +60,30 @@ class AlertPipelineTest extends TestCase
     public function test_ingest_dispatches_job_asynchronously_and_is_idempotent(): void
     {
         Queue::fake();
-        config(['agent.ingest.token' => 'test-siem-token', 'agent.ingest.hmac_secret' => 'test-hmac-secret']);
+        $server = Server::create([
+            'user_id' => User::factory()->create()->id,
+            'name' => 'lab-web-01',
+            'alias' => 'lab-web-01',
+            'address' => '10.77.0.11',
+        ]);
+        [, $token, $secret] = IngestToken::issue($server);
 
-        $payload = $this->sampleAlert();
-        $rawBody = json_encode($payload, JSON_UNESCAPED_SLASHES);
-        $ts = (string) time();
-        $sig = 'v1='.hash_hmac('sha256', $ts.'.'.$rawBody, 'test-hmac-secret');
+        $rawBody = json_encode($this->sampleAlert(), JSON_UNESCAPED_SLASHES);
+        $ts = time();
+        $headers = [
+            'HTTP_AUTHORIZATION' => 'Bearer '.$token,
+            'HTTP_X_AEGIS_TIMESTAMP' => (string) $ts,
+            'HTTP_X_AEGIS_SIGNATURE' => IngestRequestVerifier::sign($rawBody, $secret, $ts),
+            'CONTENT_TYPE' => 'application/json',
+            'HTTP_ACCEPT' => 'application/json',
+        ];
 
         // Missing auth -> 401
-        $this->postJson('/api/v1/alerts/ingest', $payload)->assertStatus(401);
+        $this->call('POST', '/api/v1/alerts/ingest', [], [], [], ['CONTENT_TYPE' => 'application/json', 'HTTP_ACCEPT' => 'application/json'], $rawBody)
+            ->assertStatus(401);
 
-        // Valid Bearer + HMAC -> 202 Accepted + queued job
-        $this->withHeaders([
-            'Authorization' => 'Bearer test-siem-token',
-            'X-AEGIS-Timestamp' => $ts,
-            'X-AEGIS-Signature' => $sig,
-        ])->postJson('/api/v1/alerts/ingest', $payload)
+        // Valid per-server Bearer + HMAC -> 202 Accepted + queued job
+        $this->call('POST', '/api/v1/alerts/ingest', [], [], [], $headers, $rawBody)
             ->assertStatus(202)
             ->assertJsonPath('alert_id', 'siem-20261213-0042')
             ->assertJsonPath('pipeline_status', 'queued');
@@ -80,11 +91,7 @@ class AlertPipelineTest extends TestCase
         Queue::assertPushed(ProcessSecurityAlertJob::class, 1);
 
         // Duplicate alert_id -> 200 OK without dispatching a second job (ING-05)
-        $this->withHeaders([
-            'Authorization' => 'Bearer test-siem-token',
-            'X-AEGIS-Timestamp' => $ts,
-            'X-AEGIS-Signature' => $sig,
-        ])->postJson('/api/v1/alerts/ingest', $payload)
+        $this->call('POST', '/api/v1/alerts/ingest', [], [], [], $headers, $rawBody)
             ->assertStatus(200)
             ->assertJsonPath('duplicate', true);
 
