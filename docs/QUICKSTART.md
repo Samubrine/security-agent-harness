@@ -31,7 +31,7 @@ providers need no model server, scanner, Docker daemon or network access.
 
 ```bash
 git clone https://github.com/Samubrine/security-agent-harness.git
-cd security-agent-harness
+cd security-agent-harness/harness   # the Python harness; the Laravel app is in ../web
 python -m venv .venv
 ```
 

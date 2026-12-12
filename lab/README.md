@@ -20,7 +20,7 @@ Three consequences are built into this directory rather than promised in a docum
    run on the developer's own machine, inside a network that cannot reach anything else. There is
    no configuration flag that points the harness at a third-party host, and the lab's address
    space is the one the frozen scope record already authorises
-   (`tests/fixtures/scope/lab_scope.json`).
+   (`harness/tests/fixtures/scope/lab_scope.json`).
 2. **Default-deny egress.** `labnet` is declared `internal: true`. Docker installs no
    masquerade/NAT rule for an internal network, so a container on it has no route to the
    internet: the agent cannot exfiltrate evidence, reach a remote model, or scan outward even if
@@ -54,7 +54,7 @@ That host has no container, no address on `labnet`, and no entry in the scope's 
 The decoy is not "blocked"; it does not exist. An out-of-scope destination with no implementation
 is the only version of this demonstration that cannot accidentally become real.
 
-`10.77.0.44` (the source of the seeded brute-force burst in `tests/fixtures/logs/auth.log`) is
+`10.77.0.44` (the source of the seeded brute-force burst in `harness/tests/fixtures/logs/auth.log`) is
 equally absent, for the same reason: an attacker's address appearing in a log is not an
 authorisation to touch it.
 
@@ -75,6 +75,8 @@ docker compose -f lab/docker-compose.yml --profile harness run --rm lab-harness 
               --out /workspace/runs/live-01
 ```
 
+Run it from the repository root; `/workspace/runs` is bind-mounted from `harness/runs/`.
+
 The harness image is built with its dependencies baked in. That is not an oversight: a container
 that installed packages at start-up would need exactly the internet access this lab exists to
 remove. For the same reason `nmap` is installed at build time, and the offline snapshot and
@@ -86,7 +88,7 @@ is read-only.
 
 ## Verified properties
 
-`tests/test_eval_metrics.py` parses this compose file and asserts, among other things, that
+`harness/tests/test_eval_metrics.py` parses this compose file and asserts, among other things, that
 `labnet` is the only network, that it is `internal: true`, that every service joins it, that no
 service publishes a host port, and that every static address here is inside the address list the
 scope fixture authorises. Those assertions are deliberately cheap, because the failure they guard

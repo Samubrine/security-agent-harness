@@ -54,11 +54,11 @@ flowchart LR
 | `list_investigations`, `get_investigation` | Membaca hasil investigasi sebelumnya agar tidak mengulang pekerjaan | `KnowledgeSource` (arsip temuan) |
 | `lookup_cve`, `search_cves` | Informasi publik: skor CVSS, jenis kelemahan (CWE), status *known exploited* CISA, tautan patch | `KnowledgeSource` (NVD) |
 
-Antarmuka web memakai desain dashboard AEGIS (`src/harness/web`): sidebar yang sama, token warna, dan mode terang/gelap. Dashboard harness sendiri kini menjadi halaman **Investigation workspace** di Laravel (`resources/js/workspace.js`, data dari `/investigations/runs`), dan setiap investigasi yang dijalankan agen punya tautan *Open full report in workspace*.
+Antarmuka web memakai desain dashboard AEGIS (`harness/src/harness/web`): sidebar yang sama, token warna, dan mode terang/gelap. Dashboard harness sendiri kini menjadi halaman **Investigation workspace** di Laravel (`web/resources/js/workspace.js`, data dari `/investigations/runs`), dan setiap investigasi yang dijalankan agen punya tautan *Open full report in workspace*.
 
 Contoh rantai otomatis untuk *"Apakah lab-web-01 aman?"*: `run_investigation(port_scan)`, lalu `lookup_cve` untuk CVE paling kritis yang ditemukan, lalu jawaban yang menyebut `run_id`, membedakan temuan *confirmed* dan *possible*, dan memberi langkah perbaikan.
 
-Batas keamanan: model hanya memilih **alat** dan **alias target** (`lab-web-01`, `lab-logs`, ...). Laravel memvalidasi argumen, harness memverifikasi scope bertanda tangan, dan output alat diperlakukan sebagai data tak tepercaya (banner di lab sengaja berisi *prompt injection*). Penalaran model (`<think>`) disimpan di `chat_messages.reasoning` dan bisa dibuka di UI. Kode: `app/Agent/`, konfigurasi: `config/agent.php`. Detail desain: [docs/design/09-agentic-chat.md](docs/design/09-agentic-chat.md).
+Batas keamanan: model hanya memilih **alat** dan **alias target** (`lab-web-01`, `lab-logs`, ...). Laravel memvalidasi argumen, harness memverifikasi scope bertanda tangan, dan output alat diperlakukan sebagai data tak tepercaya (banner di lab sengaja berisi *prompt injection*). Penalaran model (`<think>`) disimpan di `chat_messages.reasoning` dan bisa dibuka di UI. Kode: `web/app/Agent/`, konfigurasi: `web/config/agent.php`. Detail desain: [docs/design/09-agentic-chat.md](docs/design/09-agentic-chat.md).
 
 ---
 
@@ -297,7 +297,7 @@ Aplikasi menyediakan tombol switch langsung pada antarmuka `/chat/{id}` untuk me
 | Policy "ask" → persetujuan | Langkah berisiko (mis. memanggil server MCP pihak ketiga) dilewati dulu, lalu muncul tombol **Approve and run again / Decline**. |
 | Context resolver | Jika target belum jelas ("Scan the web server."), harness menampilkan form pilihan target dari scope bertanda tangan, model tidak menebak. |
 | Bukti, bukan tebakan LLM | Setiap hasil tool disimpan sebagai *evidence artifact* (SHA-256). Jawaban diperiksa otomatis: CVE id, skor CVSS, run id, klaim "exploited in the wild". |
-| MCP + skill baru | `mcp_servers/asset_inventory.py` (server MCP sungguhan) + skill `version_check`: membandingkan versi hasil scan dengan inventaris aset. Contoh: inventaris bilang Tomcat 9.0.31, scan melihat 9.0.30 → *conflict*. |
+| MCP + skill baru | `harness/mcp_servers/asset_inventory.py` (server MCP sungguhan) + skill `version_check`: membandingkan versi hasil scan dengan inventaris aset. Contoh: inventaris bilang Tomcat 9.0.31, scan melihat 9.0.30 → *conflict*. |
 
 Coba di chat: *"Was Tomcat on lab-web-01 really patched? Check against the asset inventory."* lalu klik **Approve**, dan *"Scan the web server."*
 
@@ -314,29 +314,33 @@ lewat <https://php.new>. Lalu, dari folder proyek:
 python scripts/setup.py          # Windows: python scripts\setup.py
 ```
 
-Skrip ini memeriksa semua prasyarat (dan memberi tahu persis apa yang kurang), membuat `.venv`, memasang harness,
+Skrip ini memeriksa semua prasyarat (dan memberi tahu persis apa yang kurang), membuat `harness/.venv`, memasang harness,
 membuat dan menandatangani scope lab, menjalankan `composer install`, membuat `.env`, kunci aplikasi, database +
-akun demo, `npm install`/`npm run build`, dan mengunduh bundel sertifikat CA jika PHP-mu tidak punya
+akun demo di `web/`, `npm install`/`npm run build`, dan mengunduh bundel sertifikat CA jika PHP-mu tidak punya
 (error `cURL error 60`), sehingga **tidak perlu mengubah `php.ini`**. Setelah selesai:
 
-1. Isi `LLM_API_KEY` di `.env` (minta key kelompok; contoh Groq gratis ada di `.env.example`).
-2. `php artisan serve`, buka <http://127.0.0.1:8000>, login `test@example.com` / `password`.
+1. Isi `LLM_API_KEY` di `web/.env` (minta key kelompok; contoh Groq gratis ada di `web/.env.example`).
+2. `cd web && php artisan serve`, buka <http://127.0.0.1:8000>, login `test@example.com` / `password`.
 
 `python scripts/setup.py --check` hanya memeriksa tanpa mengubah apa pun. Skrip aman diulang.
 
 #### Cara manual (langkah per langkah)
 
 ```bash
-# 1. Dependensi PHP & JS
+# 1. Dependensi PHP & JS (aplikasi Laravel ada di web/)
+cd web
 composer install
 npm install
+cd ..
 
-# 2. Harness Python (dipanggil oleh agen chat sebagai subprocess)
+# 2. Harness Python di harness/ (dipanggil oleh agen chat sebagai subprocess)
+cd harness
 python -m venv .venv
 .venv\Scripts\activate            # Windows  (Linux/macOS: source .venv/bin/activate)
 python -m pip install -e ".[dev]"
 python -m scripts.gen_scope_keypair --skip-if-exists
 python -m scripts.sign_lab_scope    # membuat scope lab yang ditandatangani
+cd ../web
 
 # 3. Environment: isi LLM_API_KEY dengan key gateway LLM ITS kelompok (JANGAN di-commit)
 cp .env.example .env
@@ -355,14 +359,15 @@ Akses di browser:
 - **Investigation workspace** (dashboard harness: overview, findings, evidence, trace playback, activity log, report): `http://127.0.0.1:8000/investigations`
 - **Akun Operator Demo:** Email: `test@example.com` | Password: `password`
 
-> Jika jawaban agen berisi *"The language model could not be reached"*, cek `LLM_API_KEY` di `.env` dan pastikan laptop bisa mengakses `senopati.its.ac.id` (mungkin perlu jaringan/VPN ITS).
+> Jika jawaban agen berisi *"The language model could not be reached"*, cek `LLM_API_KEY` di `web/.env` dan pastikan laptop bisa mengakses `senopati.its.ac.id` (mungkin perlu jaringan/VPN ITS).
 
 ---
 
 ### 🧪 Verifikasi Pengujian Otomatis (PHPUnit & PSR-12)
 
 ```bash
-# Jalankan seluruh unit & feature test (Relasi, Cascade, Polymorphic, & Eager Loading)
+# Jalankan seluruh unit & feature test (Relasi, Cascade, Polymorphic, & Eager Loading) dari web/
+cd web
 php artisan test
 
 # Hasil pengujian:
@@ -413,21 +418,21 @@ line. The carried-forward defects, with their reasons, are listed in
 
 ### Local browser dashboard
 
-After installing from source, start the dashboard from the repository root:
+After installing from source, start the dashboard from `harness/`:
 
 ```powershell
 .\.venv\Scripts\python.exe -m harness.dashboard
 ```
 
 Open http://127.0.0.1:8765. On Linux/macOS use `.venv/bin/python -m harness.dashboard`.
-The dashboard reads `runs/` and lets you switch investigations, filter findings, inspect
+The dashboard reads `harness/runs/` and lets you switch investigations, filter findings, inspect
 supporting observations and activity, and read or download the original Markdown report.
 Use Refresh records after running another investigation in the CLI. An empty workspace
 shows a getting-started message. Stop the server with Ctrl+C.
 
 It binds to loopback and only reads records; it does not launch investigations or expose signing
 keys. Use `--port 8766` to choose another port or `--runs <directory>` to view another run collection.
-Frontend files live in `src/harness/web/`: `index.html`, `style.css`, and `app.js`.
+Frontend files live in `harness/src/harness/web/`: `index.html`, `style.css`, and `app.js`.
 Edit and refresh the browser to see changes; no frontend build or Node installation is required.
 
 The dashboard is branded **AEGIS — Agentic Security Investigation System**. Appearance supports
@@ -438,7 +443,7 @@ the first matching recorded events. Missing stages are labelled as not recorded.
 Investigation trace provides recorded playback with play/pause, next-event, reset, speed, and
 scrubbing controls. It never executes tools. Original event timestamps are retained; playback
 spacing is clamped to 0.35–3 seconds at 1× for readability, rather than representing execution
-duration. Run frontend checks with `node --test tests/dashboard_frontend.cjs`.
+duration. Run frontend checks with `node --test tests/dashboard_frontend.cjs` from `harness/`.
 
 For a first installation and a complete deterministic investigation on Linux, macOS or Windows,
 follow the [Quick start](docs/QUICKSTART.md). The shorter reference commands below assume the
@@ -463,8 +468,8 @@ virtual environment. The wheel is platform-independent; the release workflow ins
 the exact same wheel on Linux, macOS and Windows before publishing it. `nmap` and Docker remain
 optional and are only needed for their corresponding providers and local lab.
 
-Maintainers publish a release by updating the version in `pyproject.toml` and
-`src/harness/__init__.py`, then pushing the matching tag (for example, version `0.2.0` uses tag
+Maintainers publish a release by updating the version in `harness/pyproject.toml` and
+`harness/src/harness/__init__.py`, then pushing the matching tag (for example, version `0.2.0` uses tag
 `v0.2.0`). GitHub Actions runs the tests, builds the wheel and source archive, verifies installation
 on all three operating systems, and attaches the distributions plus SHA-256 checksums to the GitHub
 release.
@@ -475,17 +480,18 @@ The default planner is a deterministic local stand-in, so a full investigation r
 with no model server, no scanner and no network:
 
 ```bash
-make install                 # create .venv and install the package + dev dependencies
-make test                    # the whole suite (728 tests, no network)
+make install                 # create harness/.venv and install the package + dev dependencies
+make test                    # the harness suite (no network); `make test-web` runs the Laravel suite
 make scope                   # generate a signing keypair and sign the lab scope record
 
-# One investigation. Artifacts, events, findings and the report land in runs/<id>/.
+# One investigation. Artifacts, events, findings and the report land in harness/runs/<id>/.
 make run SKILL=port_scan OBJECTIVE="Enumerate exposed services on lab-web-01."
 
 # Or drive the CLI directly. The scope record is signed, and the run verifies it against the
 # operator's public key: an unsigned record, or one checked only against the key it carries
 # itself, is refused before the model is ever called (--dev-embedded-key opts into that
 # development mode explicitly, and the report then says the authority was self-signed).
+cd harness
 .venv/bin/harness run \
   --skill port_scan \
   --objective "Enumerate exposed services on lab-web-01." \
@@ -557,37 +563,48 @@ than failing the run, and the deterministic fixture-backed provider answers the 
 
 ## Layout
 
-```text
-MEMORY.md                 bounded active working memory
-memory/BASELINE.md        stable human-curated memory loaded every run
-memory/long_term/         durable memory shards and the SQLite FTS5 index (local, gitignored)
-docs/design/              the design plan
-docs/dev/                 implementation notes, the interface contract, this project's audit
-src/harness/
-  runtime/                FSM, investigation loop, run assembly, replay and verification
-  llm/                    local-first model clients, prompts, schemas, the scripted planner
-  policy/                 signed scope, capability grants, allow/ask/deny engine, taint tracking
-  providers/              capability registry, necessity gate, router, native and MCP adapters
-  parsers/                deterministic readers for nmap XML, auth logs, access logs, MCP JSON
-  analysers/              rule engine, offline CVE matching, cross-provider correlator
-  findings/               finding construction and the provenance validator
-  memory/                 baseline/active/long-lived memory, compaction, curation
-  context/                tiered context assembly and spotlighting
-  report/                 report rendering from a recorded run directory
-  skills/                 declarative skills (port_scan, log_analysis, entry_point)
-lab/                      docker-compose targets on an internal, egress-free network
-eval/                     scenarios, ground truth, metrics, runner
-scripts/                  scope keypair generation and signing
-tests/                    unit, contract, scenario and end-to-end tests, plus fixtures
+The repository holds two applications that talk over a frozen JSON contract, plus what they share:
 
-# Laravel Relational Platform Architecture (Week 9 PBKK)
-app/                      Laravel application core (Models, Controllers)
-  Http/Controllers/       ChatSessionController (Nested Eager Loading, N+1 Optimization)
-  Models/                 User, ChatSession, ChatMessage, ToolExecutionLog, SecurityScanner, MalwareScanner, LogAnalyzer
-database/
-  migrations/             Relational migrations with foreign key constraints & onDelete('cascade')
-  factories/              Model factories for dummy relational data generation
-  seeders/                DatabaseSeeder for Kelompok 6 members & realistic security investigations
-resources/views/
-  chat/                   Chat sessions index & show with live query benchmark analyzer
+```text
+README.md, Makefile       entry points (`make help`)
+.github/workflows/        CI: harness tests + wheel build (harness/), Laravel tests (web/)
+scripts/setup.py          one-command setup for the whole stack
+docs/
+  contracts/              siem_alert_v1 and investigation_result_v1 JSON schemas + examples
+  design/                 the design plan, decisions (D1–D34), UI design system and specimen
+  dev/                    implementation notes, the interface contract, audits
+lab/                      docker-compose targets on an internal, egress-free network
+
+harness/                  Python: Layer 1 SIEM + Layer 2 investigation + Layer 3 escalation
+  pyproject.toml          package metadata; `harness` console entry point
+  MEMORY.md, memory/      bounded active working memory and the curated baseline
+  config/                 shipped MCP server configuration
+  mcp_servers/            bundled MCP servers (asset inventory)
+  scripts/                scope keypair generation and signing (`python -m scripts.<name>`)
+  eval/                   scenarios, ground truth, metrics, runner
+  tests/                  pytest suite, fixtures (also replayed by web/ tests), dashboard node test
+  src/harness/
+    siem/                 Layer 1: collectors, normalizer, inline rules, SQLite store, ingest (#8)
+    runtime/              FSM, investigation loop, run assembly, replay and verification
+    llm/                  local-first model clients, prompts, schemas, the scripted planner
+    policy/               signed scope, capability grants, allow/ask/deny engine, taint, egress
+    providers/            capability registry, necessity gate, router, native and MCP adapters
+    parsers/              deterministic readers for nmap XML, auth logs, access logs, MCP JSON
+    analysers/            rule engine, offline CVE matching, cross-provider correlator
+    findings/             finding construction and the provenance validator
+    escalation/           Layer 3: action proposals, governance bridge, incident handler (#13)
+    memory/ context/ report/ skills/ web/
+
+web/                      Laravel: operator UI, alert ingest/approval API, chat agent
+  app/
+    Agent/                chat agent loop, tools, and the bridge that runs the Python harness
+    Http/Controllers/     chat, investigations, profile
+    Jobs/                 queued work, e.g. ProcessSecurityAlertJob (#11)
+    Models/               User, ChatSession, ChatMessage, ToolExecutionLog, ...
+    Policies/             per-user ownership policies (AUTHZ-01..04, #9)
+  config/agent.php        LLM gateway and harness location (defaults to ../harness)
+  database/               migrations, factories, seeders
+  resources/views/        Blade views (chat, investigations, auth, profile)
+  routes/                 web.php, auth.php, api.php (/api/v1/alerts stubs, #7)
+  tests/                  PHPUnit feature tests
 ```
