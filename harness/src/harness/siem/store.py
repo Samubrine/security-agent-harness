@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS state (
 
 ALERT_STATUSES = ("new", "triaging", "triaged", "closed")
 
-#: Alerts the ingest endpoint refused for a reason a retry cannot fix (ING spec: 401/403/422).
+#: Alerts the ingest endpoint refused for a reason a retry cannot fix (issue #9 status table:
+#: 401/403/413/422; 400/404 are treated the same way). 429 and 5xx are not in here: they retry.
 PERMANENT_STATUSES = frozenset({400, 401, 403, 404, 413, 422})
 
 
@@ -454,11 +455,16 @@ class EventStore:
             self._conn.commit()
 
     def retry_refused(self) -> int:
-        """Put permanently refused alerts back in the outbox (after fixing a token, say)."""
+        """Put permanently refused alerts back in the outbox (after fixing a token, say).
+
+        Alerts waiting out a 429/5xx backoff are left alone: they are not refused, and resetting
+        them would skip the backoff.
+        """
+        marks = ",".join(str(s) for s in sorted(PERMANENT_STATUSES))
         with self._lock:
             return self._conn.execute(
                 "UPDATE alerts SET last_status = NULL, next_attempt_at = 0 "
-                "WHERE sent_at IS NULL AND last_status IS NOT NULL").rowcount
+                f"WHERE sent_at IS NULL AND last_status IN ({marks})").rowcount
 
     def set_alert_status(self, alert_id: str, status: str) -> None:
         if status not in ALERT_STATUSES:

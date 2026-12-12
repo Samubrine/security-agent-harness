@@ -160,12 +160,14 @@ def test_https_is_required_except_local_dev() -> None:
 class FakeLaravel:
     """Implements the receiving side of section 9.2 (ING-03/04/05) for the sender tests."""
 
-    def __init__(self, schema: dict, *, fail_first: int = 0, status_override: int | None = None):
+    def __init__(self, schema: dict, *, fail_first: int = 0, status_override: int | None = None,
+                 clock=lambda: NOW):
         self.validator = _validator(schema)
         self.seen: dict[str, dict] = {}
         self.requests: list[httpx.Request] = []
         self.fail_first = fail_first
         self.status_override = status_override
+        self.clock = clock
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -179,7 +181,7 @@ class FakeLaravel:
         raw = request.content  # verify over the raw body before parsing (ING-03)
         ts = int(request.headers["X-AEGIS-Timestamp"])
         if not verify(raw, secret=SECRET, timestamp=ts,
-                      signature=request.headers["X-AEGIS-Signature"], now=NOW):
+                      signature=request.headers["X-AEGIS-Signature"], now=int(self.clock())):
             return httpx.Response(401)
         payload = json.loads(raw)
         if list(self.validator.iter_errors(payload)):
@@ -233,13 +235,41 @@ def test_transient_failure_is_retried_with_backoff(populated: EventStore, schema
     assert again[retried].delivered
 
 
-def test_permanent_refusal_is_recorded_and_not_retried(populated: EventStore,
-                                                       schema: dict) -> None:
-    app = FakeLaravel(schema, status_override=403)
+def test_retry_is_resigned_with_a_fresh_timestamp(populated: EventStore, schema: dict) -> None:
+    # The retry lands well past the 300 s window of the first attempt: it only verifies if the
+    # sender signs again at send time instead of replaying the first attempt's headers.
+    clock = [float(NOW)]
+    app = FakeLaravel(schema, fail_first=1, clock=lambda: clock[0])
+    sender = _sender(populated, app, clock=lambda: clock[0])
+    first = sender.flush(limit=1)
+    assert first[0].status == 503
+    clock[0] += 600
+    again = {r.alert_id: r for r in sender.flush(limit=500)}
+    assert again[first[0].alert_id].status == 202
+    attempts = [r for r in app.requests
+                if json.loads(r.content)["alert_id"] == first[0].alert_id]
+    assert len(attempts) == 2
+    assert [int(r.headers["X-AEGIS-Timestamp"]) for r in attempts] == [NOW, NOW + 600]
+    assert attempts[0].headers["X-AEGIS-Signature"] != attempts[1].headers["X-AEGIS-Signature"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 413, 422])
+def test_permanent_refusal_is_recorded_and_not_retried(populated: EventStore, schema: dict,
+                                                       status: int) -> None:
+    app = FakeLaravel(schema, status_override=status)
     results = _sender(populated, app).flush(limit=500)
-    assert results and all(r.permanent for r in results)
+    assert results and all(r.permanent and r.status == status for r in results)
     assert _sender(populated, app).flush(limit=500) == []
     assert populated.retry_refused() == len(results)
+
+
+def test_rate_limit_is_retried_not_refused(populated: EventStore, schema: dict) -> None:
+    app = FakeLaravel(schema, status_override=429)
+    results = _sender(populated, app).flush(limit=500)
+    # 429 stops the round after the first request; the alert stays queued for a later retry.
+    assert len(results) == 1
+    assert results[0].status == 429 and not results[0].permanent and not results[0].delivered
+    assert populated.retry_refused() == 0
 
 
 # --------------------------------------------------------------------------- live monitor
