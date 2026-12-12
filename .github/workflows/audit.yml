@@ -1,0 +1,138 @@
+name: Audit
+
+# Report-only dependency audits (#19): pip-audit for the harness, composer audit and npm audit
+# for the web app. A finding never fails the run. It shows up as a warning annotation and in the
+# job summary. None of these jobs is a required check.
+#
+# Advisories are published independently of our code, so a new one would turn every PR red if
+# these ran on all of them. Instead they run when a dependency manifest changes, on every push to
+# main, weekly, and on demand.
+
+on:
+  pull_request:
+    paths: &manifests
+      - harness/pyproject.toml
+      - web/composer.json
+      - web/composer.lock
+      - web/package.json
+      - web/package-lock.json
+      - .github/workflows/audit.yml
+  push:
+    branches:
+      - main
+    paths: *manifests
+  schedule:
+    # Mondays 01:17 UTC (08:17 WIB).
+    - cron: "17 1 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    name: pip-audit (harness)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: python -m pip install "pip-audit==2.10.1"
+
+      # The harness has no lockfile, so this audits what its pyproject.toml ranges resolve to
+      # today, which is also what a fresh `pip install` would get.
+      - name: Audit the harness dependencies
+        run: |
+          set +e
+          python -m pip_audit --progress-spinner off --desc on --format markdown . > audit.md
+          status=$?
+          set -e
+          {
+            echo "## pip-audit (harness)"
+            echo
+            if [ -s audit.md ]; then cat audit.md; else echo "No known vulnerabilities found."; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning title=pip-audit::pip-audit exited $status for harness/. See the job summary."
+          fi
+
+  composer-audit:
+    name: composer audit (web)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          tools: composer
+          coverage: none
+
+      # --locked reads composer.lock directly, so nothing has to be installed first.
+      - name: Audit the Composer lockfile
+        run: |
+          set +e
+          composer audit --locked --no-interaction --format=plain > audit.txt 2>&1
+          status=$?
+          set -e
+          {
+            echo "## composer audit (web)"
+            echo
+            echo '```'
+            cat audit.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning title=composer audit::composer audit exited $status for web/ (1 = vulnerable, 2 = abandoned packages). See the job summary."
+          fi
+
+  npm-audit:
+    name: npm audit (web)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # --package-lock-only reads package-lock.json directly, so nothing has to be installed.
+      - name: Audit the npm lockfile
+        run: |
+          set +e
+          npm audit --package-lock-only > audit.txt 2>&1
+          status=$?
+          set -e
+          {
+            echo "## npm audit (web)"
+            echo
+            echo '```'
+            cat audit.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning title=npm audit::npm audit exited $status for web/. See the job summary."
+          fi
