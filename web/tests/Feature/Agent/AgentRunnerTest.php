@@ -41,7 +41,8 @@ class AgentRunnerTest extends TestCase
 
     public function test_the_agent_chains_tools_it_chose_and_logs_each_call(): void
     {
-        $runId = $this->seedRecordedRun();
+        $session = $this->sessionWithQuestion('Is lab-web-01 safe?');
+        $runId = $this->seedRecordedRun(owner: $session->user);
         Http::fake([
             'nvd.test/*' => Http::response($this->nvdRecord()),
             'llm.test/*' => Http::sequence()
@@ -50,7 +51,6 @@ class AgentRunnerTest extends TestCase
                 ->push($this->llmReply("**Verdict: at risk.** Run `{$runId}` found Tomcat 9.0.30 (CVE-2020-1938, CVSS 9.8, exploited in the wild).", [], 120)),
         ]);
 
-        $session = $this->sessionWithQuestion('Is lab-web-01 safe?');
         $reply = app(AgentRunner::class)->respond($session);
 
         $this->assertSame('assistant', $reply->role);
@@ -96,14 +96,15 @@ class AgentRunnerTest extends TestCase
     public function test_the_loop_stops_at_the_step_limit_and_still_answers(): void
     {
         config(['agent.max_steps' => 2]);
-        $this->seedRecordedRun();
+        $session = $this->sessionWithQuestion('loop forever');
+        $this->seedRecordedRun(owner: $session->user);
         Http::fake(['llm.test/*' => Http::sequence()
             ->push($this->llmReply('', [['list_investigations', []]]))
             ->push($this->llmReply('', [['list_investigations', []]]))
             ->push($this->llmReply('Here is what I have so far.')),
         ]);
 
-        $reply = app(AgentRunner::class)->respond($this->sessionWithQuestion('loop forever'));
+        $reply = app(AgentRunner::class)->respond($session);
 
         $this->assertSame('Here is what I have so far.', $reply->content);
         $this->assertSame(2, ToolExecutionLog::count());

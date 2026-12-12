@@ -32,8 +32,8 @@ class InvestigationWorkspaceTest extends TestCase
 
     public function test_it_serves_run_records_in_the_dashboard_format(): void
     {
-        $runId = $this->seedRecordedRun();
         $user = User::factory()->create();
+        $runId = $this->seedRecordedRun(owner: $user);
 
         $this->actingAs($user)->getJson(route('investigations.runs'))
             ->assertOk()
@@ -45,6 +45,30 @@ class InvestigationWorkspaceTest extends TestCase
             ->assertJsonCount(5, 'findings')
             ->assertJsonStructure(['run', 'findings', 'observations', 'events', 'gaps', 'report'])
             ->assertJsonPath('run.skill', 'port_scan');
+    }
+
+    public function test_another_users_runs_are_invisible_and_not_found(): void
+    {
+        $owner = User::factory()->create();
+        $runId = $this->seedRecordedRun(owner: $owner);
+        $other = User::factory()->create();
+
+        // T-01 / AUTHZ-04: someone else's run reads exactly like one that does not exist.
+        $this->actingAs($other)->getJson(route('investigations.runs'))
+            ->assertOk()
+            ->assertJsonCount(0);
+        $this->actingAs($other)->getJson(route('investigations.run', $runId))
+            ->assertNotFound();
+
+        $this->actingAs($owner)->getJson(route('investigations.run', $runId))->assertOk();
+    }
+
+    public function test_a_run_with_no_recorded_owner_is_visible_to_nobody(): void
+    {
+        $runId = $this->seedRecordedRun();
+
+        $this->actingAs(User::factory()->create())->getJson(route('investigations.run', $runId))
+            ->assertNotFound();
     }
 
     public function test_unknown_or_traversing_run_ids_are_not_found(): void

@@ -7,6 +7,7 @@ use App\Agent\ApprovalLedger;
 use App\Agent\ClaimChecker;
 use App\Agent\Harness\HarnessRunner;
 use App\Agent\Harness\RunArchive;
+use App\Agent\Harness\RunOwnership;
 use App\Agent\Harness\SkillCatalog;
 use App\Agent\LlmClient;
 use App\Agent\Progress;
@@ -18,9 +19,23 @@ use App\Agent\Tools\LookupCveTool;
 use App\Agent\Tools\NvdClient;
 use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\SearchCvesTool;
+use App\Security\IngestRequestVerifier;
+use App\Support\Audit;
+use Illuminate\Auth\Events\Failed;
+use Illuminate\Auth\Events\Lockout;
+use Illuminate\Auth\Events\Login;
+use Illuminate\Auth\Events\Logout;
+use Illuminate\Auth\Events\PasswordReset;
+use Illuminate\Auth\Events\Registered;
+use Illuminate\Auth\Events\Verified;
+use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Validation\Rules\Password;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -34,7 +49,9 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(ApprovalLedger::class);
         $this->app->singleton(LlmClient::class, fn () => LlmClient::fromConfig());
         $this->app->singleton(HarnessRunner::class, fn () => HarnessRunner::fromConfig());
-        $this->app->singleton(RunArchive::class, fn () => RunArchive::fromConfig());
+        $this->app->singleton(RunOwnership::class);
+        $this->app->singleton(RunArchive::class, fn (Application $app) => RunArchive::fromConfig($app->make(RunOwnership::class)));
+        $this->app->singleton(IngestRequestVerifier::class, fn () => IngestRequestVerifier::fromConfig());
         $this->app->bind(SkillCatalog::class, fn () => SkillCatalog::fromConfig());
         $this->app->singleton(NvdClient::class, fn () => NvdClient::fromConfig());
 
@@ -64,6 +81,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        $this->bootSecurityBaseline();
+
         // PHP on Windows often ships without a CA bundle (cURL error 60). the root scripts/setup.py downloads
         // one and sets AGENT_CA_BUNDLE, so teammates never have to edit php.ini.
         $bundle = config('agent.ca_bundle')
@@ -85,5 +104,42 @@ class AppServiceProvider extends ServiceProvider
         if ($bundle && is_file($bundle)) {
             Http::globalOptions(['verify' => $bundle]);
         }
+    }
+
+    /**
+     * Authentication, rate-limit and audit defaults from docs/design/auth-and-ai-governance.md.
+     */
+    private function bootSecurityBaseline(): void
+    {
+        // AUTHN-01..03: length over composition, no rotation, breached-password check (NIST SP 800-63B-4).
+        // 15 characters while password is the only factor; drops to 8 only once 2FA exists.
+        Password::defaults(fn () => Password::min(15)->uncompromised());
+
+        // ING-06: per token, plus a per-IP ceiling so rotating made-up tokens does not bypass it.
+        RateLimiter::for('ingest', fn (Request $request) => [
+            Limit::perMinute((int) config('agent.ingest.per_token_per_minute', 60))
+                ->by('ingest-token:'.hash('sha256', (string) $request->bearerToken())),
+            Limit::perMinute((int) config('agent.ingest.per_ip_per_minute', 120))
+                ->by('ingest-ip:'.$request->ip()),
+        ]);
+
+        // AUD-01: authentication events. Credentials never reach the log (Audit scrubs secret-like keys).
+        Event::listen(Login::class, fn (Login $e) => Audit::record('auth.login.succeeded', (int) $e->user->getAuthIdentifier()));
+        Event::listen(Failed::class, fn (Failed $e) => Audit::record(
+            'auth.login.failed',
+            $e->user ? (int) $e->user->getAuthIdentifier() : null,
+            'anonymous',
+            null,
+            ['email' => $e->credentials['email'] ?? null],
+        ));
+        Event::listen(Lockout::class, fn (Lockout $e) => Audit::record(
+            'auth.login.locked_out', null, 'anonymous', null, ['email' => $e->request->input('email')],
+        ));
+        Event::listen(Logout::class, fn (Logout $e) => $e->user
+            ? Audit::record('auth.logout', (int) $e->user->getAuthIdentifier())
+            : null);
+        Event::listen(Registered::class, fn (Registered $e) => Audit::record('auth.registered', (int) $e->user->getAuthIdentifier()));
+        Event::listen(Verified::class, fn (Verified $e) => Audit::record('auth.email.verified', (int) $e->user->getAuthIdentifier()));
+        Event::listen(PasswordReset::class, fn (PasswordReset $e) => Audit::record('auth.password.reset', (int) $e->user->getAuthIdentifier()));
     }
 }

@@ -13,11 +13,19 @@ use Illuminate\Support\Str;
  */
 class RunArchive
 {
-    public function __construct(private readonly string $runsDir) {}
+    /**
+     * With $ownership set, only runs owned by the current owner are visible: another user's run
+     * reads exactly like a run that does not exist (AUTHZ-04). Without it (offline tools and
+     * tests that construct the archive directly) every run on disk is visible.
+     */
+    public function __construct(
+        private readonly string $runsDir,
+        private readonly ?RunOwnership $ownership = null,
+    ) {}
 
-    public static function fromConfig(): self
+    public static function fromConfig(?RunOwnership $ownership = null): self
     {
-        return new self(config('agent.harness.runs_dir'));
+        return new self(config('agent.harness.runs_dir'), $ownership);
     }
 
     public function exists(string $runId): bool
@@ -30,7 +38,7 @@ class RunArchive
      */
     public function list(int $limit = 10): array
     {
-        $dirs = glob($this->runsDir.DIRECTORY_SEPARATOR.'run-*', GLOB_ONLYDIR) ?: [];
+        $dirs = $this->visible(glob($this->runsDir.DIRECTORY_SEPARATOR.'run-*', GLOB_ONLYDIR) ?: []);
         rsort($dirs);
         $out = [];
         foreach (array_slice($dirs, 0, $limit) as $dir) {
@@ -188,7 +196,7 @@ class RunArchive
     public function records(): array
     {
         $runs = [];
-        foreach (glob($this->runsDir.DIRECTORY_SEPARATOR.'run-*', GLOB_ONLYDIR) ?: [] as $dir) {
+        foreach ($this->visible(glob($this->runsDir.DIRECTORY_SEPARATOR.'run-*', GLOB_ONLYDIR) ?: []) as $dir) {
             if (is_link($dir)) {
                 continue;
             }
@@ -232,8 +240,25 @@ class RunArchive
             return null;
         }
         $dir = $this->runsDir.DIRECTORY_SEPARATOR.$runId;
+        if (! is_dir($dir)) {
+            return null;
+        }
 
-        return is_dir($dir) ? $dir : null;
+        return $this->ownership === null || $this->ownership->owns($runId) ? $dir : null;
+    }
+
+    /**
+     * @param  list<string>  $dirs
+     * @return list<string>
+     */
+    private function visible(array $dirs): array
+    {
+        if ($this->ownership === null) {
+            return $dirs;
+        }
+        $owned = $this->ownership->ownedRunIds();
+
+        return array_values(array_filter($dirs, fn (string $dir) => isset($owned[basename($dir)])));
     }
 
     /**

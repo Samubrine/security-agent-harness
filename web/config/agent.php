@@ -79,11 +79,13 @@ return [
         'triage_queue_db' => env('HARNESS_TRIAGE_QUEUE_DB', storage_path('app/harness-triage-queue.sqlite')),
     ],
 
-    // Layer 1 SIEM ingest authentication baseline (ING-01..06)
+    // Layer 1 SIEM ingest (ING-01..07). Credentials are per server: `php artisan aegis:ingest-token`
+    // issues a Bearer token and its HMAC signing secret. There is no shared/global token.
     'ingest' => [
-        'token' => env('AEGIS_INGEST_TOKEN'),
-        'hmac_secret' => env('AEGIS_INGEST_HMAC_SECRET'),
         'skew_seconds' => (int) env('AEGIS_INGEST_SKEW_SECONDS', 300),
+        'max_body_bytes' => (int) env('AEGIS_INGEST_MAX_BODY_BYTES', 1_048_576),
+        'per_token_per_minute' => (int) env('AEGIS_INGEST_PER_TOKEN_PER_MINUTE', 60),
+        'per_ip_per_minute' => (int) env('AEGIS_INGEST_PER_IP_PER_MINUTE', 120),
     ],
 
     // Public vulnerability information: NIST National Vulnerability Database, CVE API 2.0.
