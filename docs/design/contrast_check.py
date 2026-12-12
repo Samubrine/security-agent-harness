@@ -1,4 +1,4 @@
-"""WCAG 2.1 contrast check for the design tokens in design.md (section 11).
+"""WCAG 2.1 contrast check for the design tokens in ui-design-system.md (section 11).
 
 Run: python3 docs/design/contrast_check.py
 Exit code 1 if any pair falls below its required ratio.
