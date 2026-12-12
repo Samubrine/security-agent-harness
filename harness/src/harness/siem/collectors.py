@@ -1,7 +1,9 @@
 """Stage 2: collectors and the bounded queue (design 10, section 3.2).
 
 * ``FileTailer``           follows a log file with a saved cursor (file identity + offset + head
-                           fingerprint) and handles truncation and logrotate-style rotation.
+                           fingerprint) and handles truncation and logrotate-style rotation. A
+                           glob in the file name (``access.log.*``) follows the newest match, for
+                           writers that rotate by date (Juice Shop's ``access.log.YYYY-MM-DD``).
 * ``DockerLogCollector``   polls ``docker logs --timestamps --since <cursor>`` for one container
                            (DVWA, Juice Shop, user containers) with a nanosecond cursor.
 * ``DockerPsSnapshotter``  diffs running containers  -> container_started / container_stopped.
@@ -33,6 +35,8 @@ from harness.siem.normalize import docker_ts_ns
 FINGERPRINT_BYTES = 256
 #: Upper bound on one read, so a huge backlog is consumed in slices rather than one allocation.
 READ_CHUNK = 1 << 20
+#: A file-source name containing any of these follows the newest match.
+_GLOB_CHARS = frozenset("*?[")
 #: A line longer than this without a newline is emitted as-is rather than buffered forever.
 MAX_PARTIAL = 64 * 1024
 
@@ -108,24 +112,45 @@ class FileTailer:
     #: Treat an unterminated last line as complete (one-shot replay of a finished file).
     emit_partial: bool = False
     notes: list[str] = field(default_factory=list, repr=False)
+    #: Set when ``path``'s file name is a glob: ``path`` is then the match being followed.
+    pattern: Path | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.path = Path(self.path)
+        if _GLOB_CHARS.intersection(self.path.name):
+            self.pattern = self.path
         if self.log_file is None:
-            self.log_file = self.path.name
+            name = self.path.name
+            if self.pattern is not None:
+                # ``access.log.*`` -> ``access.log``: one stable name across the dated files.
+                name = name[:min(name.index(c) for c in _GLOB_CHARS if c in name)].rstrip("._-")
+            self.log_file = name or "log"
 
     def poll(self) -> list[RawRecord]:
+        records: list[RawRecord] = []
+        if self.pattern is not None:
+            latest = self._latest_match()
+            if latest is None:
+                return []
+            following = self.cursor.get("path") if self.cursor else None
+            if self.cursor is not None and following and following != latest.name:
+                # The writer moved on to a newer file. The old one is still on disk under its
+                # own name, so finish it from the saved offset before switching.
+                records += self._read(self.pattern.parent / str(following), dict(self.cursor),
+                                      final=True)
+                self.cursor = None
+                self.start_at = "beginning"
+            self.path = latest
         try:
             stat = self.path.stat()
         except FileNotFoundError:
-            return []
+            return records
         identity = _identity(stat)
         fingerprint = _fingerprint(self.path)
-        records: list[RawRecord] = []
 
         if self.cursor is None:
             offset = stat.st_size if self.start_at == "end" else 0
-            self.cursor = {"file_id": identity, "offset": offset, "fingerprint": fingerprint}
+            self.cursor = self._new_cursor(identity, offset, fingerprint)
         elif self.cursor.get("file_id") != identity:
             # Rotated: finish the old file from the saved offset if logrotate kept it as
             # ``<name>.1``, then start the new file from its beginning.
@@ -134,12 +159,12 @@ class FileTailer:
                 records += self._read(rotated, dict(self.cursor), final=True)
             else:
                 self.notes.append(f"{self.path.name}: rotated while offline; old tail unreadable")
-            self.cursor = {"file_id": identity, "offset": 0, "fingerprint": fingerprint}
+            self.cursor = self._new_cursor(identity, 0, fingerprint)
         elif (stat.st_size < int(self.cursor.get("offset", 0))
               or not self._same_head(fingerprint)):
             # copytruncate, or the file rewritten in place under the same identity.
             self.notes.append(f"{self.path.name}: truncated or rewritten, restarting at offset 0")
-            self.cursor = {"file_id": identity, "offset": 0, "fingerprint": fingerprint}
+            self.cursor = self._new_cursor(identity, 0, fingerprint)
 
         if fingerprint and self.cursor.get("fingerprint") != fingerprint:
             # The head grew (a file shorter than FINGERPRINT_BYTES): remember the longer head.
@@ -148,6 +173,22 @@ class FileTailer:
         if records and records[-1].cursor and records[-1].cursor.get("file_id") == identity:
             self.cursor = dict(records[-1].cursor)
         return records
+
+    def _new_cursor(self, identity: str, offset: int, fingerprint: str) -> dict[str, Any]:
+        cursor: dict[str, Any] = {"file_id": identity, "offset": offset,
+                                  "fingerprint": fingerprint}
+        if self.pattern is not None:
+            cursor["path"] = self.path.name
+        return cursor
+
+    def _latest_match(self) -> Path | None:
+        """Newest match by name: dated names (``YYYY-MM-DD``) sort in time order."""
+        assert self.pattern is not None
+        try:
+            matches = [p for p in self.pattern.parent.glob(self.pattern.name) if p.is_file()]
+        except OSError:
+            return None
+        return max(matches, key=lambda p: p.name) if matches else None
 
     def _same_head(self, fingerprint: str) -> bool:
         assert self.cursor is not None

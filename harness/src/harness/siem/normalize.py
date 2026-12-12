@@ -60,7 +60,7 @@ def decode(record: RawRecord) -> SiemEvent:
 
     event = None
     if fmt in {"auth", "auto"}:
-        event = _decode_auth(line, record)
+        event = _decode_auth(line, record, docker_ts)
     if event is None and fmt in {"access", "auto"}:
         event = _decode_access(line, record)
     if event is None:
@@ -121,24 +121,32 @@ def docker_ts_ns(value: str) -> int | None:
 
 
 # --------------------------------------------------------------------------- auth (sshd, sudo)
-def _decode_auth(line: str, record: RawRecord) -> SiemEvent | None:
+def _decode_auth(line: str, record: RawRecord,
+                 docker_ts: datetime | None = None) -> SiemEvent | None:
     match = _auth._SYSDLOG.match(line.strip())
-    if not match:
+    if match:
+        stamp = _auth._timestamp(match)
+        if stamp is None:
+            return None
+        proc = match.group("proc")
+        message = match.group("message")
+    elif docker_ts is not None and _is_bare_sshd(line.strip()):
+        # ``sshd -D -e`` in a container logs to stderr with no syslog header, so the only
+        # clock is Docker's. Only sshd's own login lines qualify, so an access line in an
+        # ``auto`` source still falls through to the access grammar.
+        match, stamp, proc, message = None, docker_ts, "sshd", line.strip()
+    else:
         return None
-    stamp = _auth._timestamp(match)
-    if stamp is None:
-        return None
-    proc = match.group("proc")
-    message = match.group("message")
     event = _base(record, line, dataset="auth", category="authentication", action="log_line")
     event.timestamp = stamp
     event.message = clamp_text(strip_control_chars(message), 2048)
     event.fields["process.name"] = proc
-    if match.group("pid"):
-        event.fields["process.pid"] = int(match.group("pid"))
-    event.fields["log.syslog.hostname"] = match.group("host")
-    if not record.host:
-        event.host = match.group("host")
+    if match is not None:
+        if match.group("pid"):
+            event.fields["process.pid"] = int(match.group("pid"))
+        event.fields["log.syslog.hostname"] = match.group("host")
+        if not record.host:
+            event.host = match.group("host")
 
     if (failed := _auth._FAILED.search(message)) is not None:
         event.action, event.outcome = "failed_password", "failure"
@@ -170,6 +178,11 @@ def _decode_auth(line: str, record: RawRecord) -> SiemEvent | None:
         event.fields["user.name"] = clamp_text(group.group("user1") or group.group("user2"), 128)
         event.fields["group.name"] = clamp_text(group.group("group1") or group.group("group2"), 64)
     return event
+
+
+def _is_bare_sshd(message: str) -> bool:
+    return bool(_auth._FAILED.search(message) or _auth._ACCEPTED.search(message)
+                or _INVALID_USER.match(message))
 
 
 def _user_src(event: SiemEvent, user: str, ip: str, port: re.Match[str] | None) -> None:

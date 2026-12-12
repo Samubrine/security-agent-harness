@@ -102,6 +102,46 @@ def test_docker_timestamp_prefix_and_raw_fallback() -> None:
     assert docker_ts_ns("2026-12-13T08:30:00.000000001Z") % 1_000_000_000 == 1
 
 
+def test_bare_sshd_stderr_line_from_docker_is_an_auth_event() -> None:
+    # The lab's sshd runs as `sshd -D -e`: no syslog header, so Docker's timestamp is the clock.
+    line = ("2026-12-13T08:31:02.5Z Failed password for invalid user admin from 10.77.0.44 "
+            "port 51234 ssh2\r")
+    event = decode(rec(line, "auth"))
+    assert (event.dataset, event.action, event.outcome) == ("auth", "failed_password", "failure")
+    assert event.timestamp == datetime(2026, 12, 13, 8, 31, 2, 500000, tzinfo=UTC)
+    assert event.get("source.ip") == "10.77.0.44" and event.get("user.name") == "admin"
+    assert event.get("process.name") == "sshd" and event.host == "lab-web-01"
+    assert "invalid_user" in event.tags
+    accepted = decode(rec("2026-12-13T08:31:03Z Accepted password for analyst from 10.77.0.44 "
+                          "port 51240 ssh2", "docker"))
+    assert accepted.action == "accepted_login"
+    invalid = decode(rec("2026-12-13T08:31:04Z Invalid user root2 from 10.77.0.44 port 51241",
+                         "auth"))
+    assert invalid.action == "invalid_user"
+
+
+def test_bare_sshd_shape_needs_a_docker_timestamp_and_an_sshd_message() -> None:
+    # Without a container timestamp there is no clock to trust, so it stays a raw line.
+    bare = "Failed password for root from 10.77.0.44 port 51234 ssh2"
+    assert decode(rec(bare, "auth")).dataset == "raw"
+    # Other container chatter is not mistaken for auth, and access lines still decode.
+    assert decode(rec("2026-12-13T08:31:02Z Server listening on 0.0.0.0 port 22.",
+                      "auth")).dataset == "raw"
+    web = decode(rec('2026-12-13T08:31:02Z 10.77.0.44 - - [13/Dec/2026:08:31:02 +0000] '
+                     '"GET /rest/products HTTP/1.1" 404 0 "-" "curl/8"', "docker"))
+    assert web.dataset == "http"
+
+
+def test_bare_sshd_burst_fires_the_bruteforce_rule() -> None:
+    engine = _engine("SIEM-SSH-001")
+    changes = []
+    for i in range(8):
+        line = (f"2026-12-13T08:31:{i:02d}Z Failed password for root from 10.77.0.44 "
+                f"port {50000 + i} ssh2")
+        changes += engine.evaluate(decode(rec(line, "auth", origin=f"d:{i}")))
+    assert [c.kind for c in changes] == ["new"]
+
+
 def test_event_ids_are_deterministic_per_origin() -> None:
     line = "Sep 15 08:20:03 lab-web-01 sudo: deploy : TTY=pts/0 ; COMMAND=/bin/ls"
     assert decode(rec(line, origin="f:10")).event_id == decode(rec(line, origin="f:10")).event_id
@@ -302,6 +342,46 @@ def test_tailer_handles_truncation(tmp_path: Path) -> None:
     log.write_text("new\n", encoding="utf-8")  # copytruncate-style
     assert [r.line for r in tailer.poll()] == ["new"]
     assert any("truncated" in n for n in tailer.notes)
+
+
+def test_tailer_glob_follows_the_newest_dated_file(tmp_path: Path) -> None:
+    # Juice Shop writes logs/access.log.YYYY-MM-DD and starts a new file at midnight.
+    day1 = tmp_path / "access.log.2026-12-13"
+    day1.write_text("a1\na2\n", encoding="utf-8")
+    (tmp_path / "audit.json").write_text("{}", encoding="utf-8")
+    tailer = FileTailer("js", tmp_path / "access.log.*", "juice-shop", fmt="raw")
+    assert tailer.log_file == "access.log"
+    first = tailer.poll()
+    assert [r.line for r in first] == ["a1", "a2"]
+    assert first[-1].cursor and first[-1].cursor["path"] == day1.name
+    assert all(r.log_file == "access.log" for r in first)
+
+    # A late line lands in the old file just as the new day's file appears.
+    with day1.open("a", encoding="utf-8") as fh:
+        fh.write("a3")  # no newline: the old file is finished, so it is read anyway
+    (tmp_path / "access.log.2026-12-14").write_text("b1\n", encoding="utf-8")
+    assert [r.line for r in tailer.poll()] == ["a3", "b1"]
+    saved = dict(tailer.cursor or {})
+    assert saved["path"] == "access.log.2026-12-14"
+
+    # Restart from the saved cursor: no duplicates, and new lines keep coming.
+    with (tmp_path / "access.log.2026-12-14").open("a", encoding="utf-8") as fh:
+        fh.write("b2\n")
+    again = FileTailer("js", tmp_path / "access.log.*", "juice-shop", fmt="raw", cursor=saved)
+    assert [r.line for r in again.poll()] == ["b2"]
+
+
+def test_tailer_glob_with_no_match_yet_waits(tmp_path: Path) -> None:
+    tailer = FileTailer("js", tmp_path / "access.log.*", "juice-shop", fmt="raw", start_at="end")
+    assert tailer.poll() == []
+    (tmp_path / "access.log.2026-12-13").write_text("x1\n", encoding="utf-8")
+    assert tailer.poll() == []  # start_at=end: existing content is skipped
+    with (tmp_path / "access.log.2026-12-13").open("a", encoding="utf-8") as fh:
+        fh.write("x2\n")
+    assert [r.line for r in tailer.poll()] == ["x2"]
+    # A new day's file is read from its first line, whatever start_at said.
+    (tmp_path / "access.log.2026-12-14").write_text("y1\n", encoding="utf-8")
+    assert [r.line for r in tailer.poll()] == ["y1"]
 
 
 def test_queue_overflow_is_counted_and_becomes_an_evidence_gap(tmp_path: Path) -> None:

@@ -15,9 +15,12 @@ retention_days: 14
 retention_max_events: 2000000
 
 # Optional advisory target.ip per host alias (tools still resolve IPs from the signed scope).
+# Static labnet (10.77.0.0/24) addresses agreed on #15.
 target_ips:
   lab-web-01: 10.77.0.11
   lab-web-02: 10.77.0.12
+  dvwa: 10.77.0.13
+  juice-shop: 10.77.0.14
 
 ingest:
   url: http://127.0.0.1:8000/api/v1/alerts/ingest   # HTTPS required for non-local hosts (ING-06)
@@ -25,26 +28,32 @@ ingest:
   secret_env: AEGIS_INGEST_SECRET
   flush_seconds: 2
 
+# The collector runs on the host (labnet is `internal: true`). Lab logs it tails as files are
+# bind-mounted by lab/docker-compose.yml under the repo-root `runs/lab-logs/<host>/` (gitignored),
+# which is ../../runs/lab-logs from this file. The rest are read with `docker logs`.
 sources:
-  # sshd / sudo / useradd events from the SSH lab target (bind-mount its /var/log).
+  # sshd on lab-web-01 runs as `sshd -D -e`: it logs to stderr with no syslog header and writes
+  # no auth.log, so it is read from the container. Bare sshd lines take Docker's timestamp.
+  # If the image ever runs rsyslog, a `type: file` source on its auth.log works the same way.
   - id: lab-web-01-auth
-    type: file
-    path: /var/log/aegis-lab/lab-web-01/auth.log
+    type: docker_logs
+    container: lab-web-01-sshd
     format: auth
     host_alias: lab-web-01
     log_alias: lab-logs
     log_file: auth.log
+    poll_seconds: 1
 
-  # Reverse-proxy access log in front of lab-web-02 / DVWA / Juice Shop.
+  # nginx on lab-web-02, `combined` format (bind-mount its /var/log/nginx).
   - id: lab-web-02-nginx
     type: file
-    path: /var/log/aegis-lab/lab-web-02/access.log
+    path: ../../runs/lab-logs/lab-web-02/access.log
     format: access
     host_alias: lab-web-02
     log_alias: lab-logs
     log_file: nginx_access.log
 
-  # Container stdout/stderr via `docker logs --timestamps` (Apache combined / morgan combined).
+  # DVWA (Apache `combined`) via `docker logs --timestamps`.
   - id: dvwa
     type: docker_logs
     container: dvwa
@@ -52,12 +61,14 @@ sources:
     host_alias: dvwa
     poll_seconds: 1
 
+  # Juice Shop writes its morgan `combined` log to logs/access.log.<YYYY-MM-DD>, not stdout, so
+  # `docker logs` never sees a request. Bind-mount /juice-shop/logs; the glob follows the newest
+  # dated file across midnight.
   - id: juice-shop
-    type: docker_logs
-    container: juice-shop
+    type: file
+    path: ../../runs/lab-logs/juice-shop/access.log.*
     format: access
     host_alias: juice-shop
-    poll_seconds: 1
 
   # Baseline drift: new containers and new listening ports.
   - id: docker-ps
