@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from harness.escalation.models import InvestigationResultV1, SiemAlertPayload
 from harness.models import (
     AgentTurn,
     CapabilityProposal,
@@ -39,6 +40,8 @@ _MODELS: dict[str, type] = {
     "provider_spec": ProviderSpec,
     "run_config": RunConfig,
     "skill_spec": SkillSpec,
+    "siem_alert_v1": SiemAlertPayload,
+    "investigation_result_v1": InvestigationResultV1,
 }
 
 

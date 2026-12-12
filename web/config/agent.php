@@ -71,6 +71,19 @@ return [
         // MCP servers the harness starts and registers as providers (see harness/mcp_servers/).
         'mcp_config' => env('HARNESS_MCP_CONFIG', $harnessRoot.DIRECTORY_SEPARATOR.'config'.DIRECTORY_SEPARATOR.'mcp_servers.json'),
         'skills_dir' => env('HARNESS_SKILLS_DIR', $harnessRoot.DIRECTORY_SEPARATOR.'src'.DIRECTORY_SEPARATOR.'harness'.DIRECTORY_SEPARATOR.'skills'),
+        // live (default for SIEM alerts) | fixture | auto
+        'provider_mode' => env('HARNESS_PROVIDER_MODE', 'live'),
+        // Optional Layer 1 SQLite events database for `log.query`
+        'events_db' => env('HARNESS_EVENTS_DB'),
+        // SQLite DB used for serial deduplicated alert triage queueing
+        'triage_queue_db' => env('HARNESS_TRIAGE_QUEUE_DB', storage_path('app/harness-triage-queue.sqlite')),
+    ],
+
+    // Layer 1 SIEM ingest authentication baseline (ING-01..06)
+    'ingest' => [
+        'token' => env('AEGIS_INGEST_TOKEN'),
+        'hmac_secret' => env('AEGIS_INGEST_HMAC_SECRET'),
+        'skew_seconds' => (int) env('AEGIS_INGEST_SKEW_SECONDS', 300),
     ],
 
     // Public vulnerability information: NIST National Vulnerability Database, CVE API 2.0.

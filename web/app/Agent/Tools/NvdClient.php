@@ -80,15 +80,15 @@ class NvdClient
 
                 $response = $http->get($this->baseUrl, $query);
             } catch (ConnectionException $e) {
+                // SVC-03: Outbound HTTP clients MUST NOT disable TLS verification.
                 if (str_contains($e->getMessage(), 'cURL error 60') || str_contains($e->getMessage(), 'certificate')) {
-                    $response = Http::timeout($this->timeout)
-                        ->withoutVerifying()
-                        ->acceptJson()
-                        ->when($this->apiKey, fn ($h) => $h->withHeaders(['apiKey' => $this->apiKey]))
-                        ->get($this->baseUrl, $query);
-                } else {
-                    throw new ToolException('Could not reach the NVD API: '.$e->getMessage(), 0, $e);
+                    throw new ToolException(
+                        'TLS certificate verification failed for the NVD API. Run `python scripts/setup.py` or set AGENT_CA_BUNDLE.',
+                        0,
+                        $e,
+                    );
                 }
+                throw new ToolException('Could not reach the NVD API: '.$e->getMessage(), 0, $e);
             }
             if ($response->status() === 403 || $response->status() === 429) {
                 throw new ToolException('NVD rate limit reached; try again in about 30 seconds.');

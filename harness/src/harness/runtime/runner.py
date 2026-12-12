@@ -85,6 +85,18 @@ class RunRequest:
     extra_providers: tuple[Any, ...] = ()
     api_key: str | None = None
     event_listener: Any = None
+    #: Provider selection mode: "auto" keeps fixture+live compatibility for `harness run`,
+    #: "live" omits SyntheticProvider and reads LogFileProvider from the grant's fs: root
+    #: (default for SIEM `investigate-alert`), and "fixture" forces offline deterministic fixtures.
+    provider_mode: str = "auto"
+    #: Optional Layer 1 SIEM alert payload rendered into C4 as nonce-spotlighted T3 context.
+    alert_context: dict[str, Any] | None = None
+    #: Optional explicit relative log filenames to inspect under the fs: grant (validated via safe_relpath).
+    log_files: tuple[str, ...] = ()
+    #: Optional path to Layer 1's SQLite WAL/FTS5 events database for `log.query`.
+    events_db_path: Path | None = None
+    #: Optional explicit set of scope aliases to retain in the run's GrantBook (e.g. host + logs).
+    grant_aliases: tuple[str, ...] = ()
 
     def resolved_runs_root(self) -> Path:
         return Path(self.runs_root) if self.runs_root else Path(self.root) / "runs"
@@ -196,12 +208,18 @@ def _register_parsers(parsers: ParserRegistry) -> None:
     """Register the deterministic parsers. A missing implementation is a wiring bug, not a gap."""
     from harness.parsers import auth_log, nmap_xml, nginx_access
     from harness.parsers.mcp_json import MCP_MEDIA_TYPE, parse_mcp_json
+    from harness.providers.log_query import (
+        MEDIA_TYPE as LOG_QUERY_MEDIA_TYPE,
+        PARSER_NAME as LOG_QUERY_PARSER_NAME,
+        parse_log_query_json,
+    )
 
     parsers.register("application/nmap+xml", "nmap_xml", nmap_xml.parse_nmap_xml)
     parsers.register("text/x-authlog", "auth_log", auth_log.parse_auth_log)
     parsers.register("text/x-nginx-access", "nginx_access", nginx_access.parse_nginx_access)
     parsers.register(MCP_MEDIA_TYPE, "mcp_json", parse_mcp_json)
     parsers.register(VULN_MEDIA_TYPE, VULN_PARSER_NAME, parse_vulnerability_json)
+    parsers.register(LOG_QUERY_MEDIA_TYPE, LOG_QUERY_PARSER_NAME, parse_log_query_json)
 
 
 def _build_registry(
@@ -210,20 +228,40 @@ def _build_registry(
     observations: Any,
     run_id: str,
 ) -> ProviderRegistry:
+    from harness.providers.log_query import LogQueryProvider
     from harness.providers.native.logfile import LogFileProvider
     from harness.providers.native.nmap import NmapProvider
     from harness.providers.native.synthetic import SyntheticProvider
 
+    mode = (request.provider_mode or "auto").strip().lower()
+    if mode not in {"auto", "fixture", "live"}:
+        raise ConfigError(f"unknown provider_mode {request.provider_mode!r}; expected auto, fixture, or live")
+
     fixture_root = Path(request.fixture_root) if request.fixture_root else Path(__file__).resolve().parents[3] / "tests" / "fixtures"
-    log_root = Path(request.log_root) if request.log_root else fixture_root / "logs"
+    fixture_log_root = Path(request.log_root) if request.log_root else fixture_root / "logs"
 
     registry = ProviderRegistry()
-    # The synthetic provider is registered first for determinism in tests and CI; the real nmap
-    # provider is registered alongside it, which is what makes this capability multi-provider
-    # before any MCP server exists.
-    registry.register(SyntheticProvider(fixture_root=fixture_root / "nmap"))
-    registry.register(NmapProvider())
-    registry.register(LogFileProvider(root=log_root))
+    if mode == "live":
+        # Live mode never substitutes static fixture XML for a real target scan, and lets
+        # LogFileProvider resolve the signed grant's fs: directory unless log_root was explicitly passed.
+        registry.register(NmapProvider())
+        live_log_root = Path(request.log_root) if request.log_root else None
+        registry.register(LogFileProvider(root=live_log_root))
+        if request.events_db_path is not None:
+            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
+    elif mode == "fixture":
+        registry.register(SyntheticProvider(fixture_root=fixture_root / "nmap"))
+        registry.register(LogFileProvider(root=fixture_log_root))
+        if request.events_db_path is not None:
+            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
+    else:
+        # "auto": preserves exact existing behaviour for `harness run`, tests, and eval/.
+        registry.register(SyntheticProvider(fixture_root=fixture_root / "nmap"))
+        registry.register(NmapProvider())
+        registry.register(LogFileProvider(root=fixture_log_root))
+        if request.events_db_path is not None:
+            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
+
     registry.register(CveMatcherProvider(snapshot=snapshot, observations=observations))
     for provider in request.extra_providers:
         registry.register(provider)
@@ -341,7 +379,16 @@ def execute_run(request: RunRequest) -> RunArtifacts:
         run_id=run_id,
     )
     authority = _authority_for(request, resolved)
-    if request.target_alias:
+    if request.grant_aliases:
+        wanted = set(request.grant_aliases)
+        filtered = [g for g in resolved.grants.grants if g.alias in wanted]
+        if not filtered:
+            raise ConfigError(
+                f"aliases {sorted(wanted)!r} are not in the scope; "
+                f"authorised aliases: {resolved.aliases()}"
+            )
+        resolved.grants = GrantBook(filtered)
+    elif request.target_alias:
         filtered = [g for g in resolved.grants.grants if g.alias == request.target_alias]
         if not filtered:
             raise ConfigError(
@@ -478,6 +525,9 @@ def execute_run(request: RunRequest) -> RunArtifacts:
             builder=ContextBuilder(),
             taint=taint,
             router=router,
+            alert_context=request.alert_context,
+            log_files=request.log_files,
+            log_root=Path(request.log_root) if request.log_root else None,
         )
         # The matcher reads the loop's live observation set, which is why this indirection exists:
         # the provider must never be handed model-supplied data about which evidence to read.

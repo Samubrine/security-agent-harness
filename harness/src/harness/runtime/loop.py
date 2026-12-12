@@ -12,7 +12,8 @@ judgement rather than sequencing, it is in the wrong file.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from harness.analysers.cve_match import CveCandidate, VulnerabilitySnapshot
@@ -49,7 +50,7 @@ from harness.policy.egress import classify_prompt_content, redact_for_egress
 from harness.policy.ports import render_window
 from harness.runtime.replan import follow_up_needs
 from harness.runtime.fsm import RunState, State
-from harness.util import canonical_json, iso, new_id, sha256_text, utcnow
+from harness.util import canonical_json, iso, new_id, safe_relpath, sha256_text, utcnow
 
 #: Human-facing description and default arguments per capability. The *machine* definition of what
 #: a capability produces lives in ``harness.providers.necessity.CAPABILITY_OUTPUT_KINDS`` and is
@@ -82,6 +83,10 @@ CATALOGUE_EXPECTATIONS: dict[str, dict[str, Any]] = {
     "log.read": {
         "expects": "parsed authentication and HTTP events with a bounded rollup",
         "args": {"path": "auth.log"},
+    },
+    "log.query": {
+        "expects": "bounded SQLite events matching the alert timeframe and entity",
+        "args": {"limit": 50},
     },
     "http.probe": {
         "expects": "HTTP response headers and title observations",
@@ -138,6 +143,9 @@ class InvestigationLoop:
         builder: Any | None = None,
         taint: Any | None = None,
         router: Any | None = None,
+        alert_context: Mapping[str, Any] | None = None,
+        log_files: Sequence[str] = (),
+        log_root: Path | None = None,
     ) -> None:
         self.config = config
         self.context = context
@@ -158,6 +166,9 @@ class InvestigationLoop:
         self.correlator = correlator
         self.taint = taint
         self.router = router
+        self.alert_context = dict(alert_context) if alert_context else None
+        self.log_files = tuple(str(f) for f in log_files if str(f).strip())
+        self.log_root = Path(log_root) if log_root is not None else None
         if builder is None:
             from harness.context.builder import ContextBuilder
 
@@ -259,6 +270,10 @@ class InvestigationLoop:
                 self._goto(State.PLANNING)
                 continue
 
+            if self.alert_context:
+                # Account for the spotlighted T3 alert block rendered by ContextBuilder.
+                self._untrusted_blocks += 1
+
             bundle = self.builder.build(
                 resolved=self.context,
                 catalogue=catalogue,
@@ -268,6 +283,7 @@ class InvestigationLoop:
                 # evidence and can carry text an attacker wrote - is wrapped by the same nonce as
                 # everything else (R2-02).
                 spotlight=self.spotlight,
+                alert_context=self.alert_context,
             )
 
             suggestion = self._ask_model(bundle)
@@ -571,6 +587,15 @@ class InvestigationLoop:
             return True
 
         if decision.verdict in {"defer", "deny"}:
+            if decision.verdict == "deny":
+                self.state.rejected_proposals.append(
+                    {
+                        "capability": proposal.capability,
+                        "grant": proposal.grant,
+                        "reason": decision.reason,
+                        "denied": True,
+                    }
+                )
             self._add_gap(
                 kind="budget_exhausted" if decision.verdict == "defer" else "partial_coverage",
                 capability=decision.capability,
@@ -1130,7 +1155,9 @@ class InvestigationLoop:
             for grant in candidates:
                 variants = [base_args]
                 if capability == "log.read" and grant.kind == "fs":
-                    variants = [{"path": name} for name in LOG_FILES]
+                    variants = [{"path": name} for name in self._discover_log_files(grant)]
+                elif capability == "log.query" and grant.kind == "fs":
+                    variants = [self._log_query_args()]
                 for variant in variants:
                     # A net grant with a port window offers exactly that window: the plan the model
                     # writes is the plan that will be executed, so what it can propose has to be
@@ -1166,6 +1193,76 @@ class InvestigationLoop:
             "objective": self.context.objective,
             "capabilities": entries,
         }
+
+    def _discover_log_files(self, grant: Any) -> tuple[str, ...]:
+        """Resolve authorised relative log files under the fs: grant via ``safe_relpath``."""
+        root: Path | None = self.log_root
+        if root is None and isinstance(grant.resource, str) and grant.resource.startswith("fs:"):
+            candidate = Path(grant.resource[len("fs:") :].strip())
+            if candidate.is_dir():
+                root = candidate
+
+        discovered: list[str] = []
+        if self.log_files:
+            for name in self.log_files:
+                if root is not None:
+                    try:
+                        safe_relpath(root, name)
+                    except ValueError:
+                        continue
+                if name not in discovered:
+                    discovered.append(name)
+            if discovered:
+                return tuple(discovered)
+
+        if root is not None and root.is_dir():
+            for path in sorted(root.iterdir()):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if path.suffix.lower() not in {".log", ".txt"}:
+                    continue
+                try:
+                    safe_relpath(root, path.name)
+                except ValueError:
+                    continue
+                discovered.append(path.name)
+                if len(discovered) >= 8:
+                    break
+            if discovered:
+                return tuple(discovered)
+
+        return LOG_FILES
+
+    def _log_query_args(self) -> dict[str, Any]:
+        """Build bounded time-range and limit arguments for ``log.query``."""
+        until_dt = utcnow()
+        since_dt = until_dt - timedelta(hours=1)
+        args: dict[str, Any] = {
+            "since": iso(since_dt),
+            "until": iso(until_dt),
+            "limit": 50,
+            "deduplicate": True,
+        }
+        if self.alert_context:
+            detected_raw = self.alert_context.get("detected_at")
+            if isinstance(detected_raw, str) and detected_raw.strip():
+                try:
+                    norm = detected_raw.strip()
+                    if norm.endswith("Z"):
+                        norm = norm[:-1] + "+00:00"
+                    detected_dt = datetime.fromisoformat(norm)
+                    window_s = int((self.alert_context.get("evidence_context") or {}).get("window_seconds") or 600)
+                    args["since"] = iso(detected_dt - timedelta(seconds=max(window_s, 300)))
+                    args["until"] = iso(detected_dt + timedelta(seconds=300))
+                except (TypeError, ValueError):
+                    pass
+            actor = self.alert_context.get("actor") or {}
+            if isinstance(actor, Mapping) and actor.get("src_ip"):
+                args["src_ip"] = str(actor["src_ip"])
+            target = self.alert_context.get("target") or {}
+            if isinstance(target, Mapping) and target.get("host_alias"):
+                args["host"] = str(target["host_alias"])
+        return args
 
     def run_digest(self, catalogue: Mapping[str, Any]) -> dict[str, Any]:
         """The C2 tier: deterministic harness state.
