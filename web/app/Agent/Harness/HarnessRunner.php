@@ -36,9 +36,28 @@ class HarnessRunner
         return new SkillCatalog($this->config['skills_dir'] ?? $this->config['root'].DIRECTORY_SEPARATOR.'src'.DIRECTORY_SEPARATOR.'harness'.DIRECTORY_SEPARATOR.'skills');
     }
 
+    public function scopePath(): string
+    {
+        $userId = app(RunOwnership::class)->userId();
+        if ($userId !== null) {
+            $dir = (string) ($this->config['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+            $userScope = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$userId}.signed.json";
+            if (is_file($userScope)) {
+                return $userScope;
+            }
+            if (! (bool) ($this->config['allow_shared_lab_scope_fallback'] ?? false)) {
+                throw new HarnessException(
+                    'No signed scope exists for your account yet (OWN-03/OWN-04). Register and verify a server first.'
+                );
+            }
+        }
+
+        return (string) $this->config['scope'];
+    }
+
     public function scope(): Scope
     {
-        return Scope::load($this->config['scope']);
+        return Scope::load($this->scopePath());
     }
 
     public function runsDir(): string
@@ -101,7 +120,7 @@ class HarnessRunner
             $this->config['python'], '-m', 'harness.cli', 'run',
             '--skill', $skill,
             '--objective', $objective,
-            '--scope', $this->config['scope'],
+            '--scope', $this->scopePath(),
             '--public-key', $this->config['public_key'],
             '--run-id', $runId,
             '--out', $runDir,
