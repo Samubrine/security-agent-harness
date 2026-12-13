@@ -2,6 +2,7 @@
 
 namespace App\Security;
 
+use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Process;
 use RuntimeException;
 
@@ -20,11 +21,20 @@ final class Ed25519ScopeSigner
     public const PAYLOAD_VERSION = 2;
 
     /**
-     * Generate a PKCS8 Ed25519 private key and SPKI public key outside the web root.
+     * RFC 8410 SubjectPublicKeyInfo (SPKI) DER prefix for Ed25519 (OID 1.3.101.112).
      */
-    public function generateKeypair(string $privateKeyPath, string $publicKeyPath): void
+    private const ED25519_SPKI_PREFIX_HEX = '302a300506032b6570032100';
+
+    /**
+     * Generate a PKCS8 Ed25519 private key and SPKI public key outside the web root and harness roots.
+     */
+    public function generateKeypair(string $privateKeyPath, string $publicKeyPath, bool $overwrite = false): void
     {
-        $this->assertPrivateKeyOutsideWebRoot($privateKeyPath);
+        $this->assertPrivateKeyIsolated($privateKeyPath);
+
+        if (! $overwrite && is_file($privateKeyPath)) {
+            throw new RuntimeException("Ed25519 private signing key already exists at {$privateKeyPath}; refusing to overwrite.");
+        }
 
         foreach ([dirname($privateKeyPath), dirname($publicKeyPath)] as $dir) {
             if (! is_dir($dir)) {
@@ -32,13 +42,17 @@ final class Ed25519ScopeSigner
             }
         }
 
-        $gen = Process::run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', $privateKeyPath]);
-        if (! $gen->successful()) {
-            throw new RuntimeException('Failed to generate Ed25519 private key: '.trim($gen->errorOutput()));
-        }
-
-        if (PHP_OS_FAMILY !== 'Windows') {
-            @chmod($privateKeyPath, 0600);
+        $oldUmask = PHP_OS_FAMILY !== 'Windows' ? umask(0077) : null;
+        try {
+            $gen = Process::run(['openssl', 'genpkey', '-algorithm', 'ED25519', '-out', $privateKeyPath]);
+            if (! $gen->successful()) {
+                throw new RuntimeException('Failed to generate Ed25519 private key: '.trim($gen->errorOutput()));
+            }
+            $this->protectPrivateKeyPermissions($privateKeyPath);
+        } finally {
+            if ($oldUmask !== null) {
+                umask($oldUmask);
+            }
         }
 
         $pub = Process::run(['openssl', 'pkey', '-in', $privateKeyPath, '-pubout', '-out', $publicKeyPath]);
@@ -56,7 +70,8 @@ final class Ed25519ScopeSigner
      */
     public function signScope(array $scope, string $privateKeyPath): array
     {
-        $this->assertPrivateKeyOutsideWebRoot($privateKeyPath);
+        $fsRoots = is_array($scope['filesystem'] ?? null) ? array_values(array_map('strval', $scope['filesystem'])) : [];
+        $this->assertPrivateKeyIsolated($privateKeyPath, $fsRoots);
         if (! is_file($privateKeyPath)) {
             throw new RuntimeException("Ed25519 private signing key not found at {$privateKeyPath}.");
         }
@@ -128,6 +143,23 @@ final class Ed25519ScopeSigner
             return false;
         }
 
+        $window = $signedScope['window'] ?? null;
+        if (is_array($window)) {
+            $now = now()->utc();
+            $fromRaw = $window['from_at'] ?? $window['from'] ?? null;
+            $toRaw = $window['to'] ?? null;
+            try {
+                if (is_string($fromRaw) && $fromRaw !== '' && $now->lt(CarbonImmutable::parse($fromRaw)->utc())) {
+                    return false;
+                }
+                if (is_string($toRaw) && $toRaw !== '' && $now->gt(CarbonImmutable::parse($toRaw)->utc())) {
+                    return false;
+                }
+            } catch (\Throwable) {
+                return false;
+            }
+        }
+
         $payloadBytes = $this->canonicalSigningBytes($signedScope);
         $tmpDir = sys_get_temp_dir();
         $payloadFile = tempnam($tmpDir, 'aegis-scope-verify-');
@@ -181,7 +213,12 @@ final class Ed25519ScopeSigner
 
         $aliases = $scope['aliases'] ?? [];
         if (is_array($aliases)) {
-            ksort($aliases);
+            foreach (array_keys($aliases) as $aliasKey) {
+                if (ctype_digit((string) $aliasKey)) {
+                    throw new RuntimeException("All-digit scope alias '{$aliasKey}' is forbidden (PHP/Python key ordering mismatch).");
+                }
+            }
+            ksort($aliases, SORT_STRING);
         }
 
         $payload = [
@@ -215,23 +252,66 @@ final class Ed25519ScopeSigner
      */
     public function assertPrivateKeyOutsideWebRoot(string $privateKeyPath): void
     {
-        $publicRoot = realpath(public_path()) ?: public_path();
-        $normPublic = rtrim(str_replace('\\', '/', $publicRoot), '/').'/';
+        $this->assertPrivateKeyIsolated($privateKeyPath);
+    }
 
-        $resolved = realpath($privateKeyPath);
+    /**
+     * Refuse any private key located inside public/, harness/, scope/runs dirs, or allowed filesystem roots (OWN-03).
+     *
+     * @param  list<string>  $extraForbiddenRoots
+     */
+    public function assertPrivateKeyIsolated(string $privateKeyPath, array $extraForbiddenRoots = []): void
+    {
+        $normKey = $this->normalizePath($privateKeyPath);
+        $forbiddenRoots = array_merge(
+            [
+                public_path(),
+                (string) config('agent.harness.root', ''),
+                (string) config('agent.harness.runs_dir', ''),
+                (string) config('agent.harness.user_scopes_dir', ''),
+            ],
+            is_array(config('agent.ownership.allowed_log_roots')) ? config('agent.ownership.allowed_log_roots') : [],
+            $extraForbiddenRoots,
+        );
+
+        foreach ($forbiddenRoots as $root) {
+            if (! is_string($root) || trim($root) === '') {
+                continue;
+            }
+            $normRoot = rtrim($this->normalizePath($root), '/').'/';
+            $isInside = PHP_OS_FAMILY === 'Windows'
+                ? str_starts_with(strtolower($normKey), strtolower($normRoot))
+                : str_starts_with($normKey, $normRoot);
+
+            if ($isInside) {
+                throw new RuntimeException('Ed25519 private signing key MUST NOT be stored inside web root or harness-accessible paths (OWN-03).');
+            }
+        }
+    }
+
+    private function protectPrivateKeyPermissions(string $privateKeyPath): void
+    {
+        if (PHP_OS_FAMILY !== 'Windows') {
+            @chmod($privateKeyPath, 0600);
+
+            return;
+        }
+
+        $username = getenv('USERNAME') ?: get_current_user();
+        if (is_string($username) && $username !== '') {
+            Process::run(['icacls', $privateKeyPath, '/inheritance:r', '/grant:r', "{$username}:(R,W)"]);
+        }
+    }
+
+    private function normalizePath(string $path): string
+    {
+        $resolved = realpath($path);
         if ($resolved === false) {
-            $dir = realpath(dirname($privateKeyPath)) ?: dirname($privateKeyPath);
-            $resolved = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.basename($privateKeyPath);
+            $dir = realpath(dirname($path)) ?: dirname($path);
+            $resolved = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.basename($path);
         }
-        $normKey = str_replace('\\', '/', $resolved);
 
-        $isInside = PHP_OS_FAMILY === 'Windows'
-            ? str_starts_with(strtolower($normKey), strtolower($normPublic))
-            : str_starts_with($normKey, $normPublic);
-
-        if ($isInside) {
-            throw new RuntimeException('Ed25519 private signing key MUST NOT be stored inside the web root (OWN-03).');
-        }
+        return str_replace('\\', '/', $resolved);
     }
 
     private function rawPublicKeyBase64FromPrivate(string $privateKeyPath): string
@@ -256,11 +336,12 @@ final class Ed25519ScopeSigner
 
     private function extractRawEd25519FromSpkiDer(string $der): string
     {
-        if (strlen($der) < 32) {
-            throw new RuntimeException('Unexpected DER output when extracting Ed25519 public key.');
+        $expectedPrefix = hex2bin(self::ED25519_SPKI_PREFIX_HEX);
+        if ($expectedPrefix === false || strlen($der) !== 44 || ! str_starts_with($der, $expectedPrefix)) {
+            throw new RuntimeException('Unexpected DER output: public key is not a valid RFC 8410 Ed25519 SPKI key.');
         }
 
-        return base64_encode(substr($der, -32));
+        return base64_encode(substr($der, 12, 32));
     }
 
     private function sortKeysRecursive(mixed $value): mixed
@@ -271,7 +352,7 @@ final class Ed25519ScopeSigner
         if (array_is_list($value)) {
             return array_map(fn ($item) => $this->sortKeysRecursive($item), $value);
         }
-        ksort($value);
+        ksort($value, SORT_STRING);
         foreach ($value as $k => $v) {
             $value[$k] = $this->sortKeysRecursive($v);
         }

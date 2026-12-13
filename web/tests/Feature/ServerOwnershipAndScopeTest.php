@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Agent\Harness\HarnessException;
+use App\Agent\Harness\HarnessRunner;
 use App\Agent\Harness\RunOwnership;
 use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\ToolException;
@@ -29,6 +31,8 @@ class ServerOwnershipAndScopeTest extends TestCase
 
     private string $scopesDir;
 
+    private string $logsDir;
+
     private string $privateKey;
 
     private string $publicKey;
@@ -40,16 +44,20 @@ class ServerOwnershipAndScopeTest extends TestCase
         $base = sys_get_temp_dir().DIRECTORY_SEPARATOR.'aegis-own-test-'.uniqid();
         $this->keyDir = $base.DIRECTORY_SEPARATOR.'keys';
         $this->scopesDir = $base.DIRECTORY_SEPARATOR.'scopes';
+        $this->logsDir = $base.DIRECTORY_SEPARATOR.'logs';
+        File::ensureDirectoryExists($this->logsDir);
         $this->privateKey = $this->keyDir.DIRECTORY_SEPARATOR.'scope_ed25519_private.pem';
         $this->publicKey = $this->keyDir.DIRECTORY_SEPARATOR.'scope_ed25519_public.pem';
-
-        app(Ed25519ScopeSigner::class)->generateKeypair($this->privateKey, $this->publicKey);
 
         config([
             'agent.harness.private_key' => $this->privateKey,
             'agent.harness.public_key' => $this->publicKey,
             'agent.harness.user_scopes_dir' => $this->scopesDir,
+            'agent.harness.allow_shared_lab_scope_fallback' => false,
+            'agent.ownership.allowed_log_roots' => [$this->logsDir],
         ]);
+
+        app(Ed25519ScopeSigner::class)->generateKeypair($this->privateKey, $this->publicKey);
     }
 
     protected function tearDown(): void
@@ -176,21 +184,36 @@ class ServerOwnershipAndScopeTest extends TestCase
     public function test_unverified_server_is_excluded_from_active_scope_and_refuses_active_scans(): void
     {
         $user = User::factory()->create();
+        $allowedServerLogs = $this->logsDir.DIRECTORY_SEPARATOR.'unverified-box';
+        File::ensureDirectoryExists($allowedServerLogs);
+
         Server::create([
             'user_id' => $user->id,
             'name' => 'Unverified Server',
             'alias' => 'unverified-box',
             'address' => '10.77.0.55',
-            'kind' => 'external',
+            'kind' => 'docker_local',
             'verification_status' => 'unverified',
-            'metadata' => ['log_path' => '/lab/logs', 'log_alias' => 'unverified-logs'],
+            'metadata' => ['log_path' => $allowedServerLogs, 'log_alias' => 'unverified-logs'],
         ]);
 
-        // OWN-04 / T-10: minted scope omits net: alias for unverified server, keeping only passive fs: log alias.
+        // Unverified server attempting arbitrary filesystem path outside allowed_log_roots MUST be excluded.
+        Server::create([
+            'user_id' => $user->id,
+            'name' => 'Escape Attempt',
+            'alias' => 'escape-box',
+            'address' => '10.77.0.56',
+            'kind' => 'docker_local',
+            'verification_status' => 'unverified',
+            'metadata' => ['log_path' => $this->keyDir, 'log_alias' => 'escape-logs'],
+        ]);
+
+        // OWN-04 / T-10: minted scope omits net: alias for unverified server and blocks disallowed log paths.
         $scopePath = app(ScopeMinter::class)->mintForUser($user);
         $signed = json_decode((string) file_get_contents($scopePath), true);
         $this->assertArrayNotHasKey('unverified-box', $signed['aliases']);
-        $this->assertSame('fs:/lab/logs', $signed['aliases']['unverified-logs']);
+        $this->assertArrayNotHasKey('escape-logs', $signed['aliases']);
+        $this->assertSame('fs:'.realpath($allowedServerLogs), $signed['aliases']['unverified-logs']);
         $this->assertSame([], $signed['networks']);
 
         // Active port_scan against unverified target is refused before any tool/process runs.
@@ -289,5 +312,160 @@ class ServerOwnershipAndScopeTest extends TestCase
         ])->assertOk()
             ->assertJsonPath('verification_status', 'verified')
             ->assertJsonPath('scope_minted', true);
+    }
+
+    public function test_verified_ip_binding_ignores_user_supplied_ip_and_blocks_dns_rebinding_and_ssrf(): void
+    {
+        $owner = User::factory()->create();
+        $verifier = app(ServerOwnershipVerifier::class);
+
+        // 1. User-supplied metadata.ip is ignored; docker_local with hostname resolving to 8.8.8.8 is refused.
+        $spoofLocal = Server::create([
+            'user_id' => $owner->id,
+            'name' => 'Spoof Local',
+            'alias' => 'dvwa-spoof',
+            'address' => 'dvwa',
+            'kind' => 'docker_local',
+            'metadata' => ['ip' => '8.8.8.8'],
+        ]);
+        $verifier->setDnsResolver(fn (string $host) => $host === 'dvwa' ? '8.8.8.8' : null);
+        try {
+            $verifier->verifyLocalDocker($spoofLocal, ownerConfirmedPassword: true);
+            $this->fail('Expected docker_local resolving to public IP 8.8.8.8 to be refused.');
+        } catch (InvalidArgumentException) {
+            $this->assertSame('unverified', $spoofLocal->fresh()->verification_status);
+        }
+
+        // 2. External hostname resolving to 198.51.100.55 ignores spoofed metadata.ip=203.0.113.99 and signs 198.51.100.55.
+        $ext = Server::create([
+            'user_id' => $owner->id,
+            'name' => 'External Host',
+            'alias' => 'ext-host',
+            'address' => 'app.example.com',
+            'kind' => 'external',
+            'metadata' => ['ip' => '203.0.113.99'],
+        ]);
+        $token = $verifier->issueChallenge($ext);
+        $verifier->setDnsResolver(fn (string $host) => $host === 'app.example.com' ? '198.51.100.55' : null);
+        Http::fake([
+            'https://app.example.com/.well-known/aegis-verify.txt' => Http::response($token, 200),
+        ]);
+
+        $this->assertTrue($verifier->verifyExternal($ext));
+        $ext->refresh();
+        $this->assertNull($ext->verification_token, 'Plaintext challenge token must be cleared after success.');
+        $this->assertSame('198.51.100.55', $ext->metadata['verified_ip']);
+        $this->assertArrayNotHasKey('ip', $ext->metadata);
+
+        $signed = json_decode((string) file_get_contents((string) $ext->scope_ref), true);
+        $this->assertSame('net:198.51.100.55', $signed['aliases']['ext-host']);
+
+        // 3. External hostname rebinding to cloud metadata IP 169.254.169.254 is refused.
+        $rebind = Server::create([
+            'user_id' => $owner->id,
+            'name' => 'Rebind Host',
+            'alias' => 'rebind-host',
+            'address' => 'rebind.example.com',
+            'kind' => 'external',
+        ]);
+        $verifier->issueChallenge($rebind);
+        $verifier->setDnsResolver(fn () => '169.254.169.254');
+        $this->assertFalse($verifier->verifyExternal($rebind));
+
+        // 4. SSRF & all-digit alias & disallowed log_path are rejected at registration API.
+        foreach (['169.254.169.254', '0.0.0.0', '100.64.0.1', 'fe80::1', 'fc00::1', '[::1]'] as $badExt) {
+            $this->actingAs($owner)->postJson('/api/v1/servers', [
+                'name' => 'Bad External',
+                'alias' => 'bad-ext-'.substr(md5($badExt), 0, 6),
+                'address' => $badExt,
+                'kind' => 'external',
+                'current_password' => 'password',
+            ])->assertStatus(422);
+        }
+
+        $this->actingAs($owner)->postJson('/api/v1/servers', [
+            'name' => 'Numeric Alias',
+            'alias' => '12345',
+            'address' => '10.77.0.13',
+            'kind' => 'docker_local',
+            'current_password' => 'password',
+        ])->assertStatus(422);
+
+        $this->actingAs($owner)->postJson('/api/v1/servers', [
+            'name' => 'Bad Log Path',
+            'alias' => 'bad-log-box',
+            'address' => '10.77.0.13',
+            'kind' => 'docker_local',
+            'log_path' => $this->keyDir,
+            'current_password' => 'password',
+        ])->assertStatus(422);
+    }
+
+    public function test_scope_and_active_scan_fail_closed_without_user_scope_and_key_isolation_is_enforced(): void
+    {
+        $user = User::factory()->create();
+
+        // Fail-closed: signed-in user without a minted user scope MUST NOT fall back to shared lab scope.
+        app(RunOwnership::class)->actingFor($user->id, function () {
+            try {
+                HarnessRunner::fromConfig()->scopePath();
+                $this->fail('Expected HarnessException when user has no minted scope.');
+            } catch (HarnessException $e) {
+                $this->assertStringContainsString('OWN-03', $e->getMessage());
+            }
+
+            try {
+                app(RunInvestigationTool::class)->execute([
+                    'skill' => 'port_scan',
+                    'target' => 'lab-web-01',
+                    'objective' => 'Attempt scan of unowned alias',
+                ]);
+                $this->fail('Expected ToolException when scanning an unowned alias.');
+            } catch (ToolException $e) {
+                $this->assertStringContainsString('OWN-04', $e->getMessage());
+            }
+        });
+
+        // Private key isolation (OWN-03): key inside user_scopes_dir or allowed_log_roots is refused.
+        $signer = app(Ed25519ScopeSigner::class);
+        $this->expectException(RuntimeException::class);
+        $signer->assertPrivateKeyIsolated($this->scopesDir.DIRECTORY_SEPARATOR.'leaked.pem');
+    }
+
+    public function test_day_30_reverification_succeeds_after_initial_token_cleared_and_respects_grace_period(): void
+    {
+        $owner = User::factory()->create();
+        $verifier = app(ServerOwnershipVerifier::class);
+
+        $server = Server::create([
+            'user_id' => $owner->id,
+            'name' => 'Long Lived Host',
+            'alias' => 'long-host',
+            'address' => '203.0.113.30',
+            'kind' => 'external',
+        ]);
+        $token = $verifier->issueChallenge($server);
+        Http::fake([
+            'https://203.0.113.30/.well-known/aegis-verify.txt' => Http::sequence()
+                ->push($token, 200)   // initial verification
+                ->push('Error', 503)  // 1st transient 5xx during re-verify (grace)
+                ->push($token, 200),  // 2nd re-verify succeeds using reverify_token_hash
+        ]);
+
+        $this->assertTrue($verifier->verifyExternal($server));
+        $server->forceFill(['reverify_due_at' => now()->subMinute()])->save();
+
+        // Single 503 does not immediately expire the verified server (grace period = 3).
+        $verifier->reverifyDueServers();
+        $server->refresh();
+        $this->assertSame('verified', $server->verification_status);
+        $this->assertSame(1, $server->metadata['reverify_failures'] ?? 0);
+
+        // Subsequent successful re-verification renews the 30-day window and resets failures.
+        $verifier->reverifyDueServers();
+        $server->refresh();
+        $this->assertSame('verified', $server->verification_status);
+        $this->assertSame(0, $server->metadata['reverify_failures'] ?? -1);
+        $this->assertTrue($server->reverify_due_at->isFuture());
     }
 }

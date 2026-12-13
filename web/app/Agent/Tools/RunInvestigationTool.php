@@ -126,7 +126,17 @@ class RunInvestigationTool implements AgentTool
         }
 
         $server = Server::where('user_id', $userId)->where('alias', $target)->first();
-        if ($server !== null && ! $server->isCurrentlyVerified()) {
+        if ($server === null) {
+            if (! (bool) config('agent.harness.allow_shared_lab_scope_fallback', false)) {
+                throw new ToolException(
+                    "Target `{$target}` does not belong to a verified server on your account (OWN-04). Register and verify the server before running active scans."
+                );
+            }
+
+            return;
+        }
+
+        if (! $server->isCurrentlyVerified()) {
             throw new ToolException(
                 "Server `{$target}` is unverified (status: {$server->verification_status}) and restricted to passive log analysis only (OWN-04). Verify ownership before running active scans."
             );

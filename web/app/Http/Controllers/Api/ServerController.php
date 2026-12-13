@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Server;
+use App\Security\ScopeMinter;
 use App\Security\ServerOwnershipVerifier;
 use App\Support\Audit;
 use Illuminate\Http\JsonResponse;
@@ -51,7 +52,7 @@ class ServerController extends Controller
             'alias' => [
                 'required',
                 'string',
-                'regex:/^[A-Za-z0-9._-]{1,64}$/',
+                'regex:/^(?!\d+$)[A-Za-z0-9._-]{1,64}$/',
                 Rule::unique('servers', 'alias')->where('user_id', $user->id),
             ],
             'address' => ['required', 'string', 'max:255'],
@@ -59,8 +60,7 @@ class ServerController extends Controller
             'ports' => ['nullable', 'array'],
             'ports.*' => ['integer', 'min:1', 'max:65535'],
             'log_path' => ['nullable', 'string', 'max:255'],
-            'log_alias' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
-            'ip' => ['nullable', 'ip'],
+            'log_alias' => ['nullable', 'string', 'regex:/^(?!\d+$)[A-Za-z0-9._-]{1,64}$/'],
             'current_password' => ['required', 'string'],
         ]);
 
@@ -68,11 +68,26 @@ class ServerController extends Controller
             return response()->json(['message' => 'Password confirmation failed (AUTHN-07).'], 422);
         }
 
+        // SSRF & kind/address validation at registration time.
+        if ($validated['kind'] === 'external' && ! ServerOwnershipVerifier::isAllowedExternalAddress($validated['address'])) {
+            return response()->json(['message' => 'External servers must use a globally routable public IP or public domain name.'], 422);
+        }
+        if ($validated['kind'] === 'docker_local' && ! ServerOwnershipVerifier::isLocalOrDockerAddress($validated['address'])) {
+            return response()->json(['message' => 'Local/Docker servers must use a private RFC1918/loopback IP or local Docker container name.'], 422);
+        }
+
+        $allowedLogPath = null;
+        if (! empty($validated['log_path'])) {
+            $allowedLogPath = ScopeMinter::resolveAllowedLogPath($validated['log_path']);
+            if ($allowedLogPath === null) {
+                return response()->json(['message' => 'log_path must reside inside an allowed server log root directory.'], 422);
+            }
+        }
+
         $metadata = array_filter([
             'ports' => $validated['ports'] ?? null,
-            'log_path' => $validated['log_path'] ?? null,
+            'log_path' => $allowedLogPath,
             'log_alias' => $validated['log_alias'] ?? null,
-            'ip' => $validated['ip'] ?? null,
         ], fn ($v) => $v !== null);
 
         $server = Server::create([

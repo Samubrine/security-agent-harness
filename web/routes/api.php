@@ -38,6 +38,6 @@ Route::prefix('v1/alerts')->name('api.v1.alerts.')->group(function () use ($notI
 
 Route::prefix('v1/servers')->name('api.v1.servers.')->middleware(['web', 'auth', 'verified'])->group(function () {
     Route::get('/', [ServerController::class, 'index'])->name('index');
-    Route::post('/', [ServerController::class, 'store'])->name('store');
-    Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->name('verify');
+    Route::post('/', [ServerController::class, 'store'])->middleware('throttle:30,1')->name('store');
+    Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->middleware('throttle:30,1')->name('verify');
 });
