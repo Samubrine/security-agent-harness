@@ -5,12 +5,10 @@ validation (T-12, GOV-01..06, APR-02..03).
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import pytest
 from typer.testing import CliRunner
 
 from harness.artifacts import ArtifactStore
@@ -24,16 +22,11 @@ from harness.escalation.executors import (
     execute_approved_action,
     rollback_action,
 )
-from harness.escalation.models import InvestigationResultV1, ProposedAction, SiemAlertPayload
-from harness.escalation.tiers import (
-    ACTION_CATALOGUE,
-    ACTION_TEMPLATES,
-    canonical_action_hash,
-    validate_template_parameters,
-)
+from harness.escalation.models import SiemAlertPayload
+from harness.escalation.tiers import validate_template_parameters
 from harness.models import Claim, EvidenceRef, Finding, Observation, ScopeFile
 from harness.policy.scope import generate_keypair, load_scope, sign_scope
-from harness.util import atomic_write_json, new_id
+from harness.util import atomic_write_json
 
 
 def _signed_scope(tmp_path: Path) -> tuple[Path, Path, ScopeFile]:

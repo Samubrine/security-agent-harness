@@ -21,8 +21,6 @@ from harness.escalation.models import (
     SiemAlertPayload,
 )
 from harness.escalation.tiers import (
-    ACTION_CATALOGUE,
-    ACTION_TEMPLATES,
     APPROVAL_VALIDITY_SECONDS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,

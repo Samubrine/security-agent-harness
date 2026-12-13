@@ -314,7 +314,7 @@ def execute_action_cmd(
             sys.stdout.flush()
         else:
             console.print(f"[red]error:[/red] {err_payload['error']}")
-        raise typer.Exit(code=2)
+        raise typer.Exit(code=2) from exc
 
     adapter = LocalReversibleAdapter(state_dir=state_dir)
     receipt = execute_approved_action(
@@ -389,7 +389,7 @@ def rollback_action_cmd(
             sys.stdout.flush()
         else:
             console.print(f"[red]error:[/red] {err_payload['error']}")
-        raise typer.Exit(code=2)
+        raise typer.Exit(code=2) from exc
 
     adapter = LocalReversibleAdapter(state_dir=state_dir)
     rb_receipt = rollback_action(

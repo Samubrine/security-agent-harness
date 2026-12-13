@@ -25,7 +25,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from harness.errors import ScopeError
 from harness.escalation.models import ProposedAction
 from harness.escalation.tiers import (
-    ACTION_TEMPLATES,
     ALLOWLISTED_ROLLBACK_ACTIONS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,

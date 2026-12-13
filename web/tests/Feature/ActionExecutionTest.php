@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Jobs\ExecuteApprovedActionJob;
+use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Models\User;
 use App\Services\ActionExecutionService;
@@ -301,5 +302,63 @@ class ActionExecutionTest extends TestCase
         Process::assertNothingRan();
         $this->assertSame('denied', $receipt['status']);
         $this->assertContains('unknown_template_id', $receipt['policy_reasons']);
+    }
+
+    public function test_action_execution_integrates_with_shared_action_approval_and_audit_log_models(): void
+    {
+        $alert = $this->createAlertWithTier2AndTier3Actions();
+        $approval = ActionApproval::create([
+            'user_id' => $alert->user_id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'run_id' => $alert->run_id,
+            'action_id' => 'act-blk-0001',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => ['src_ip' => '198.51.100.44', 'port' => 22, 'ttl_seconds' => 3600],
+            'args_hash' => str_repeat('a', 64),
+            'prompt_shown' => 'Temporarily block 198.51.100.44 for 60 minutes.',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now()->utc(),
+            'expires_at' => now()->utc()->addMinutes(10),
+        ]);
+
+        $fakeExecOutput = json_encode([
+            'schema_version' => '1.0',
+            'receipt_id' => 'rcpt-m0-bridge',
+            'action_id' => 'act-blk-0001',
+            'alert_id' => $alert->alert_id,
+            'action_type' => 'block_source_ip',
+            'template_id' => 'block_ip_nftables',
+            'tier' => 2,
+            'target_alias' => 'lab-web-01',
+            'status' => 'executed',
+            'policy_verdict' => 'allow',
+            'policy_reasons' => ['tier2_approved_by_owner'],
+            'executed_at' => now()->utc()->toIso8601String(),
+            'ttl_seconds' => 3600,
+            'rollback_due_at' => now()->utc()->addHour()->toIso8601String(),
+            'rollback_action' => 'unblock_ip_nftables',
+            'rollback_params' => ['target_alias' => 'lab-web-01', 'src_ip' => '198.51.100.44', 'port' => 22],
+            'args_sha256' => 'sha256:'.str_repeat('a', 64),
+            'approval_id' => (string) $approval->id,
+            'dry_run' => true,
+            'adapter' => 'local_reversible',
+            'command_preview' => ['nft', 'add', 'element', 'inet', 'aegis_guard', 'blocked_tcp_v4', '{', '198.51.100.44', 'timeout', '3600s', '}'],
+            'output_summary' => 'Executed via M0 ActionApproval model.',
+            'receipt_sha256' => 'sha256:'.str_repeat('e', 64),
+        ]);
+
+        Process::fake(['*execute-action*' => Process::result(output: $fakeExecOutput, exitCode: 0)]);
+
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-0001', $approval, dryRun: true);
+
+        $this->assertSame('executed', $receipt['status']);
+        $this->assertSame('rcpt-m0-bridge', $approval->fresh()->execution_result['receipt_id']);
+        $this->assertDatabaseHas('audit_logs', [
+            'event_type' => 'action.execution.executed',
+            'subject_id' => $alert->alert_id,
+        ]);
     }
 }
