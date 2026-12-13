@@ -506,6 +506,7 @@ def execute_approved_action(
         scope = load_scope(
             scope_path,
             public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
             now=when,
         )
     except ScopeError as exc:
@@ -697,6 +698,7 @@ def rollback_action(
         scope = load_scope(
             scope_path,
             public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
             now=when,
         )
     except ScopeError as exc:

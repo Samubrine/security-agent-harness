@@ -396,6 +396,7 @@ def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
         scope_path=Path(request.scope_path),
         public_key_path=request.public_key_path,
         run_id=run_id,
+        dev_embedded_key=request.dev_embedded_key,
     )
     authority = _authority_for(request, resolved)
     if request.grant_aliases:

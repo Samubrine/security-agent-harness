@@ -69,17 +69,47 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
         );
 
         try {
+            $alert->loadMissing('server');
+            $usingUserScope = false;
             $scopePath = (string) ($harness['scope'] ?? '');
             if ($alert->user_id !== null) {
                 $userScopesDir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
                 $candidateScope = rtrim($userScopesDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
                 if (is_file($candidateScope)) {
                     $scopePath = $candidateScope;
+                    $usingUserScope = true;
                 } elseif (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
                     $alert->update([
                         'pipeline_status' => 'failed',
                         'processed_at' => now()->utc(),
                         'error_message' => 'No minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                    ]);
+
+                    return;
+                }
+            }
+
+            // OWN-04 / Issue #47: unverified servers MUST NEVER run active live probes against a
+            // shared lab scope or without a passive-only per-user scope (`fs:` aliases only).
+            if ($alert->server !== null && ! $alert->server->isCurrentlyVerified()) {
+                $scopeData = is_file($scopePath) ? json_decode((string) file_get_contents($scopePath), true) : null;
+                $hasPassiveFs = is_array($scopeData['filesystem'] ?? null) && $scopeData['filesystem'] !== [];
+                if (! $usingUserScope || ! $hasPassiveFs) {
+                    $alert->update([
+                        'pipeline_status' => 'awaiting_review',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'Server is unverified (OWN-04): active live probes refused; verify ownership or configure a passive log source.',
+                    ]);
+                    AuditLog::create([
+                        'user_id' => $alert->user_id,
+                        'event_type' => 'alert.unverified_server_held',
+                        'actor_type' => 'system',
+                        'subject_type' => SecurityAlert::class,
+                        'subject_id' => $alert->alert_id,
+                        'context' => [
+                            'server_id' => $alert->server_id,
+                            'verification_status' => $alert->server->verification_status,
+                        ],
                     ]);
 
                     return;
