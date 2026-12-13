@@ -34,6 +34,7 @@ abstract class TestCase extends BaseTestCase
             'agent.llm.tool_mode' => 'auto',
             'agent.nvd.base_url' => 'https://nvd.test/cves/2.0',
             'agent.harness.scope' => self::harnessPath('tests/fixtures/scope/lab_scope.json'),
+            'agent.harness.allow_shared_lab_scope_fallback' => true,
             'agent.harness.runs_dir' => $this->runsDir,
             'agent.harness.planner' => 'scripted',
         ]);

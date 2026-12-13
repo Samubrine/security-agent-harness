@@ -45,6 +45,11 @@ class HarnessRunner
             if (is_file($userScope)) {
                 return $userScope;
             }
+            if (! (bool) ($this->config['allow_shared_lab_scope_fallback'] ?? false)) {
+                throw new HarnessException(
+                    'No signed scope exists for your account yet (OWN-03/OWN-04). Register and verify a server first.'
+                );
+            }
         }
 
         return (string) $this->config['scope'];

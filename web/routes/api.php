@@ -35,8 +35,8 @@ Route::prefix('v1/alerts')->name('api.v1.alerts.')->group(function () {
 
 Route::prefix('v1/servers')->name('api.v1.servers.')->middleware(['web', 'auth', 'verified'])->group(function () {
     Route::get('/', [ServerController::class, 'index'])->name('index');
-    Route::post('/', [ServerController::class, 'store'])->name('store');
-    Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->name('verify');
+    Route::post('/', [ServerController::class, 'store'])->middleware('throttle:30,1')->name('store');
+    Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->middleware('throttle:30,1')->name('verify');
 
     Route::get('{serverId}/tokens', [IngestTokenController::class, 'index'])->whereNumber('serverId')->name('tokens.index');
     Route::post('{serverId}/tokens', [IngestTokenController::class, 'store'])->whereNumber('serverId')->name('tokens.store');
