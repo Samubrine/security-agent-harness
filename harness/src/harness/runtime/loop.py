@@ -11,7 +11,9 @@ judgement rather than sequencing, it is in the wrong file.
 
 from __future__ import annotations
 
+import glob
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -147,6 +149,25 @@ def _sanitise_alert_context(alert_context: Mapping[str, Any] | None) -> dict[str
             actor["src_ip"] = None
         clean["actor"] = actor
     return clean
+
+
+_COMPRESSED_LOG_SUFFIXES = frozenset({".gz", ".bz2", ".xz", ".zst", ".zip"})
+_DATE_IN_NAME = re.compile(r"(\d{4})-?(\d{2})-?(\d{2})")
+
+
+def _is_compressed_log(path: Path) -> bool:
+    return path.suffix.lower() in _COMPRESSED_LOG_SUFFIXES
+
+
+def _rotated_log_sort_key(path: Path) -> tuple[str, float, str]:
+    """Order rotated logs by the date embedded in the name, then mtime (never raw string order)."""
+    match = _DATE_IN_NAME.search(path.name)
+    date = "".join(match.groups()) if match else ""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (date, mtime, path.name)
 
 
 @dataclass
@@ -1281,13 +1302,13 @@ class InvestigationLoop:
                     # reported by Layer 1 FileTailer under the stem `access.log`; resolve to
                     # the newest matching sibling inside `root` when the bare stem is absent.
                     if root.is_dir() and not resolved.exists() and "*" not in name:
-                        dated = sorted(
+                        dated = [
                             p
-                            for p in resolved.parent.glob(f"{resolved.name}.*")
-                            if p.is_file() and not p.is_symlink()
-                        )
+                            for p in resolved.parent.glob(f"{glob.escape(resolved.name)}.*")
+                            if p.is_file() and not p.is_symlink() and not _is_compressed_log(p)
+                        ]
                         if dated:
-                            rel = dated[-1].relative_to(root).as_posix()
+                            rel = max(dated, key=_rotated_log_sort_key).relative_to(root).as_posix()
                             try:
                                 safe_relpath(root, rel)
                                 candidate_name = rel
@@ -1301,6 +1322,8 @@ class InvestigationLoop:
         if root is not None and root.is_dir():
             for path in sorted(root.iterdir()):
                 if not path.is_file() or path.is_symlink():
+                    continue
+                if _is_compressed_log(path):
                     continue
                 if path.suffix.lower() not in {".log", ".txt"} and ".log." not in path.name.lower():
                     continue

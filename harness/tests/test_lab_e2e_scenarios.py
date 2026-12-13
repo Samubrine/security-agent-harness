@@ -719,6 +719,10 @@ def test_e2e_s6_llm_switching_and_k1_byok_redaction(
     run_dir = tmp_path / "runs" / result.investigation.run_id
     events_text = (run_dir / "events.jsonl").read_text(encoding="utf-8")
     assert "PROMPT_EGRESS_REDACTED" in events_text
+    replay_text = (run_dir / "replay.json").read_text(encoding="utf-8")
+    for secret in ("byokLeakSecretToken987654321", secret_sk):
+        assert secret not in events_text
+        assert secret not in replay_text
 
 
 def test_e2e_s6_live_demo_script_llm_flag_selection() -> None:

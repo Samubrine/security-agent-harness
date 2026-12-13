@@ -50,6 +50,7 @@ from harness.util import atomic_write_json, read_jsonl, utcnow  # noqa: E402
 
 LAB_NETWORK = "sah-lab_labnet"
 HARNESS_IMAGE = "sah-lab/harness:local"
+CANARY_SECRET = "liveDemoCanarySecret123456789"
 SSH_IMAGE = "sah-lab/ssh:local"
 TARGET_CONTAINERS = ("lab-web-01-sshd", "lab-web-02-httpd", "dvwa", "juice-shop")
 TARGET_IPS = {
@@ -172,6 +173,22 @@ def _preflight_docker() -> None:
         if ports.stdout.strip():
             raise SystemExit(f"Isolation violation: {cname} publishes host ports: {ports.stdout.strip()}")
 
+    _ensure_harness_image()
+
+
+def _ensure_harness_image() -> None:
+    """`make lab-up` starts only the targets; build the profile-gated harness image if absent."""
+    probe = _run(["docker", "image", "inspect", HARNESS_IMAGE], check=False)
+    if probe.returncode == 0:
+        return
+    print(f"Image {HARNESS_IMAGE} not found; building with --profile harness ...", flush=True)
+    build = _run(
+        ["docker", "compose", "-f", str(REPO_ROOT / "lab" / "docker-compose.yml"), "--profile", "harness", "build", "lab-harness"],
+        check=False,
+    )
+    if build.returncode != 0:
+        raise SystemExit(f"Failed to build {HARNESS_IMAGE}:\n{build.stderr.strip()}")
+
 
 def _wait_for_lab_targets() -> None:
     probe = """
@@ -256,7 +273,9 @@ def _ensure_host_scope(work_dir: Path, *, log_dir: Path) -> tuple[Path, Path]:
 
 def _ensure_container_authority() -> tuple[Path, Path]:
     """Ensure ~/.config/security-agent-harness has signed lab scope for `lab-harness` container."""
-    scope_dir = Path.home() / ".config" / "security-agent-harness"
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(config_home) if config_home else Path.home() / ".config"
+    scope_dir = base / "security-agent-harness"
     priv = scope_dir / "scope_ed25519_private.pem"
     pub = scope_dir / "scope_ed25519_public.pem"
     signed = scope_dir / "lab_scope.signed.json"
@@ -292,7 +311,9 @@ def _init_workspace(root: Path) -> Path:
 
 def _latest_juice_log() -> Path | None:
     log_dir = REPO_ROOT / "runs" / "lab-logs" / "juice-shop"
-    matches = sorted(p for p in log_dir.glob("access.log.*") if p.is_file())
+    matches = sorted(
+        p for p in log_dir.glob("access.log.*") if p.is_file() and p.suffix.lower() not in {".gz", ".bz2", ".xz", ".zst", ".zip"}
+    )
     return matches[-1] if matches else None
 
 
@@ -583,7 +604,11 @@ def run_live_demo(args: argparse.Namespace) -> list[ScenarioOutcome]:
     outcomes: list[ScenarioOutcome] = []
 
     # Phase A: Routine Juice Shop API 404 traffic (Scenarios 1 & 2)
-    phase_a_logs, phase_a_db = _drive_routine_juice_shop_404s(out_dir)
+    if selected & {1, 2}:
+        phase_a_logs, phase_a_db = _drive_routine_juice_shop_404s(out_dir)
+    else:
+        phase_a_logs, phase_a_db = out_dir / "logs-a", out_dir / "events-a.db"
+        phase_a_logs.mkdir(parents=True, exist_ok=True)
     scope_a, pub_a = _ensure_host_scope(out_dir / "auth-a", log_dir=phase_a_logs)
     now_iso = utcnow().isoformat()
 
@@ -896,7 +921,7 @@ def run_live_demo(args: argparse.Namespace) -> list[ScenarioOutcome]:
                     "log_file": "access.log",
                     "event_count": 1,
                     "window_seconds": 60,
-                    "raw_excerpt": ["Authorization: Bearer liveDemoCanarySecret123456789"],
+                    "raw_excerpt": [f"Authorization: Bearer {CANARY_SECRET}"],
                 },
                 "metadata": {"first_seen": (utcnow() - timedelta(minutes=2)).isoformat(), "last_seen": now_iso},
             }
@@ -924,7 +949,14 @@ def run_live_demo(args: argparse.Namespace) -> list[ScenarioOutcome]:
         k1_ok = True
         if llm.allow_remote and r6.investigation is not None and r6.investigation.planner == "llm":
             ev_text = (runs_root / r6.investigation.run_id / "events.jsonl").read_text(encoding="utf-8")
-            k1_ok = "PROMPT_EGRESS_REDACTED" in ev_text
+            run_dir6 = runs_root / r6.investigation.run_id
+            replay_path = run_dir6 / "replay.json"
+            replay_text = replay_path.read_text(encoding="utf-8") if replay_path.is_file() else ""
+            k1_ok = (
+                "PROMPT_EGRESS_REDACTED" in ev_text
+                and CANARY_SECRET not in ev_text
+                and CANARY_SECRET not in replay_text
+            )
         outcomes.append(
             ScenarioOutcome(
                 6,
