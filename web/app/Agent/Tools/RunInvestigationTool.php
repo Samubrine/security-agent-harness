@@ -6,10 +6,12 @@ use App\Agent\ApprovalLedger;
 use App\Agent\Harness\HarnessException;
 use App\Agent\Harness\HarnessRunner;
 use App\Agent\Harness\RunArchive;
+use App\Agent\Harness\RunOwnership;
 use App\Agent\Harness\Scope;
 use App\Agent\Harness\SkillCatalog;
 use App\Models\LogAnalyzer;
 use App\Models\SecurityScanner;
+use App\Models\Server;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -89,8 +91,10 @@ class RunInvestigationTool implements AgentTool
         }
 
         try {
+            $required = $catalog->required($skill);
+            $this->refuseActiveScanOnUnverifiedServer($target, $required);
             $scope = $this->runner->scope();
-            $target = $this->resolveTarget($skill, $target, $catalog->required($skill), $scope, $objective);
+            $target = $this->resolveTarget($skill, $target, $required, $scope, $objective);
             $run = $this->runner->run($skill, $objective, $target, $this->approvals->take($skill, $target));
         } catch (HarnessException $e) {
             throw new ToolException($e->getMessage(), 0, $e);
@@ -102,6 +106,31 @@ class RunInvestigationTool implements AgentTool
             'provider_calls' => $run->summary['provider_calls'] ?? null,
             'target' => $target,
         ] + $this->archive->summary($run->runId);
+    }
+
+    /**
+     * OWN-04 / T-10: unverified or expired servers are restricted to passive log analysis only;
+     * refuse active network scanning before any tool runs.
+     *
+     * @param  array<string, string>  $required
+     */
+    private function refuseActiveScanOnUnverifiedServer(?string $target, array $required): void
+    {
+        if ($target === null || ! in_array(SkillCatalog::NETWORK, array_values($required), true)) {
+            return;
+        }
+
+        $userId = app(RunOwnership::class)->userId();
+        if ($userId === null) {
+            return;
+        }
+
+        $server = Server::where('user_id', $userId)->where('alias', $target)->first();
+        if ($server !== null && ! $server->isCurrentlyVerified()) {
+            throw new ToolException(
+                "Server `{$target}` is unverified (status: {$server->verification_status}) and restricted to passive log analysis only (OWN-04). Verify ownership before running active scans."
+            );
+        }
     }
 
     /**

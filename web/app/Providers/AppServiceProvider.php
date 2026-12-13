@@ -19,7 +19,10 @@ use App\Agent\Tools\LookupCveTool;
 use App\Agent\Tools\NvdClient;
 use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\SearchCvesTool;
+use App\Security\Ed25519ScopeSigner;
 use App\Security\IngestRequestVerifier;
+use App\Security\ScopeMinter;
+use App\Security\ServerOwnershipVerifier;
 use App\Support\Audit;
 use Illuminate\Auth\Events\Failed;
 use Illuminate\Auth\Events\Lockout;
@@ -52,6 +55,9 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(RunOwnership::class);
         $this->app->singleton(RunArchive::class, fn (Application $app) => RunArchive::fromConfig($app->make(RunOwnership::class)));
         $this->app->singleton(IngestRequestVerifier::class, fn () => IngestRequestVerifier::fromConfig());
+        $this->app->singleton(Ed25519ScopeSigner::class);
+        $this->app->singleton(ScopeMinter::class);
+        $this->app->singleton(ServerOwnershipVerifier::class);
         $this->app->bind(SkillCatalog::class, fn () => SkillCatalog::fromConfig());
         $this->app->singleton(NvdClient::class, fn () => NvdClient::fromConfig());
 

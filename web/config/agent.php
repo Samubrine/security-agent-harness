@@ -59,6 +59,9 @@ return [
         'root' => $harnessRoot,
         'scope' => env('HARNESS_SCOPE', $scopeDir.DIRECTORY_SEPARATOR.'lab_scope.signed.json'),
         'public_key' => env('HARNESS_PUBLIC_KEY', $scopeDir.DIRECTORY_SEPARATOR.'scope_ed25519_public.pem'),
+        // Private signing key lives outside web/public/ and is never passed to harness subprocesses (OWN-03).
+        'private_key' => env('HARNESS_PRIVATE_KEY', $scopeDir.DIRECTORY_SEPARATOR.'scope_ed25519_private.pem'),
+        'user_scopes_dir' => env('HARNESS_USER_SCOPES_DIR', storage_path('app/harness-scopes')),
         'runs_dir' => env('HARNESS_RUNS_DIR', storage_path('app/harness-runs')),
         'timeout' => (int) env('HARNESS_TIMEOUT', 180),
         // scripted: the harness's deterministic planner (fast, always works offline).
@@ -86,6 +89,14 @@ return [
         'max_body_bytes' => (int) env('AEGIS_INGEST_MAX_BODY_BYTES', 1_048_576),
         'per_token_per_minute' => (int) env('AEGIS_INGEST_PER_TOKEN_PER_MINUTE', 60),
         'per_ip_per_minute' => (int) env('AEGIS_INGEST_PER_IP_PER_MINUTE', 120),
+    ],
+
+    // Server ownership verification & auto Ed25519 scope minting (OWN-01..06, D32).
+    'ownership' => [
+        'token_ttl_hours' => (int) env('AEGIS_VERIFY_TOKEN_TTL_HOURS', 24),
+        'reverify_days' => (int) env('AEGIS_VERIFY_REVERIFY_DAYS', 30),
+        'http_timeout' => (int) env('AEGIS_VERIFY_HTTP_TIMEOUT', 10),
+        'allow_local_docker' => (bool) env('AEGIS_ALLOW_LOCAL_DOCKER_VERIFY', true),
     ],
 
     // Public vulnerability information: NIST National Vulnerability Database, CVE API 2.0.

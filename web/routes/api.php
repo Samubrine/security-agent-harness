@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\AlertIngestController;
+use App\Http\Controllers\Api\ServerController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -33,4 +34,10 @@ Route::prefix('v1/alerts')->name('api.v1.alerts.')->group(function () use ($notI
 
     // Owner approval/decline of a pending Layer 3 action, SHA-256 bound (APR-01..05).
     Route::post('{alert_id}/actions/{action_id}/resolve', $notImplemented('#14'))->name('actions.resolve');
+});
+
+Route::prefix('v1/servers')->name('api.v1.servers.')->middleware(['web', 'auth', 'verified'])->group(function () {
+    Route::get('/', [ServerController::class, 'index'])->name('index');
+    Route::post('/', [ServerController::class, 'store'])->name('store');
+    Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->name('verify');
 });

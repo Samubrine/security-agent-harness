@@ -65,4 +65,16 @@ class Server extends Model
     {
         return $this->verification_status === 'verified';
     }
+
+    /**
+     * Whether this server currently holds active-scan verification authority (OWN-04, OWN-05).
+     */
+    public function isCurrentlyVerified(): bool
+    {
+        if ($this->verification_status !== 'verified') {
+            return false;
+        }
+
+        return $this->reverify_due_at === null || $this->reverify_due_at->isFuture();
+    }
 }
