@@ -7,7 +7,6 @@ use App\Models\ActionApproval;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use Carbon\CarbonImmutable;
-use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
@@ -430,16 +429,25 @@ class ActionExecutionService
         string $receiptId,
         bool $dryRun = true,
     ): array {
-        return Cache::lock("rollback-receipt:{$alert->id}:{$receiptId}", 30)->block(10, function () use ($alert, $receiptId, $dryRun): array {
-            $alert->refresh();
-            $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
+        // Atomically check and claim rollback under a DB row lock so concurrent workers cannot
+        // double-rollback even without a shared Cache driver (#49 H-02, #57).
+        $claim = DB::transaction(function () use ($alert, $receiptId, $dryRun): array {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return ['status' => 'missing'];
+            }
+
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
             $targetReceipt = null;
             $alreadyRolledBack = false;
             foreach ($receipts as $entry) {
                 if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'executed') {
                     $targetReceipt = $entry;
                 }
-                if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'rolled_back') {
+                if (
+                    ($entry['receipt_id'] ?? null) === $receiptId
+                    && in_array($entry['status'] ?? null, ['rolled_back', 'rolling_back'], true)
+                ) {
                     $alreadyRolledBack = true;
                 }
             }
@@ -448,39 +456,63 @@ class ActionExecutionService
                 $denied = $this->makeLocalRollbackReceipt(
                     receiptId: $receiptId,
                     actionId: (string) ($targetReceipt['action_id'] ?? 'unknown'),
-                    targetAlias: (string) ($targetReceipt['target_alias'] ?? $alert->host_alias),
+                    targetAlias: (string) ($targetReceipt['target_alias'] ?? $locked->host_alias),
                     rollbackAction: (string) ($targetReceipt['rollback_action'] ?? 'none'),
                     status: 'denied',
                     reasons: ['receipt_already_rolled_back'],
                     summary: "Receipt {$receiptId} has already been rolled back (#49 H-02).",
                     dryRun: $dryRun,
                 );
-                $this->appendReceipt($alert, $denied);
+                $receipts[] = $denied;
+                $locked->update(['action_receipts' => $receipts]);
+                $this->recordAuditEvent($locked, $denied);
 
-                return $denied;
+                return ['status' => 'denied', 'receipt' => $denied];
             }
 
             if ($targetReceipt === null) {
                 $denied = $this->makeLocalRollbackReceipt(
                     receiptId: $receiptId,
                     actionId: 'unknown',
-                    targetAlias: $alert->host_alias,
+                    targetAlias: $locked->host_alias,
                     rollbackAction: 'none',
                     status: 'denied',
                     reasons: ['receipt_not_found_or_not_executed'],
-                    summary: "Executed Tier 2 receipt {$receiptId} was not found on alert {$alert->alert_id}.",
+                    summary: "Executed Tier 2 receipt {$receiptId} was not found on alert {$locked->alert_id}.",
                     dryRun: $dryRun,
                 );
-                $this->appendReceipt($alert, $denied);
+                $receipts[] = $denied;
+                $locked->update(['action_receipts' => $receipts]);
+                $this->recordAuditEvent($locked, $denied);
 
-                return $denied;
+                return ['status' => 'denied', 'receipt' => $denied];
             }
 
-            $rbReceipt = $this->invokeHarnessRollback($alert, $targetReceipt, $dryRun);
-            $this->appendReceipt($alert, $rbReceipt);
-
-            return $rbReceipt;
+            return ['status' => 'claimed', 'target' => $targetReceipt];
         });
+
+        $alert->refresh();
+
+        if ($claim['status'] === 'denied') {
+            return $claim['receipt'];
+        }
+        if ($claim['status'] !== 'claimed') {
+            return $this->makeLocalRollbackReceipt(
+                receiptId: $receiptId,
+                actionId: 'unknown',
+                targetAlias: $alert->host_alias,
+                rollbackAction: 'none',
+                status: 'denied',
+                reasons: ['receipt_not_found_or_not_executed'],
+                summary: "Alert {$alert->alert_id} was not found.",
+                dryRun: $dryRun,
+            );
+        }
+
+        $rbReceipt = $this->invokeHarnessRollback($alert, $claim['target'], $dryRun);
+        $this->appendReceipt($alert, $rbReceipt);
+
+        return $rbReceipt;
     }
 
     /**
@@ -505,7 +537,23 @@ class ActionExecutionService
         $actionFile = $workDir.DIRECTORY_SEPARATOR.'action-'.$suffix.'.json';
         $approvalFile = $workDir.DIRECTORY_SEPARATOR.'approval-'.$suffix.'.json';
 
-        $hmacSecret = (string) (config('agent.harness.approval_hmac_secret') ?: config('app.key', ''));
+        // Dedicated approval HMAC secret (never reuse APP_KEY). Fail closed for non-dry-run if unset.
+        $hmacSecret = trim((string) (config('agent.harness.approval_hmac_secret') ?? ''));
+        if (! $dryRun && $hmacSecret === '') {
+            return $this->makeLocalReceipt(
+                actionId: (string) ($action['action_id'] ?? 'unknown'),
+                alertId: $alert->alert_id,
+                actionType: (string) ($action['action_type'] ?? 'unknown'),
+                templateId: (string) ($action['parameters']['template_id'] ?? 'unknown'),
+                tier: 2,
+                targetAlias: (string) ($action['target_alias'] ?? $alert->host_alias),
+                status: 'denied',
+                reasons: ['approval_hmac_secret_missing'],
+                summary: 'Refusing non-dry-run Tier 2 execution without dedicated HARNESS_APPROVAL_HMAC_SECRET (#49 H-01).',
+                approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
+                dryRun: $dryRun,
+            );
+        }
         if ($hmacSecret !== '') {
             $approvalRecord['approval_hmac'] = self::computeApprovalHmac($approvalRecord, $hmacSecret);
         }

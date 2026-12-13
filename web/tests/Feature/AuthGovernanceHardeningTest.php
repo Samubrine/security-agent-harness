@@ -30,8 +30,12 @@ class AuthGovernanceHardeningTest extends TestCase
             ->assertHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
             ->assertHeader('Content-Security-Policy');
         $csp = (string) $http->headers->get('Content-Security-Policy');
-        $this->assertStringContainsString("script-src 'self';", $csp);
+        $this->assertMatchesRegularExpression("/script-src 'self' 'nonce-[A-Za-z0-9+\/=]+' 'unsafe-eval';/", $csp);
         $this->assertStringNotContainsString("script-src 'self' 'unsafe-inline'", $csp);
+        preg_match("/'nonce-([A-Za-z0-9+\/=]+)'/", $csp, $m);
+        $this->assertNotEmpty($m[1] ?? '');
+        // The rendered inline theme script must carry the exact per-request CSP nonce.
+        $http->assertSee('nonce="'.$m[1].'"', false);
         $this->assertCount(1, $http->headers->all('X-Content-Type-Options'));
         $this->assertCount(1, $http->headers->all('Content-Security-Policy'));
         $this->assertFalse($http->headers->has('Strict-Transport-Security'));
@@ -145,6 +149,23 @@ class AuthGovernanceHardeningTest extends TestCase
         $this->assertFalse(Gate::forUser($other)->allows('resolve', $alert));
         $this->assertTrue(Gate::forUser($owner)->allows('decide', $approval));
         $this->assertFalse(Gate::forUser($other)->allows('decide', $approval));
+
+        // HTTP-level enforcement: cross-account requests to Policy-protected routes return 404.
+        $this->actingAs($other)->postJson("/api/v1/servers/{$server->id}/verify")->assertNotFound();
+        $this->actingAs($other)->getJson("/api/v1/servers/{$server->id}/tokens")->assertNotFound();
+        $this->actingAs($other)->getJson("/api/v1/alerts/{$alert->alert_id}")->assertNotFound();
+        $this->actingAs($other)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/{$approval->action_id}/resolve", [
+            'decision' => 'decline',
+            'current_password' => 'password',
+        ])->assertNotFound();
+        $this->actingAs($other)->get("/chat/{$session->id}")->assertNotFound();
+
+        // Proves controllers actually invoke Gate/Policies (denying via Gate::before blocks even the owner).
+        Gate::before(fn () => false);
+        $this->actingAs($owner)->getJson("/api/v1/servers/{$server->id}/tokens")->assertNotFound();
+        $this->actingAs($owner)->getJson("/api/v1/alerts/{$alert->alert_id}")->assertNotFound();
+        $this->actingAs($owner)->getJson('/api/v1/audit-logs')->assertForbidden();
+        $this->actingAs($owner)->get("/chat/{$session->id}")->assertNotFound();
     }
 
     public function test_audit_log_api_is_read_only_and_isolated_per_user(): void

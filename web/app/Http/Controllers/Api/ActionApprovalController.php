@@ -11,6 +11,7 @@ use App\Support\Audit;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
 use InvalidArgumentException;
@@ -98,6 +99,10 @@ class ActionApprovalController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
+            if (! Gate::forUser($user)->allows('resolve', $alert)) {
+                abort(404);
+            }
+
             $resultPayload = $alert->result_payload;
             $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? null;
             if (! is_array($proposedActions)) {
@@ -163,6 +168,10 @@ class ActionApprovalController extends Controller
                 } catch (InvalidArgumentException $e) {
                     return response()->json(['error' => 'invalid_action_parameters', 'message' => $e->getMessage()], 422);
                 }
+            }
+
+            if (! Gate::forUser($user)->allows('decide', $approval)) {
+                abort(404);
             }
 
             // APR-03 / T-08: reject expired approvals (> 15 minutes).

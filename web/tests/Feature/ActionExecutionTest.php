@@ -638,58 +638,65 @@ class ActionExecutionTest extends TestCase
 
     public function test_compute_args_hash_matches_python_canonical_action_hash_including_edge_cases(): void
     {
+        // Golden SHA-256 vectors verified identically in harness/tests/test_escalation_tier_gating.py.
         $vectors = [
             [
                 'action_type' => 'block_source_ip',
                 'target_alias' => 'lab-web-01',
                 'template_id' => 'block_ip_nftables',
                 'parameters' => ['template_id' => 'block_ip_nftables', 'src_ip' => '198.51.100.44', 'port' => 22, 'ttl_seconds' => 3600],
+                'expected' => '4b183e58684b4f9c4ff2bb93110b01b3d64ca5cb16fc75a11e0ea499bc216a1d',
             ],
             [
                 'action_type' => 'block_source_ip',
                 'target_alias' => 'lab-web-01',
                 'template_id' => 'block_ip_nftables',
                 'parameters' => ['template_id' => 'block_ip_nftables', '10' => 'ten', '2' => 'two', 'ratio' => 1.0, 'note' => "line\u{2028}sep"],
+                'expected' => '1135c9aa4db56a619092f3f77d4fa069618878918a620090cd9ce8b937524a22',
             ],
             [
                 'action_type' => 'stop_lab_service',
                 'target_alias' => 'lab-api-01',
                 'template_id' => 'stop_lab_service',
                 'parameters' => ['template_id' => 'stop_lab_service'],
+                'expected' => '36a68a93e87f2505979c62222e868646a95e4c937c42e77f4a6290b1652cb251',
             ],
         ];
 
-        $harnessRoot = (string) config('agent.harness.root', base_path('../harness'));
-        $python = (string) config('agent.harness.python', 'python');
-        $script = <<<'PY'
-import json, sys
-from harness.escalation.tiers import canonical_action_hash
-vectors = json.loads(sys.stdin.read())
-out = []
-for v in vectors:
-    h = canonical_action_hash(
-        action_type=v["action_type"],
-        target_alias=v["target_alias"],
-        template_id=v["template_id"],
-        params=v["parameters"],
-    )
-    out.append(h.removeprefix("sha256:"))
-print(json.dumps(out))
-PY;
-
-        $result = Process::path($harnessRoot)
-            ->env(['PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src', 'PYTHONIOENCODING' => 'utf-8'])
-            ->input(json_encode($vectors, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_PRESERVE_ZERO_FRACTION))
-            ->run([$python, '-c', $script]);
-
-        $this->assertTrue($result->successful(), $result->errorOutput());
-        $pyHashes = json_decode(trim($result->output()), true);
-        $this->assertIsArray($pyHashes);
-
         foreach ($vectors as $i => $v) {
             $phpHash = ActionApproval::computeArgsHash($v['action_type'], $v['target_alias'], $v['parameters'], $v['template_id']);
-            $this->assertSame($pyHashes[$i], $phpHash, "Hash parity mismatch on vector {$i}");
+            $this->assertSame($v['expected'], $phpHash, "Golden hash parity mismatch on vector {$i}");
         }
+    }
+
+    public function test_non_dry_run_execution_refuses_when_dedicated_hmac_secret_is_missing(): void
+    {
+        Process::fake();
+        config()->set('agent.harness.approval_hmac_secret', null);
+        $alert = $this->createAlertWithTier2AndTier3Actions();
+
+        $approval = ActionApproval::create([
+            'user_id' => $alert->user_id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'action_id' => 'act-blk-0001',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+            'args_hash' => str_repeat('a', 64),
+            'prompt_shown' => 'Block 198.51.100.44',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now(),
+            'password_confirmed_at' => now(),
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-0001', $approval, dryRun: false);
+
+        Process::assertNothingRan();
+        $this->assertSame('denied', $receipt['status']);
+        $this->assertContains('approval_hmac_secret_missing', $receipt['policy_reasons']);
     }
 
     public function test_failed_password_attempts_throttle_independently_of_per_alert_resolve_bucket(): void

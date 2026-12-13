@@ -281,6 +281,9 @@ def test_tier2_pauses_then_executes_on_valid_approval_and_rolls_back(tmp_path: P
     assert block_action.parameters["args_sha256"].startswith("sha256:")
 
     # Valid Owner approval executes Tier 2 cleanly via LocalReversibleAdapter
+    from harness.escalation.executors import compute_approval_hmac
+
+    hmac_secret = "test-tier2-hmac-secret"
     approval = ApprovalRecord(
         approval_id="apr-0001",
         action_id=block_action.action_id,
@@ -292,6 +295,7 @@ def test_tier2_pauses_then_executes_on_valid_approval_and_rolls_back(tmp_path: P
         expires_at=now + timedelta(minutes=15),
         password_confirmed=True,
     )
+    approval = approval.model_copy(update={"approval_hmac": compute_approval_hmac(approval, hmac_secret)})
     state_dir = tmp_path / "containment-state"
     adapter = LocalReversibleAdapter(state_dir=state_dir)
     receipt = execute_approved_action(
@@ -302,6 +306,7 @@ def test_tier2_pauses_then_executes_on_valid_approval_and_rolls_back(tmp_path: P
         evidence_ips=["198.51.100.44"],
         dry_run=False,
         adapter=adapter,
+        approval_hmac_secret=hmac_secret,
         now=now + timedelta(minutes=2),
     )
     assert receipt.status == "executed"
@@ -827,6 +832,9 @@ def test_local_reversible_adapter_rollback_cleans_active_marker_and_keeps_audit(
         scope=scope,
         evidence_ips=["198.51.100.44"],
     )
+    from harness.escalation.executors import compute_approval_hmac
+
+    hmac_secret = "test-rb-clean-hmac-secret"
     now = datetime.now(UTC)
     approval = ApprovalRecord(
         approval_id="apr-rb-clean",
@@ -839,6 +847,7 @@ def test_local_reversible_adapter_rollback_cleans_active_marker_and_keeps_audit(
         expires_at=now + timedelta(minutes=15),
         password_confirmed=True,
     )
+    approval = approval.model_copy(update={"approval_hmac": compute_approval_hmac(approval, hmac_secret)})
 
     receipt = execute_approved_action(
         proposed,
@@ -848,6 +857,7 @@ def test_local_reversible_adapter_rollback_cleans_active_marker_and_keeps_audit(
         evidence_ips=["198.51.100.44"],
         dry_run=False,
         adapter=adapter,
+        approval_hmac_secret=hmac_secret,
         now=now,
     )
     assert receipt.status == "executed"
@@ -1090,6 +1100,139 @@ def test_issue49_hmac_naive_dt_proposal_expiry_state_dir_and_replay_protection(t
 
     rb_replay = rollback_action(r_ok, scope_path=scope_path, public_key_path=pub, dry_run=False, adapter=adapter)
     assert rb_replay.status == "denied" and "receipt_already_rolled_back" in rb_replay.policy_reasons
+
+
+def test_non_dry_run_hmac_fails_closed_and_dry_run_does_not_burn_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #31 review: fail-closed HMAC when secret is unset on live runs, and dry-run does not burn replay ledger."""
+    from harness.escalation.executors import compute_approval_hmac
+
+    monkeypatch.delenv("HARNESS_APPROVAL_HMAC_SECRET", raising=False)
+    scope_path, pub, scope = _signed_scope(tmp_path)
+    now = datetime.now(UTC)
+    proposed = EscalationEngine().evaluate_proposal(
+        action_type="block_source_ip",
+        template_id="block_ip_nftables",
+        title="Block 198.51.100.44",
+        target_alias="lab-web-01",
+        parameters={"src_ip": "198.51.100.44", "port": 22, "ttl_seconds": 3600},
+        supporting_finding_ids=["f-1"],
+        rationale="Verified SSH brute force.",
+        valid_finding_ids={"f-1"},
+        scope=scope,
+        evidence_ips=["198.51.100.44"],
+        now=now,
+    )
+    approval = ApprovalRecord(
+        approval_id="apr-live-hmac-01",
+        action_id=proposed.action_id,
+        alert_id="siem-hmac-01",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=now,
+        expires_at=now + timedelta(minutes=10),
+        password_confirmed=True,
+    )
+    state_dir = tmp_path / "state-hmac"
+    adapter = LocalReversibleAdapter(state_dir=state_dir)
+
+    # 1. Live run without HARNESS_APPROVAL_HMAC_SECRET fails closed.
+    r_no_secret = execute_approved_action(
+        proposed,
+        approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        now=now,
+    )
+    assert r_no_secret.status == "denied"
+    assert "approval_hmac_secret_missing" in r_no_secret.policy_reasons
+
+    # 2. Dry-run with signed approval succeeds and does NOT consume the approval in state_dir.
+    secret = "dedicated-hmac-secret-31"
+    signed = approval.model_copy(update={"approval_hmac": compute_approval_hmac(approval, secret)})
+    r_dry = execute_approved_action(
+        proposed,
+        signed,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=True,
+        adapter=adapter,
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_dry.status == "executed"
+
+    # 3. Subsequent live run with the same signed approval succeeds once, then replay is denied.
+    r_live = execute_approved_action(
+        proposed,
+        signed,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_live.status == "executed"
+
+    r_live_replay = execute_approved_action(
+        proposed,
+        signed,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_live_replay.status == "denied"
+    assert "approval_already_consumed" in r_live_replay.policy_reasons
+
+
+def test_canonical_action_hash_golden_vectors_match_php() -> None:
+    """Golden SHA-256 vectors verified identically in web/tests/Feature/ActionExecutionTest.php (#57)."""
+    from harness.escalation.tiers import canonical_action_hash
+
+    vectors = [
+        (
+            "block_source_ip",
+            "lab-web-01",
+            "block_ip_nftables",
+            {"template_id": "block_ip_nftables", "src_ip": "198.51.100.44", "port": 22, "ttl_seconds": 3600},
+            "4b183e58684b4f9c4ff2bb93110b01b3d64ca5cb16fc75a11e0ea499bc216a1d",
+        ),
+        (
+            "block_source_ip",
+            "lab-web-01",
+            "block_ip_nftables",
+            {"template_id": "block_ip_nftables", "10": "ten", "2": "two", "ratio": 1.0, "note": "line\u2028sep"},
+            "1135c9aa4db56a619092f3f77d4fa069618878918a620090cd9ce8b937524a22",
+        ),
+        (
+            "stop_lab_service",
+            "lab-api-01",
+            "stop_lab_service",
+            {"template_id": "stop_lab_service"},
+            "36a68a93e87f2505979c62222e868646a95e4c937c42e77f4a6290b1652cb251",
+        ),
+    ]
+    for action_type, target_alias, template_id, params, expected in vectors:
+        actual = canonical_action_hash(
+            action_type=action_type,
+            target_alias=target_alias,
+            template_id=template_id,
+            params=params,
+        ).removeprefix("sha256:")
+        assert actual == expected
+
 
 
 

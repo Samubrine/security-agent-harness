@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\AuditLog;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 
 /**
  * Read-only, Owner-scoped audit log feed (AUD-01..03, AUTHZ-01..04).
@@ -16,6 +17,8 @@ class AuditLogController extends Controller
 {
     public function index(Request $request): JsonResponse
     {
+        Gate::forUser($request->user())->authorize('viewAny', AuditLog::class);
+
         $query = AuditLog::whereBelongsTo($request->user())->latest('id');
 
         $eventType = $request->query('event_type');

@@ -9,4 +9,5 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 // OWN-05: re-verify external server ownership every 30 days; failures drop the server from active scope.
+// Run via `php artisan schedule:work` in development or `* * * * * cd /path/to/web && php artisan schedule:run` in production.
 Schedule::command('aegis:servers-reverify')->daily();

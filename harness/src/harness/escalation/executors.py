@@ -478,6 +478,7 @@ def execute_approved_action(
     dry_run: bool = True,
     adapter: ContainmentAdapter | None = None,
     approval_hmac_secret: str | None = None,
+    allow_unsigned_approval_dev: bool = False,
     now: datetime | None = None,
 ) -> ActionExecutionReceipt:
     """Verify scope, tier, approval binding, TTL, and template allowlist before executing Tier 2."""
@@ -574,8 +575,12 @@ def execute_approved_action(
             "Approval decided_at and expires_at must be timezone-aware timestamps (#49 H-01).",
         )
 
-    hmac_secret = approval_hmac_secret if approval_hmac_secret is not None else (os.environ.get("HARNESS_APPROVAL_HMAC_SECRET") or None)
-    if hmac_secret is not None:
+    hmac_secret = (
+        approval_hmac_secret
+        if approval_hmac_secret is not None
+        else (os.environ.get("HARNESS_APPROVAL_HMAC_SECRET") or None)
+    )
+    if hmac_secret:
         expected_hmac = compute_approval_hmac(approval, hmac_secret)
         if not approval.approval_hmac or not hmac.compare_digest(expected_hmac, approval.approval_hmac):
             return _reject(
@@ -583,6 +588,12 @@ def execute_approved_action(
                 ["approval_hmac_invalid"],
                 "Approval record HMAC signature is missing or invalid (#49 H-01).",
             )
+    elif (not dry_run and not allow_unsigned_approval_dev) or approval.approval_hmac is not None:
+        return _reject(
+            "denied",
+            ["approval_hmac_secret_missing"],
+            "Refusing Tier 2 execution without HARNESS_APPROVAL_HMAC_SECRET (#49 H-01).",
+        )
 
     if approval.decided_at > when + timedelta(seconds=5):
         return _reject(
@@ -669,7 +680,7 @@ def execute_approved_action(
             "Refusing --no-dry-run execution without --state-dir (#49 H-05).",
         )
 
-    if isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
+    if not dry_run and isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
         if not _consume_ledger_id(exec_adapter.state_dir, "consumed_approvals.json", approval.approval_id):
             return _reject(
                 "denied",
@@ -807,7 +818,7 @@ def rollback_action(
             "Refusing --no-dry-run rollback without --state-dir (#49 H-05).",
         )
 
-    if isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
+    if not dry_run and isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
         if not _consume_ledger_id(exec_adapter.state_dir, "rolled_back_receipts.json", receipt.receipt_id):
             return _reject(
                 "denied",

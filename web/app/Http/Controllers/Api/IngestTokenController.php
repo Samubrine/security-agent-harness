@@ -8,6 +8,7 @@ use App\Models\Server;
 use App\Support\Audit;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 
 /**
@@ -17,7 +18,10 @@ class IngestTokenController extends Controller
 {
     public function index(Request $request, int $serverId): JsonResponse
     {
-        $server = Server::whereBelongsTo($request->user())->findOrFail($serverId);
+        $server = Server::find($serverId);
+        if ($server === null || ! Gate::forUser($request->user())->allows('view', $server)) {
+            abort(404);
+        }
 
         $tokens = $server->ingestTokens()
             ->latest('id')
@@ -42,7 +46,10 @@ class IngestTokenController extends Controller
     public function store(Request $request, int $serverId): JsonResponse
     {
         $user = $request->user();
-        $server = Server::whereBelongsTo($user)->findOrFail($serverId);
+        $server = Server::find($serverId);
+        if ($server === null || ! Gate::forUser($user)->allows('update', $server)) {
+            abort(404);
+        }
 
         $validated = $request->validate([
             'name' => ['nullable', 'string', 'max:120'],
@@ -83,7 +90,10 @@ class IngestTokenController extends Controller
     public function destroy(Request $request, int $serverId, int $tokenId): JsonResponse
     {
         $user = $request->user();
-        $server = Server::whereBelongsTo($user)->findOrFail($serverId);
+        $server = Server::find($serverId);
+        if ($server === null || ! Gate::forUser($user)->allows('update', $server)) {
+            abort(404);
+        }
         $token = $server->ingestTokens()->findOrFail($tokenId);
 
         $validated = $request->validate([
