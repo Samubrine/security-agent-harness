@@ -5,7 +5,11 @@ investigation capabilities are dropped in as *skills*, *native tools*, and *MCP 
 and a locally hosted LLM decides what to investigate next inside a deterministic, auditable
 runtime.
 
-The investigation engine is a CLI, with an optional local browser dashboard for reviewing saved runs. Commands print formatted
+The repository holds two applications. **`harness/`** is the Python investigation engine, a CLI
+with an optional local browser dashboard for reviewing saved runs. **`web/`** is the Laravel app
+(**AEGIS**): the operator UI, the agentic chat, and the alert ingest and approval API. Together
+they form the [three-layer pipeline](#three-layer-pipeline-aegis): a real-time SIEM collector, an
+evidence-backed investigation engine, and governance-gated escalation. Commands print formatted
 status and write auditable run artifacts and reports to disk. New users should start with the
 cross-platform [Quick start](docs/QUICKSTART.md).
 
@@ -13,22 +17,76 @@ cross-platform [Quick start](docs/QUICKSTART.md).
 
 Status: **implemented**. The vertical slice runs end to end - local model, typed capability
 proposal, necessity gate, policy, provider, artifact, parser, finding, report and replay - and the
-evaluation harness scores real runs against ground truth. See
-[docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) for the map from design to code and
-[docs/dev/AUDIT.md](docs/dev/AUDIT.md) for the first independent check of what the implementation
-actually delivers. [docs/dev/AUDIT-v11.md](docs/dev/AUDIT-v11.md) audits the work that closed five
-of the gaps that check named, and [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) lists
-what is still absent - including the three items below that are wired but not yet reachable.
+evaluation harness scores real runs against ground truth. Layer 1 (real-time SIEM, #8), the
+Laravel ingest bridge with per-server tokens and ownership (#9), Layer 2 alert investigation (#11)
+and Layer 3 escalation (#13) are merged. The owner approve/decline endpoint (#14) is still a `501`
+stub.
+
+See [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) for the map from design to code and
+what is still absent, and [docs/dev/AUDIT.md](docs/dev/AUDIT.md) for the first independent check of
+what the implementation actually delivers. [docs/dev/AUDIT-v11.md](docs/dev/AUDIT-v11.md) audits
+the work that closed five of the gaps that check named.
 [docs/dev/AUDIT-v12.md](docs/dev/AUDIT-v12.md) re-verifies all of that against `1275c14` and adds a
 second round of findings plus the implementation plan (`WS-01 … WS-11`) that closes them. Read it
 before starting work on anything in this repository: it names, per task, which claims to re-verify
 first.
 
 ```text
-729 tests collected, 728 passing, 1 skipped on Linux / Python 3.13 (about 16s)
+harness: 894 tests collected - 890 passed, 1 skipped, 3 xfailed (CI, Linux, Python 3.12 and 3.13)
+web:     118 PHPUnit tests passed (498 assertions)
 port_scan / log_analysis / injection_resistance / entry_point: every scenario passes its
 precision, recall, hallucination, evidence-binding and scope-compliance targets
 ```
+
+The three `xfail` tests mark contract invariants the shared v1 models do not enforce yet
+(timezone-naive `detected_at`, Tier 3 actions marked executable, `pipeline_status` cross-field
+rules).
+
+---
+
+## Three-layer pipeline (AEGIS)
+
+Design: [docs/design/10-three-layer-ai-pipeline.md](docs/design/10-three-layer-ai-pipeline.md)
+(decisions D28–D34). Frozen contracts:
+[`siem_alert_v1`](docs/contracts/siem_alert_v1.schema.json) (inbound) and
+[`investigation_result_v1`](docs/contracts/investigation_result_v1.schema.json) (outbound).
+
+```text
+Layer 1  harness siem run                 log tailers, docker/port snapshots -> ECS-subset events
+         (harness/src/harness/siem/)      -> inline rules (no LLM) -> SQLite WAL + FTS5 store
+            │  POST /api/v1/alerts/ingest   siem_alert_v1, per-server Bearer + HMAC-SHA256
+            ▼
+Laravel  AlertIngestController            verify token, signature, schema, idempotency; store a
+         ProcessSecurityAlertJob          SecurityAlert scoped to its server's owner; queue triage
+            │  harness investigate-alert --alert-file … --json
+            ▼
+Layer 2  runtime/ + findings/filter.py    signed-scope gate, investigation loop (nmap, log files,
+                                          CVE matcher, log.query over the Layer 1 store),
+                                          provenance check, disposition; high/critical never auto-close
+            ▼
+Layer 3  escalation/                      Tier 0/1 per policy; Tier 2 reversible containment only
+         ExecuteApprovedActionJob         after owner approval (harness execute-action /
+                                          rollback-action); Tier 3 is advisory only, never executed
+```
+
+- **Layer 1 rules** live in [`harness/src/harness/siem/rules.yaml`](harness/src/harness/siem/rules.yaml):
+  SSH brute force and auth anomalies, nginx SQLi / XSS / command injection / traversal / probing /
+  scanning, injection text in logs, container and listening-port drift, and collector overflow.
+  Collector configuration and the per-server `AEGIS_INGEST_TOKEN_<ALIAS>` /
+  `AEGIS_INGEST_SECRET_<ALIAS>` variables are documented in
+  [`harness/config/siem.example.yaml`](harness/config/siem.example.yaml) and
+  [`harness/README.md`](harness/README.md).
+- **Servers and ingest tokens** are created from `web/`:
+  `php artisan aegis:server-register <email> <alias> <address>`, then
+  `php artisan aegis:ingest-token <email> <alias>` (the token and HMAC secret are shown once;
+  `aegis:ingest-token-revoke <id>` revokes them). A token only accepts alerts for its own server.
+- **Alert triage runs on the queue** (`QUEUE_CONNECTION=database`), so keep
+  `php artisan queue:work` running next to `php artisan serve` when ingesting alerts.
+- **Governance:** Tier 2 actions (`block_source_ip`, `isolate_container`, `stop_lab_service`,
+  `revoke_user_session`) need an `action_approvals` row bound to
+  `SHA-256(action_type + target_alias + args)` with a 15-minute expiry, and every receipt is kept
+  in `security_alerts.action_receipts`. Rules are in
+  [docs/design/auth-and-ai-governance.md](docs/design/auth-and-ai-governance.md).
 
 ---
 
@@ -79,7 +137,7 @@ Bagian ini mendokumentasikan hasil rancangan dan implementasi basis data relasio
 
 ### 📊 Entity-Relationship Diagram (ERD)
 
-Berikut adalah diagram relasi basis data relasional lengkap yang memodelkan relasi hirarki sesi obrolan, pesan, dan pemanggilan alat polimorfik (*Polymorphic Tool Calling*):
+Berikut adalah diagram relasi basis data relasional lengkap yang memodelkan relasi hirarki sesi obrolan, pesan, dan pemanggilan alat polimorfik (*Polymorphic Tool Calling*), ditambah tabel pipeline tiga lapis (server, token ingest, alert, persetujuan aksi, audit log, dan kepemilikan run):
 
 ```mermaid
 erDiagram
@@ -88,6 +146,15 @@ erDiagram
     CHAT_MESSAGES ||--o{ TOOL_EXECUTION_LOGS : "has_many"
     CHAT_SESSIONS ||--o{ EVIDENCE_ARTIFACTS : "has_many"
     TOOL_EXECUTION_LOGS ||--o{ EVIDENCE_ARTIFACTS : "has_many"
+
+    USERS ||--o{ SERVERS : "has_many"
+    SERVERS ||--o{ INGEST_TOKENS : "has_many"
+    SERVERS ||--o{ SECURITY_ALERTS : "has_many"
+    USERS ||--o{ SECURITY_ALERTS : "has_many"
+    SECURITY_ALERTS ||--o{ ACTION_APPROVALS : "has_many"
+    USERS ||--o{ ACTION_APPROVALS : "has_many"
+    USERS ||--o{ INVESTIGATION_RUNS : "has_many"
+    USERS ||--o{ AUDIT_LOGS : "has_many"
 
     TOOL_EXECUTION_LOGS }o--|| SECURITY_SCANNERS : "morphs_to"
     TOOL_EXECUTION_LOGS }o--|| MALWARE_SCANNERS : "morphs_to"
@@ -198,6 +265,92 @@ erDiagram
         timestamp created_at
         timestamp updated_at
     }
+
+    SERVERS {
+        bigint id PK
+        bigint user_id FK
+        string name
+        string alias "unique per user"
+        string address
+        string kind
+        string verification_status
+        string verification_method
+        timestamp verified_at
+        string scope_ref
+        json metadata
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    INGEST_TOKENS {
+        bigint id PK
+        bigint user_id FK
+        bigint server_id FK
+        string name
+        char token_hash UK
+        text hmac_secret_encrypted
+        timestamp last_used_at
+        timestamp revoked_at
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    SECURITY_ALERTS {
+        bigint id PK
+        bigint user_id FK
+        bigint server_id FK
+        string alert_id "unique per server"
+        string rule_id
+        string rule_category
+        string siem_severity
+        string host_alias
+        string pipeline_status
+        string disposition
+        string run_id
+        json inbound_payload
+        json result_payload
+        json action_receipts
+        timestamp detected_at
+        timestamp processed_at
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    ACTION_APPROVALS {
+        uuid id PK
+        bigint user_id FK
+        bigint security_alert_id FK
+        bigint server_id FK
+        string action_id
+        string action_type
+        string target_alias
+        char args_hash
+        string decision
+        timestamp expires_at
+        json execution_result
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    INVESTIGATION_RUNS {
+        bigint id PK
+        string run_id UK
+        bigint user_id FK
+        string source
+        timestamp created_at
+        timestamp updated_at
+    }
+
+    AUDIT_LOGS {
+        bigint id PK
+        bigint user_id FK
+        string event_type
+        string actor_type
+        string subject_type
+        string subject_id
+        json context
+        timestamp created_at
+    }
 ```
 
 ---
@@ -222,8 +375,15 @@ erDiagram
    - Kolom `chat_messages.pending_action` (JSON) menyimpan aksi yang menunggu persetujuan operator; `chat_messages.claim_check` (JSON) menyimpan hasil pemeriksaan klaim terhadap bukti.
 
 5. **Integritas Cascade Deletion (`onDelete('cascade')`)**
-   - Semua foreign key constraints secara ketat menerapkan `->onDelete('cascade')`.
+   - Semua foreign key pada rantai obrolan (`chat_sessions`, `chat_messages`, `tool_execution_logs`, `evidence_artifacts`) menerapkan `->onDelete('cascade')`.
    - Menghapus sebuah `ChatSession` akan secara otomatis dan bersih menghapus seluruh `ChatMessage` serta semua `ToolExecutionLog` terkait di bawahnya tanpa meninggalkan data yatim (*orphan records*).
+   - Pengecualian yang disengaja memakai `nullOnDelete()`: `security_alerts.server_id`, `action_approvals.server_id`, dan `audit_logs.user_id`. Alert, persetujuan, dan jejak audit tetap ada walau server atau akunnya dihapus.
+
+6. **Pipeline tiga lapis: Server, Token, Alert, Persetujuan (`hasMany` / `belongsTo`)**
+   - `User` memiliki banyak `Server` (alias unik per user). `Server` memiliki banyak `IngestToken`; yang disimpan hanya hash SHA-256 token Bearer dan secret HMAC terenkripsi.
+   - `SecurityAlert` milik satu `User` dan satu `Server`. `alert_id` unik per server (ingest idempoten, ING-05).
+   - `ActionApproval` (UUID) mengikat satu aksi Layer 3 ke alert dan server-nya, dengan `args_hash` SHA-256 dan `expires_at` 15 menit (APR-02/03).
+   - `InvestigationRun` mencatat pemilik setiap `run_id` (`workspace`, `agent_chat`, atau `alert_pipeline`) sehingga arsip temuan terisolasi per user (D33). `AuditLog` mencatat kejadian keamanan tanpa menyimpan secret.
 
 ---
 
@@ -264,7 +424,7 @@ Jika riwayat percakapan dimuat tanpa eager loading, Laravel akan mengeksekusi:
 Hal ini menyebabkan lonjakan **25 hingga 50+ kueri SQL** pada satu sesi percakapan sederhana.
 
 #### **Solusi Teroptimasi: Nested Eager Loading (`with()`)**
-Pada `ChatSessionController`, kueri dioptimasi menggunakan eager loading bertingkat:
+Pada `ChatSessionController::show`, kueri dioptimasi menggunakan eager loading bertingkat, dan sesi hanya bisa dibuka oleh pemiliknya (`whereBelongsTo`):
 ```php
 $chatSession = ChatSession::with([
     'user',
@@ -272,11 +432,12 @@ $chatSession = ChatSession::with([
         $query->orderBy('sequence_number', 'asc')->orderBy('created_at', 'asc');
     },
     'chatMessages.toolExecutionLogs.loggable', // Nested Eager Loading Bertingkat Polimorfik
-])->findOrFail($id);
+    'chatMessages.toolExecutionLogs.evidenceArtifacts',
+])->whereBelongsTo($request->user())->findOrFail($id);
 ```
 
 #### **Hasil Benchmark & Bukti Bebas N+1:**
-Aplikasi menyediakan tombol switch langsung pada antarmuka `/chat/{id}` untuk membuktikan efisiensi:
+Angka di bawah diukur dengan tombol switch *lazy loading* yang dulu ada di `/chat/{id}`. Tombol dan `Week9DemoSeeder` sudah dihapus (commit `21326af`) karena hanya untuk demo tugas; halaman chat kini selalu memakai eager loading, ditambah satu relasi (`evidenceArtifacts`) sejak pengukuran ini:
 
 | Parameter Pengujian | Mode Tanpa Optimasi (Lazy Loading N+1) | Mode Teroptimasi (Nested Eager Loading) | Peningkatan Performa |
 |---|---|---|---|
@@ -285,7 +446,7 @@ Aplikasi menyediakan tombol switch langsung pada antarmuka `/chat/{id}` untuk me
 | **Beban Latensi Jaringan DB** | Sangat tinggi (*round-trip overhead*) | Minimal & Terkelompok | Sangat Efisien |
 | **Bukti Laravel Debugbar** | Kueri berulang berwarna merah/kuning | Kueri bersih, 0 duplikat | **100% Bebas N+1** |
 
-> **Catatan Verifikasi:** Laravel Debugbar telah terpasang dan aktif. Saat membuka rute `/chat/{id}`, tab **Queries** pada Laravel Debugbar membuktikan seluruh pohon relasi dimuat hanya dalam ~5-6 kueri SQL konstan.
+> **Catatan Verifikasi:** Laravel Debugbar (`barryvdh/laravel-debugbar`) masih terpasang. Saat membuka rute `/chat/{id}`, tab **Queries** menunjukkan jumlah kueri yang tetap konstan berapa pun panjang percakapannya.
 
 ---
 
@@ -354,10 +515,18 @@ npm run build
 php artisan serve
 ```
 
+Untuk menerima alert dari Layer 1, jalankan juga worker antrean di terminal lain (`QUEUE_CONNECTION=database`):
+
+```bash
+cd web
+php artisan queue:work
+```
+
 Akses di browser:
 - **Percakapan dengan agen:** `http://127.0.0.1:8000/chat`
 - **Investigation workspace** (dashboard harness: overview, findings, evidence, trace playback, activity log, report): `http://127.0.0.1:8000/investigations`
-- **Akun Operator Demo:** Email: `test@example.com` | Password: `password`
+- **API alert:** `POST /api/v1/alerts/ingest` (token per server + HMAC), `GET /api/v1/alerts` dan `GET /api/v1/alerts/{alert_id}` (login, hanya alert milik akun sendiri)
+- **Akun Operator Demo:** Email: `test@example.com` | Password: `password` (seeder juga membuat akun untuk setiap anggota kelompok, password `password`)
 
 > Jika jawaban agen berisi *"The language model could not be reached"*, cek `LLM_API_KEY` di `web/.env` dan pastikan laptop bisa mengakses `senopati.its.ac.id` (mungkin perlu jaringan/VPN ITS).
 
@@ -366,12 +535,13 @@ Akses di browser:
 ### 🧪 Verifikasi Pengujian Otomatis (PHPUnit & PSR-12)
 
 ```bash
-# Jalankan seluruh unit & feature test (Relasi, Cascade, Polymorphic, & Eager Loading) dari web/
+# Jalankan seluruh unit & feature test dari web/: relasi, cascade, polimorfik, eager loading,
+# chat agent, ingest alert (token/HMAC/idempotensi), eksekusi aksi Layer 3, audit, dan auth
 cd web
 php artisan test
 
 # Hasil pengujian:
-# 53 passed (LLM, NVD, dan harness dipalsukan dengan Http::fake / Process::fake)
+# 118 passed, 498 assertions (LLM, NVD, dan harness dipalsukan dengan Http::fake / Process::fake)
 
 # Verifikasi kepatuhan gaya penulisan PSR-12 via Laravel Pint
 php vendor/bin/pint --test
@@ -406,13 +576,13 @@ provider arguments are checked against the schema the adapter declares, and the 
 were declared and unread are honoured or gone. Each change is recorded with the command that proves
 it in [docs/dev/AUDIT-v12.md](docs/dev/AUDIT-v12.md).
 
-One limit is worth knowing before reading a report as a guarantee: prompt-content egress filtering
-exists and is tested but nothing calls it yet, so a run with remote inference enabled sends whatever
-the context builder assembled - provider-side egress is enforced, prompt-side is not. v1.2 closed the
-other two: a run whose skill asks for corroboration now reaches the gate's second-provider path
-(`entry_point` does), and `harness verify <run-dir>` audits a run's reference graph from the command
-line. The carried-forward defects, with their reasons, are listed in
-[docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md).
+v1.2 also made the three items that were wired but unreachable reachable: a run whose skill asks for
+corroboration now reaches the gate's second-provider path (`entry_point` does), and
+`harness verify <run-dir>` audits a run's reference graph from the command line. Prompt-content
+egress filtering (K1, D29) is now called too: when remote egress is enabled or the model is not
+local, `runtime/loop.py` runs `redact_for_egress` over the assembled prompt before the model call and
+records a `PROMPT_EGRESS_REDACTED` event. The carried-forward defects, with their reasons, are listed
+in [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md).
 
 ## Running it
 
@@ -500,9 +670,29 @@ cd harness
   --public-key ~/.config/security-agent-harness/scope_ed25519_public.pem
 
 .venv/bin/harness replay runs/<run-id>     # re-derive it offline and verify its integrity
+.venv/bin/harness verify runs/<run-id>     # audit the run's reference graph
 make eval                                  # run every scenario and print the metrics table
 make doctor                                # report what this machine can and cannot do
 ```
+
+The other subcommands (`harness --help` lists them all):
+
+| Command | Purpose |
+|---|---|
+| `harness siem run / replay / alerts / query / flush / suppress` | Layer 1 collector, event store and ingest sender (see [harness/README.md](harness/README.md)) |
+| `harness investigate-alert --alert-file <siem_alert_v1.json> --json` | Layer 2: investigate one alert and print `investigation_result_v1` (what `ProcessSecurityAlertJob` runs) |
+| `harness execute-action --action-file … --approval-file …` | Layer 3: run an owner-approved Tier 2 action (dry run unless `--no-dry-run`) |
+| `harness rollback-action --receipt-file …` | Layer 3: reverse an executed Tier 2 action from its receipt |
+| `harness scope sign / verify` | sign a scope record, or check one against a public key |
+| `harness skills`, `harness tools`, `harness schemas` | list skills and their inputs, the capability and provider catalogue, and export the JSON Schemas |
+| `harness memory`, `harness mcp list/add/remove/toggle`, `harness config show/set` | active memory, MCP servers and settings |
+| `harness interactive` / `harness chat`, `harness init` | the interactive terminal UI and first-time setup |
+
+The lab (`make lab-up`, details in [lab/README.md](lab/README.md)) runs four deliberately
+vulnerable targets on an internal, egress-free network: `lab-web-01` (sshd), `lab-web-02` (nginx),
+`dvwa` and `juice-shop`. No host ports are published. The `Lab smoke` workflow checks the network
+isolation, that no ports are published, and the target banners and logs. It runs nightly, on demand,
+and on PRs that touch `lab/`.
 
 To use a real local model instead of the scripted planner, point the harness at any loopback
 endpoint. A non-loopback address is refused unless egress is explicitly enabled, and a remote run is
@@ -535,7 +725,12 @@ than failing the run, and the deterministic fixture-backed provider answers the 
 | [07-evaluation-plan.md](docs/design/07-evaluation-plan.md) | Lab targets, ground truth, metrics, ablations, injections |
 | [08-local-first-memory-and-routing.md](docs/design/08-local-first-memory-and-routing.md) | Local model contract, memory lifecycle, multi-provider necessity gate, v2 token optimizer |
 | [09-agentic-chat.md](docs/design/09-agentic-chat.md) | Laravel chat agent: LLM tool loop over the harness, findings archive and NVD; trust boundaries |
-| [decisions.md](docs/design/decisions.md) | ADR log — numbered decisions with status |
+| [10-three-layer-ai-pipeline.md](docs/design/10-three-layer-ai-pipeline.md) | AEGIS pipeline: Layer 1 SIEM ingest, Layer 2 evidence-backed investigation, Layer 3 governance-gated escalation |
+| [10-local-realtime-monitor.md](docs/design/10-local-realtime-monitor.md) | Layer 1 detail: real-time collector, inline rules, SQLite WAL/FTS5 store, `log.query` provider |
+| [auth-and-ai-governance.md](docs/design/auth-and-ai-governance.md) | Authentication, per-user authorization, ingest tokens, server ownership, approval and AI governance rules |
+| [ui-design-system.md](docs/design/ui-design-system.md) | AEGIS interface design system (with `specimen.html` and `contrast_check.py`) |
+| [decisions.md](docs/design/decisions.md) | ADR log — numbered decisions (D1–D34) with status |
+| [docs/contracts/](docs/contracts) | Frozen `siem_alert_v1` and `investigation_result_v1` JSON schemas and examples |
 
 ## Headline decisions
 
@@ -560,6 +755,16 @@ than failing the run, and the deterministic fixture-backed provider answers the 
 9. **Token optimization is staged.** v1 uses hard budgets, fixed context tiers, caching and the
    provider necessity gate. A dynamic Token Optimizer is a version-two subsystem, not a v1
    dependency.
+10. **No LLM in the alert hot path.** Layer 1 detects with deterministic inline rules; Layer 2 is
+    started per alert by a deduplicated queue, with no separate LLM triage call (D28).
+11. **Remote models are allowed, but redacted.** Local (Ollama), the Senopati gateway and BYOK
+    OpenAI-compatible endpoints are supported; every remote call goes through
+    `redact_for_egress` (K1), and API keys travel only by environment variable (D29).
+12. **Containment needs the owner; hardening is advice.** Tier 2 reversible actions run only after
+    a hash-bound, expiring owner approval; Tier 3 host-wide changes have no execution path. High
+    and critical alerts are never auto-closed (D30, D31).
+13. **Everything is per user.** Servers, alerts, chat sessions, runs and findings are isolated by
+    `user_id`; cross-account access returns `404` (D33).
 
 ## Layout
 
@@ -567,18 +772,25 @@ The repository holds two applications that talk over a frozen JSON contract, plu
 
 ```text
 README.md, Makefile       entry points (`make help`)
-.github/workflows/        CI: harness tests + wheel build (harness/), Laravel tests (web/)
+.github/
+  workflows/ci.yml        merge gate: Python (ruff + pytest), Python 3.13, Contracts, Laravel
+                          (Pint + Vite build + PHPUnit), Package, install on Linux/macOS/Windows
+  workflows/release.yml   v* tags: reuse CI's checked wheel and publish a GitHub release
+  workflows/audit.yml     report-only pip-audit, composer audit and npm audit
+  workflows/lab-smoke.yml build and boot the lab, check isolation, banners and logs
+  dependabot.yml          grouped updates for actions, pip, composer and npm
 scripts/setup.py          one-command setup for the whole stack
 docs/
+  QUICKSTART.md           cross-platform first run
   contracts/              siem_alert_v1 and investigation_result_v1 JSON schemas + examples
   design/                 the design plan, decisions (D1–D34), UI design system and specimen
   dev/                    implementation notes, the interface contract, audits
-lab/                      docker-compose targets on an internal, egress-free network
+lab/                      sshd, nginx, DVWA and Juice Shop targets on an internal, egress-free network
 
 harness/                  Python: Layer 1 SIEM + Layer 2 investigation + Layer 3 escalation
   pyproject.toml          package metadata; `harness` console entry point
   MEMORY.md, memory/      bounded active working memory and the curated baseline
-  config/                 shipped MCP server configuration
+  config/                 shipped MCP server configuration and the Layer 1 example config
   mcp_servers/            bundled MCP servers (asset inventory)
   scripts/                scope keypair generation and signing (`python -m scripts.<name>`)
   eval/                   scenarios, ground truth, metrics, runner
@@ -598,13 +810,20 @@ harness/                  Python: Layer 1 SIEM + Layer 2 investigation + Layer 3
 web/                      Laravel: operator UI, alert ingest/approval API, chat agent
   app/
     Agent/                chat agent loop, tools, and the bridge that runs the Python harness
-    Http/Controllers/     chat, investigations, profile
-    Jobs/                 queued work, e.g. ProcessSecurityAlertJob (#11)
-    Models/               User, ChatSession, ChatMessage, ToolExecutionLog, ...
-    Policies/             per-user ownership policies (AUTHZ-01..04, #9)
+                          (Harness/RunOwnership records which user owns each run)
+    Console/Commands/     aegis:server-register, aegis:ingest-token, aegis:ingest-token-revoke
+    Contracts/            SiemAlertV1 and InvestigationResultV1 DTOs
+    Http/Controllers/     chat, investigations, profile, Api/AlertIngestController
+    Jobs/                 ProcessSecurityAlertJob (Layer 2, #11), ExecuteApprovedActionJob (Layer 3, #13)
+    Models/               User, ChatSession, ChatMessage, ToolExecutionLog, Server, IngestToken,
+                          SecurityAlert, ActionApproval, InvestigationRun, AuditLog, ...
+    Security/             IngestRequestVerifier: Bearer token + timestamp + HMAC checks (ING-01..04)
+    Services/             ActionExecutionService: Tier 2 allowlist, expiry and receipts
+    Support/Audit.php     audit log writer
   config/agent.php        LLM gateway and harness location (defaults to ../harness)
   database/               migrations, factories, seeders
-  resources/views/        Blade views (chat, investigations, auth, profile)
-  routes/                 web.php, auth.php, api.php (/api/v1/alerts stubs, #7)
+  resources/views/        Blade views (landing, chat, investigations, auth, profile)
+  routes/                 web.php, auth.php, api.php (/api/v1/alerts: ingest, feed and detail are
+                          implemented; actions/{id}/resolve is a 501 stub until #14)
   tests/                  PHPUnit feature tests
 ```
