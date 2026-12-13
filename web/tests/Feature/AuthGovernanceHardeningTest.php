@@ -29,6 +29,11 @@ class AuthGovernanceHardeningTest extends TestCase
             ->assertHeader('X-Frame-Options', 'DENY')
             ->assertHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
             ->assertHeader('Content-Security-Policy');
+        $csp = (string) $http->headers->get('Content-Security-Policy');
+        $this->assertStringContainsString("script-src 'self';", $csp);
+        $this->assertStringNotContainsString("script-src 'self' 'unsafe-inline'", $csp);
+        $this->assertCount(1, $http->headers->all('X-Content-Type-Options'));
+        $this->assertCount(1, $http->headers->all('Content-Security-Policy'));
         $this->assertFalse($http->headers->has('Strict-Transport-Security'));
 
         $https = $this->get('https://aegis.test/');
