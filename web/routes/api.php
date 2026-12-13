@@ -2,6 +2,8 @@
 
 use App\Http\Controllers\Api\ActionApprovalController;
 use App\Http\Controllers\Api\AlertIngestController;
+use App\Http\Controllers\Api\AuditLogController;
+use App\Http\Controllers\Api\IngestTokenController;
 use App\Http\Controllers\Api\ServerController;
 use Illuminate\Support\Facades\Route;
 
@@ -35,4 +37,14 @@ Route::prefix('v1/servers')->name('api.v1.servers.')->middleware(['web', 'auth',
     Route::get('/', [ServerController::class, 'index'])->name('index');
     Route::post('/', [ServerController::class, 'store'])->name('store');
     Route::post('{serverId}/verify', [ServerController::class, 'verify'])->whereNumber('serverId')->name('verify');
+
+    Route::get('{serverId}/tokens', [IngestTokenController::class, 'index'])->whereNumber('serverId')->name('tokens.index');
+    Route::post('{serverId}/tokens', [IngestTokenController::class, 'store'])->whereNumber('serverId')->name('tokens.store');
+    Route::delete('{serverId}/tokens/{tokenId}', [IngestTokenController::class, 'destroy'])
+        ->whereNumber(['serverId', 'tokenId'])
+        ->name('tokens.destroy');
+});
+
+Route::middleware(['web', 'auth', 'verified'])->group(function () {
+    Route::get('v1/audit-logs', [AuditLogController::class, 'index'])->name('api.v1.audit-logs.index');
 });
