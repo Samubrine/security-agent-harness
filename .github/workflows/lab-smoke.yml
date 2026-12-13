@@ -148,7 +148,7 @@ jobs:
           if " 200 " not in dvwa_status and " 302 " not in dvwa_status:
               failures.append(f"unexpected DVWA status: {dvwa_status!r}")
 
-          juice_status = http_get_with_retry("10.77.0.14", 3000, "/", "juice-shop")
+          juice_status = http_get_with_retry("10.77.0.14", 3000, "/rest/products/search?q=apple", "juice-shop")
           print(f"juice-shop:3000 {juice_status}")
           if " 200 " not in juice_status:
               failures.append(f"unexpected Juice Shop status: {juice_status!r}")
@@ -171,13 +171,13 @@ jobs:
         run: |
           test -s runs/lab-logs/lab-web-02/access.log || { echo "::error::nginx access.log missing or empty"; exit 1; }
           for _ in $(seq 1 10); do
-            if grep -q "GET /login.php" <(docker logs dvwa 2>&1) && grep -q "GET /" runs/lab-logs/juice-shop/access.log.* 2>/dev/null; then
+            if grep -q "GET /login.php" <(docker logs dvwa 2>&1) && grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* 2>/dev/null; then
               break
             fi
             sleep 1
           done
           ls -la runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
-          grep -q "GET /" runs/lab-logs/juice-shop/access.log.* || { echo "::error::juice-shop access.log.* missing GET / entry"; exit 1; }
+          grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* || { echo "::error::juice-shop access.log.* missing request entry"; exit 1; }
           if ! docker logs dvwa 2>&1 | grep -q "GET /login.php"; then
             echo "=== /var/log/apache2 inside dvwa ==="
             docker exec dvwa ls -la /var/log/apache2 || true
