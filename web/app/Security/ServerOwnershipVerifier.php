@@ -248,7 +248,9 @@ final class ServerOwnershipVerifier
 
     /**
      * True only for globally routable public IPs (excludes RFC1918, loopback, CGNAT 100.64.0.0/10,
-     * link-local 169.254.0.0/16 & fe80::/10, ULA fc00::/7, unspecified 0.0.0.0 & ::, multicast).
+     * link-local 169.254.0.0/16 & fe80::/10, ULA fc00::/7, unspecified 0.0.0.0 & ::, multicast,
+     * benchmark 198.18.0.0/15, IETF protocol 192.0.0.0/24, NAT64 64:ff9b::/96, 6to4 2002::/16,
+     * and documentation 2001:db8::/32).
      */
     public static function isPublicIp(string $ip): bool
     {
@@ -257,18 +259,35 @@ final class ServerOwnershipVerifier
             return false;
         }
 
-        // Explicitly reject IPv4 CGNAT (100.64.0.0/10) and IPv4-mapped IPv6 addresses.
         if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
             $long = ip2long($ip);
             if ($long === false) {
                 return false;
             }
             $u = $long & 0xFFFFFFFF;
-            if (($u & 0xFFC00000) === 0x64400000) { // 100.64.0.0/10
+            if (
+                ($u & 0xFFC00000) === 0x64400000      // 100.64.0.0/10 (CGNAT)
+                || ($u & 0xF0000000) === 0xE0000000   // 224.0.0.0/4 (multicast)
+                || ($u & 0xFFFE0000) === 0xC6120000   // 198.18.0.0/15 (benchmark)
+                || ($u & 0xFFFFFF00) === 0xC0000000   // 192.0.0.0/24 (IETF protocol assignments)
+            ) {
                 return false;
             }
-        } elseif (str_contains(strtolower($ip), '::ffff:')) {
-            return false;
+        } elseif (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $packed = @inet_pton($ip);
+            if ($packed === false || strlen($packed) !== 16) {
+                return false;
+            }
+            $hex = bin2hex($packed);
+            if (
+                str_starts_with($hex, '0064ff9b0000000000000000') // 64:ff9b::/96 (NAT64)
+                || str_starts_with($hex, '2002')                  // 2002::/16 (6to4)
+                || str_starts_with($hex, '20010db8')              // 2001:db8::/32 (documentation)
+                || str_starts_with($hex, 'ff')                    // ff00::/8 (multicast)
+                || str_starts_with($hex, '00000000000000000000ffff') // ::ffff:0:0/96 (IPv4-mapped)
+            ) {
+                return false;
+            }
         }
 
         return true;

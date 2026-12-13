@@ -266,7 +266,12 @@ def sign_scope(scope: ScopeFile, private_key_path: Path) -> ScopeFile:
     return signed
 
 
-def verify_scope(scope: ScopeFile, public_key_path: Path | None) -> None:
+def verify_scope(
+    scope: ScopeFile,
+    public_key_path: Path | None,
+    *,
+    dev_embedded_key: bool = False,
+) -> None:
     """Verify the record's signature or raise.
 
     A missing signature is a `ScopeError` (there is nothing to verify); a bad one is a
@@ -297,6 +302,11 @@ def verify_scope(scope: ScopeFile, public_key_path: Path | None) -> None:
             )
         key: Ed25519PublicKey = anchor
     else:
+        if not dev_embedded_key:
+            raise ScopeError(
+                f"scope {scope.scope_id} cannot be verified without a public_key_path trust anchor "
+                "(pass dev_embedded_key=True only for local development)"
+            )
         embedded = _embedded_public_key_bytes(scope, required=True)
         assert embedded is not None  # required=True either yields a value or raises
         key = Ed25519PublicKey.from_public_bytes(embedded)
@@ -314,6 +324,7 @@ def load_scope(
     *,
     public_key_path: Path | None = None,
     allow_unsigned: bool = False,
+    dev_embedded_key: bool = False,
     now: datetime | None = None,
 ) -> ScopeFile:
     """Load a scope record, refusing anything that is not currently valid authority.
@@ -345,7 +356,7 @@ def load_scope(
         raise ScopeError(f"scope file {p} is malformed: {exc.error_count()} field error(s)") from exc
 
     if scope.signature:
-        verify_scope(scope, public_key_path)
+        verify_scope(scope, public_key_path, dev_embedded_key=dev_embedded_key)
     elif not allow_unsigned:
         raise ScopeError(
             f"scope {scope.scope_id} is unsigned and unsigned scopes were not allowed; "

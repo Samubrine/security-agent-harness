@@ -27,10 +27,31 @@ final class ScopeMinter
     }
 
     /**
-     * Validate that `$logPath` resolves strictly inside an allowed app-owned log root and never
-     * touches the web root or private signing key directory.
+     * Ensure and return the user's dedicated log partition under the primary allowed log root (Issue #47).
      */
-    public static function resolveAllowedLogPath(string $logPath): ?string
+    public static function ensureUserLogRoot(int $userId): ?string
+    {
+        $roots = config('agent.ownership.allowed_log_roots', [storage_path('app/server-logs')]);
+        if (! is_array($roots) || $roots === []) {
+            return null;
+        }
+        $primary = trim((string) $roots[0]);
+        if ($primary === '') {
+            return null;
+        }
+        $partition = rtrim($primary, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$userId}";
+        if (! is_dir($partition)) {
+            @mkdir($partition, 0770, true);
+        }
+
+        return realpath($partition) ?: null;
+    }
+
+    /**
+     * Validate that `$logPath` resolves strictly inside an allowed app-owned log root — and when
+     * `$userId` is provided, strictly inside that user's own `user-{id}` partition (Issue #47).
+     */
+    public static function resolveAllowedLogPath(string $logPath, ?int $userId = null): ?string
     {
         $trimmed = trim($logPath);
         if ($trimmed === '' || str_contains($trimmed, '..') || str_contains($trimmed, "\0")) {
@@ -53,7 +74,10 @@ final class ScopeMinter
             if (! is_string($root) || trim($root) === '') {
                 continue;
             }
-            $resolvedRoot = realpath($root);
+            $base = $userId !== null
+                ? rtrim($root, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$userId}"
+                : $root;
+            $resolvedRoot = realpath($base);
             if ($resolvedRoot === false) {
                 continue;
             }
@@ -106,9 +130,9 @@ final class ScopeMinter
         foreach ($servers as $server) {
             $meta = is_array($server->metadata) ? $server->metadata : [];
 
-            // Passive log analysis path is allowed only inside allow-listed realpath roots (OWN-04).
+            // Passive log analysis path is allowed only inside this user's partitioned log root (OWN-04, #47).
             $rawLogPath = isset($meta['log_path']) && is_string($meta['log_path']) ? trim($meta['log_path']) : '';
-            $allowedLogPath = $rawLogPath !== '' ? self::resolveAllowedLogPath($rawLogPath) : null;
+            $allowedLogPath = $rawLogPath !== '' ? self::resolveAllowedLogPath($rawLogPath, $user->id) : null;
             if ($allowedLogPath !== null) {
                 $candidateLogAlias = isset($meta['log_alias']) && is_string($meta['log_alias'])
                     && ! ctype_digit($meta['log_alias'])

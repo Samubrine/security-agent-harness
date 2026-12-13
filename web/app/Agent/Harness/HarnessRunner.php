@@ -50,6 +50,10 @@ class HarnessRunner
                     'No signed scope exists for your account yet (OWN-03/OWN-04). Register and verify a server first.'
                 );
             }
+        } elseif (! (bool) ($this->config['allow_shared_lab_scope_fallback'] ?? false)) {
+            throw new HarnessException(
+                'No authenticated user scope context is available (OWN-03/OWN-04).'
+            );
         }
 
         return (string) $this->config['scope'];

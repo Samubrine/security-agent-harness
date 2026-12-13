@@ -19,6 +19,7 @@ use App\Agent\Tools\LookupCveTool;
 use App\Agent\Tools\NvdClient;
 use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\SearchCvesTool;
+use App\Security\ActionApprovalService;
 use App\Security\Ed25519ScopeSigner;
 use App\Security\IngestRequestVerifier;
 use App\Security\ScopeMinter;
@@ -55,6 +56,7 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(RunOwnership::class);
         $this->app->singleton(RunArchive::class, fn (Application $app) => RunArchive::fromConfig($app->make(RunOwnership::class)));
         $this->app->singleton(IngestRequestVerifier::class, fn () => IngestRequestVerifier::fromConfig());
+        $this->app->singleton(ActionApprovalService::class);
         $this->app->singleton(Ed25519ScopeSigner::class);
         $this->app->singleton(ScopeMinter::class);
         $this->app->singleton(ServerOwnershipVerifier::class);
@@ -136,6 +138,18 @@ class AppServiceProvider extends ServiceProvider
                 Limit::perMinute((int) config('agent.ingest.per_token_per_minute', 60))
                     ->by('ingest-token:'.hash('sha256', $bearer)),
                 $ipLimit,
+            ];
+        });
+
+        // APR-01 / #57: per-alert resolve throttle so batch-approving across alerts is not blocked,
+        // while ActionApprovalController enforces a strict per-user failed password-guess limit.
+        RateLimiter::for('action-resolve', function (Request $request) {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? $request->ip());
+            $alertId = (string) $request->route('alert_id', 'unknown');
+
+            return [
+                Limit::perMinute(10)->by("action-resolve:{$userId}:{$alertId}"),
+                Limit::perMinute(30)->by("action-resolve-user:{$userId}"),
             ];
         });
 

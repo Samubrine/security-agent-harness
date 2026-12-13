@@ -6,6 +6,8 @@ use App\Agent\Harness\RunOwnership;
 use App\Contracts\InvestigationResultV1;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
+use App\Security\ActionApprovalService;
+use App\Security\ScopeMinter;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -68,12 +70,65 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
         );
 
         try {
+            $alert->loadMissing('server');
+            $usingUserScope = false;
+            $scopePath = (string) ($harness['scope'] ?? '');
+            if ($alert->user_id !== null) {
+                $userScopesDir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+                $candidateScope = rtrim($userScopesDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
+                if (is_file($candidateScope)) {
+                    $scopePath = $candidateScope;
+                    $usingUserScope = true;
+                } elseif (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
+                    $alert->update([
+                        'pipeline_status' => 'failed',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'No minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                    ]);
+
+                    return;
+                }
+            }
+
+            // OWN-04 / Issue #47: unverified servers MUST NEVER run active live probes against a
+            // shared lab scope or borrow another server's passive log root.
+            if ($alert->server !== null && ! $alert->server->isCurrentlyVerified()) {
+                $serverMeta = is_array($alert->server->metadata) ? $alert->server->metadata : [];
+                $rawLogPath = is_string($serverMeta['log_path'] ?? null) ? trim($serverMeta['log_path']) : '';
+                $serverHasOwnPassiveLog = $rawLogPath !== ''
+                    && ScopeMinter::resolveAllowedLogPath($rawLogPath, $alert->user_id) !== null;
+                $scopeData = is_file($scopePath) ? json_decode((string) file_get_contents($scopePath), true) : null;
+                $aliasTarget = is_array($scopeData['aliases'] ?? null) ? ($scopeData['aliases'][$alert->host_alias] ?? null) : null;
+                $hasNetAlias = is_string($aliasTarget) && str_starts_with($aliasTarget, 'net:');
+
+                if (! $usingUserScope || ! $serverHasOwnPassiveLog || $hasNetAlias) {
+                    $alert->update([
+                        'pipeline_status' => 'awaiting_review',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'Server is unverified (OWN-04): active live probes refused; verify ownership or configure a passive log source.',
+                    ]);
+                    AuditLog::create([
+                        'user_id' => $alert->user_id,
+                        'event_type' => 'alert.unverified_server_held',
+                        'actor_type' => 'system',
+                        'subject_type' => SecurityAlert::class,
+                        'subject_id' => $alert->alert_id,
+                        'context' => [
+                            'server_id' => $alert->server_id,
+                            'verification_status' => $alert->server->verification_status,
+                        ],
+                    ]);
+
+                    return;
+                }
+            }
+
             $providerMode = (string) ($harness['provider_mode'] ?? 'live');
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'investigate-alert',
                 '--alert-file', $alertFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 '--provider-mode', $providerMode,
                 '--run-id', $runId,
@@ -111,8 +166,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             $baseUrl = (string) ($llm['base_url'] ?? '');
             $apiKey = (string) ($llm['api_key'] ?? '');
             if ($planner === 'llm' && $baseUrl !== '') {
-                $isLocal = str_contains($baseUrl, '127.0.0.1') || str_contains($baseUrl, 'localhost');
-                $backend = str_contains($baseUrl, ':11434') && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
+                $parsedHost = strtolower((string) parse_url($baseUrl, PHP_URL_HOST));
+                $isLocal = in_array($parsedHost, ['127.0.0.1', 'localhost', '::1'], true);
+                $parsedPort = parse_url($baseUrl, PHP_URL_PORT);
+                $backend = $parsedPort === 11434 && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
                 array_push(
                     $command,
                     '--model-backend', $backend,
@@ -166,6 +223,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                 'result_payload' => $payload,
                 'error_message' => $payload['error'] ?? null,
             ]);
+
+            if ($pipelineStatus === 'awaiting_approval') {
+                app(ActionApprovalService::class)->syncPendingForAlert($alert->fresh());
+            }
 
             // AUD-01 / AUD-03: record immutable alert processing decision without secrets.
             AuditLog::create([
