@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Contracts\SiemAlertV1;
 use App\Http\Controllers\Controller;
 use App\Jobs\ProcessSecurityAlertJob;
 use App\Models\IngestToken;
@@ -47,20 +48,21 @@ class AlertIngestController extends Controller
         $token->forceFill(['last_used_at' => now()])->saveQuietly();
 
         $validated = $this->validateAlertPayload($request);
+        $dto = SiemAlertV1::fromArray($validated);
 
         // ING-02: a token speaks only for its own server.
         $server = $token->server;
-        if ($server === null || $server->alias !== $validated['target']['host_alias']) {
+        if ($server === null || $server->alias !== $dto->target['host_alias']) {
             Audit::record('ingest.rejected', $token->user_id, 'siem_token', $token, [
                 'reason' => 'server_mismatch',
-                'host_alias' => $validated['target']['host_alias'],
+                'host_alias' => $dto->target['host_alias'],
             ]);
 
             return response()->json(['message' => 'This token is not bound to the alert\'s server.'], 403);
         }
 
         // ING-05: idempotent per server — duplicates return 200 OK without dispatching a new job.
-        $existing = $this->existing($token, $validated['alert_id']);
+        $existing = $this->existing($token, $dto->alertId);
         if ($existing !== null) {
             return $this->duplicate($existing);
         }
@@ -69,22 +71,22 @@ class AlertIngestController extends Controller
             $alert = SecurityAlert::create([
                 'user_id' => $token->user_id,
                 'server_id' => $server->id,
-                'alert_id' => $validated['alert_id'],
-                'siem_source' => $validated['siem_source'],
-                'rule_id' => $validated['rule']['id'],
-                'rule_name' => $validated['rule']['name'],
-                'rule_category' => $validated['rule']['category'] ?? null,
-                'siem_severity' => $validated['rule']['severity'],
-                'host_alias' => $validated['target']['host_alias'],
-                'src_ip' => $validated['actor']['src_ip'] ?? null,
-                'log_file' => $validated['evidence_context']['log_file'] ?? null,
+                'alert_id' => $dto->alertId,
+                'siem_source' => $dto->siemSource,
+                'rule_id' => $dto->rule['id'],
+                'rule_name' => $dto->rule['name'],
+                'rule_category' => $dto->rule['category'] ?? null,
+                'siem_severity' => $dto->rule['severity'],
+                'host_alias' => $dto->target['host_alias'],
+                'src_ip' => $dto->actor['src_ip'] ?? null,
+                'log_file' => $dto->evidenceContext['log_file'] ?? null,
                 'pipeline_status' => 'queued',
-                'detected_at' => $validated['detected_at'],
-                'inbound_payload' => $validated,
+                'detected_at' => $dto->detectedAt,
+                'inbound_payload' => $dto->toArray(),
             ]);
         } catch (UniqueConstraintViolationException $e) {
             // Two deliveries of the same alert raced past the check above.
-            $raced = $this->existing($token, $validated['alert_id']);
+            $raced = $this->existing($token, $dto->alertId);
             if ($raced === null) {
                 throw $e;
             }
