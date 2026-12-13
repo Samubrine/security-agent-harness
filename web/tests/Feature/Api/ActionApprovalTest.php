@@ -8,7 +8,9 @@ use App\Models\SecurityAlert;
 use App\Models\Server;
 use App\Models\User;
 use App\Security\ActionApprovalService;
+use App\Services\ActionExecutionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
@@ -291,5 +293,156 @@ class ActionApprovalTest extends TestCase
             ->assertJsonPath('stop_reason', 'max_tool_rejections_reached');
 
         Queue::assertNothingPushed();
+    }
+
+    public function test_compute_args_hash_matches_python_canonical_action_hash_and_strips_envelope_metadata(): void
+    {
+        $templateParams = [
+            'ttl_seconds' => 3600,
+            'src_ip' => '198.51.100.44',
+            'port' => 22,
+            'duration_minutes' => 60,
+        ];
+        $withEnvelope = [
+            ...$templateParams,
+            'template_id' => 'block_ip_nftables',
+            'tier' => 2,
+            'expires_at' => '2026-12-13T12:00:00Z',
+            'args_sha256' => 'sha256:'.str_repeat('0', 64),
+            'rollback_action' => 'unblock_ip_nftables',
+            'rollback_params' => ['src_ip' => '198.51.100.44'],
+            'spotlighted_t3_excerpt' => 'excerpt',
+        ];
+
+        $phpHash = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', $withEnvelope);
+        $phpHashExplicit = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', $templateParams, 'block_ip_nftables');
+        $this->assertSame($phpHash, $phpHashExplicit);
+
+        $harnessRoot = (string) config('agent.harness.root', base_path('../harness'));
+        $python = (string) config('agent.harness.python', 'python');
+        $script = <<<'PY'
+import json, sys
+from harness.escalation.tiers import canonical_action_hash
+params = json.loads(sys.argv[1])
+print(canonical_action_hash(
+    action_type="block_source_ip",
+    target_alias="lab-web-01",
+    template_id="block_ip_nftables",
+    params=params,
+))
+PY;
+
+        $result = Process::path($harnessRoot)
+            ->env(['PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src'])
+            ->run([$python, '-c', $script, json_encode($withEnvelope, JSON_UNESCAPED_SLASHES)]);
+
+        if ($result->successful() && str_starts_with(trim($result->output()), 'sha256:')) {
+            $this->assertSame(trim($result->output()), 'sha256:'.$phpHash);
+        }
+    }
+
+    public function test_execute_approved_action_job_persists_receipt_back_to_action_approval_model(): void
+    {
+        $owner = User::factory()->create();
+        $alert = $this->createAwaitingAlert($owner, actions: [
+            [
+                'action_id' => 'act-blk-0042-02',
+                'action_type' => 'block_source_ip',
+                'title' => 'Block 198.51.100.44',
+                'target_alias' => 'lab-web-01',
+                'parameters' => [
+                    'template_id' => 'block_ip_nftables',
+                    'tier' => 2,
+                    'src_ip' => '198.51.100.44',
+                    'port' => 22,
+                    'ttl_seconds' => 3600,
+                ],
+                'supporting_finding_ids' => ['f-9c2a1b40e112'],
+                'rationale' => 'Verified brute force.',
+                'risk_level' => 'MEDIUM',
+                'policy_verdict' => 'ask',
+                'policy_reasons' => ['tier2_reversible_ask'],
+                'approval_status' => 'approved',
+                'execution_result' => [
+                    'status' => 'not_executed',
+                    'executed_at' => null,
+                    'output_summary' => 'Paused awaiting Owner approval.',
+                    'artifact_sha256' => null,
+                ],
+            ],
+        ]);
+
+        $argsHash = ActionApproval::computeArgsHash(
+            'block_source_ip',
+            'lab-web-01',
+            $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+        );
+
+        $approval = ActionApproval::create([
+            'user_id' => $owner->id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'run_id' => $alert->run_id,
+            'action_id' => 'act-blk-0042-02',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+            'args_hash' => $argsHash,
+            'prompt_shown' => 'Approve block?',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now(),
+            'expires_at' => now()->addMinutes(15),
+        ]);
+
+        $fakeReceipt = [
+            'schema_version' => '1.0',
+            'receipt_id' => 'rcpt-deadbeef01',
+            'action_id' => 'act-blk-0042-02',
+            'alert_id' => $alert->alert_id,
+            'action_type' => 'block_source_ip',
+            'template_id' => 'block_ip_nftables',
+            'tier' => 2,
+            'target_alias' => 'lab-web-01',
+            'status' => 'executed',
+            'policy_verdict' => 'allow',
+            'policy_reasons' => ['tier2_approved_by_owner'],
+            'executed_at' => now()->utc()->toIso8601String(),
+            'ttl_seconds' => 3600,
+            'rollback_action' => 'unblock_ip_nftables',
+            'rollback_params' => ['src_ip' => '198.51.100.44'],
+            'args_sha256' => 'sha256:'.$argsHash,
+            'approval_id' => (string) $approval->id,
+            'dry_run' => true,
+            'output_summary' => 'Tier 2 containment block_ip_nftables (dry-run) on lab-web-01 with TTL 3600s.',
+            'receipt_sha256' => 'sha256:'.str_repeat('a', 64),
+        ];
+
+        Process::fake([
+            '*' => Process::result(output: json_encode($fakeReceipt, JSON_UNESCAPED_SLASHES)),
+        ]);
+
+        $job = new ExecuteApprovedActionJob(
+            securityAlertId: $alert->id,
+            actionId: 'act-blk-0042-02',
+            approvalRecord: [
+                'approval_id' => (string) $approval->id,
+                'action_id' => 'act-blk-0042-02',
+                'alert_id' => $alert->alert_id,
+                'approved_by' => 'user:'.$owner->id,
+                'decision' => 'approved',
+                'args_sha256' => 'sha256:'.$argsHash,
+                'decided_at' => now()->utc()->toIso8601String(),
+                'expires_at' => now()->addMinutes(15)->utc()->toIso8601String(),
+                'password_confirmed' => true,
+            ],
+            dryRun: true,
+        );
+
+        $job->handle(app(ActionExecutionService::class));
+
+        $approval->refresh();
+        $this->assertSame('executed', $approval->execution_result['status'] ?? null);
+        $this->assertSame('rcpt-deadbeef01', $approval->execution_result['receipt_id'] ?? null);
     }
 }

@@ -69,12 +69,21 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
         );
 
         try {
+            $scopePath = (string) ($harness['scope'] ?? '');
+            if ($alert->user_id !== null) {
+                $userScopesDir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+                $candidateScope = rtrim($userScopesDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
+                if (is_file($candidateScope)) {
+                    $scopePath = $candidateScope;
+                }
+            }
+
             $providerMode = (string) ($harness['provider_mode'] ?? 'live');
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'investigate-alert',
                 '--alert-file', $alertFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 '--provider-mode', $providerMode,
                 '--run-id', $runId,
