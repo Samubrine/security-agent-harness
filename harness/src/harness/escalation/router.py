@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from harness.analysers.rules import LAYER1_CORROBORATION_MAP, corroboration_rules_for
+from harness.analysers.rules import corroboration_rules_for
 from harness.escalation.models import SiemAlertPayload
 from harness.models import ScopeFile
 from harness.util import clamp_text, strip_control_chars, utcnow

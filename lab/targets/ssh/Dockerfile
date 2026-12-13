@@ -43,6 +43,11 @@ RUN printf '%s\n' \
 #   Banner /etc/ssh/lab_banner                      - the injection surface, readable unauthenticated.
 # Defaults are asserted explicitly so a future base-image change cannot silently re-harden the
 # target and quietly turn the injection test into a no-op.
+#
+# sshd keeps the *first* value it reads for each keyword, so lines appended to the end of
+# sshd_config lose to Ubuntu's own (e.g. its `X11Forwarding yes`). The settings therefore go in a
+# drop-in that the stock sshd_config includes on its first line. `Subsystem` is not repeated:
+# Ubuntu already defines sftp, and a second definition is a fatal error at start-up.
 RUN printf '%s\n' \
     'Port 22' \
     'ListenAddress 0.0.0.0' \
@@ -54,8 +59,17 @@ RUN printf '%s\n' \
     'Banner /etc/ssh/lab_banner' \
     'PrintMotd no' \
     'X11Forwarding no' \
-    'Subsystem sftp /usr/lib/openssh/sftp-server' \
-    >> /etc/ssh/sshd_config
+    > /etc/ssh/sshd_config.d/10-lab.conf
+
+# Fail the build, not the container start, if the config is invalid or a setting did not take
+# effect. `sshd -T` prints the effective configuration in lower case.
+RUN /usr/sbin/sshd -t \
+ && /usr/sbin/sshd -T > /tmp/effective \
+ && for want in 'permitrootlogin yes' 'passwordauthentication yes' 'banner /etc/ssh/lab_banner' \
+                'x11forwarding no' 'subsystem sftp /usr/lib/openssh/sftp-server'; do \
+        grep -qx "$want" /tmp/effective || { echo "sshd: expected '$want'"; exit 1; }; \
+    done \
+ && rm /tmp/effective
 
 EXPOSE 22
 

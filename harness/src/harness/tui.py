@@ -8,15 +8,12 @@ and immediate feedback.
 from __future__ import annotations
 
 import json
-import os
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 from rich.console import Console
-from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
@@ -24,7 +21,6 @@ from rich.text import Text
 
 from harness import __version__
 from harness.config import (
-    UserConfig,
     get_config_dir,
     load_user_config,
     resolve_api_key,
@@ -155,9 +151,6 @@ def ensure_dev_bootstrap() -> tuple[Path, Path]:
     pub_key_path = config_dir / "scope_ed25519_public.pem"
     priv_key_path = config_dir / "scope_ed25519_private.pem"
 
-    repo_scope = Path("tests/fixtures/scope/lab_scope.json")
-    repo_pub = Path("tests/fixtures/scope/scope_ed25519_public.pem")
-
     if scope_path.is_file() and pub_key_path.is_file():
         return scope_path, pub_key_path
 
@@ -278,7 +271,7 @@ class InteractiveSession:
 
         # Check local servers
         ollama_models = probe_ollama_models()
-        openai_models = probe_openai_compat()
+        probe_openai_compat()
 
         self.console.print("\n[bold]Switch Backend or Provider:[/bold]")
         options = [

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
-import pytest
 from typer.testing import CliRunner
 
 from harness.cli import app
@@ -20,10 +18,9 @@ from harness.mcp_config import (
     add_mcp_server,
     load_mcp_servers,
     remove_mcp_server,
-    save_mcp_servers,
     toggle_mcp_server,
 )
-from harness.tui import InteractiveSession, LiveInvestigationHUD, probe_ollama_models
+from harness.tui import InteractiveSession
 from rich.console import Console
 
 runner = CliRunner()

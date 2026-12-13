@@ -40,4 +40,29 @@ class User extends Authenticatable
     {
         return $this->hasMany(ChatSession::class);
     }
+
+    public function servers(): HasMany
+    {
+        return $this->hasMany(Server::class);
+    }
+
+    public function ingestTokens(): HasMany
+    {
+        return $this->hasMany(IngestToken::class);
+    }
+
+    public function securityAlerts(): HasMany
+    {
+        return $this->hasMany(SecurityAlert::class);
+    }
+
+    public function actionApprovals(): HasMany
+    {
+        return $this->hasMany(ActionApproval::class);
+    }
+
+    public function auditLogs(): HasMany
+    {
+        return $this->hasMany(AuditLog::class);
+    }
 }

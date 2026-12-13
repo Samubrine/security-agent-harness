@@ -21,7 +21,6 @@ from harness.errors import HarnessError
 from harness.runtime.replay import Replayer
 from harness.runtime.runner import RunRequest, execute_run
 from harness.config import (
-    UserConfig,
     get_config_path,
     load_user_config,
     save_user_config,
@@ -29,7 +28,6 @@ from harness.config import (
 from harness.mcp_config import (
     MCPServerEntry,
     add_mcp_server,
-    load_mcp_servers,
     remove_mcp_server,
     toggle_mcp_server,
 )
@@ -660,7 +658,7 @@ def chat_cmd() -> None:
 def init_cmd() -> None:
     """Initialize development authority keys and lab scope in ~/.config/security-agent-harness."""
     scope_path, pub_path = ensure_dev_bootstrap()
-    console.print(f"[bold green][OK] Initialized authority keys and scope[/bold green]")
+    console.print("[bold green][OK] Initialized authority keys and scope[/bold green]")
     console.print(f"  Scope: [bold]{scope_path}[/bold]")
     console.print(f"  Public key: [bold]{pub_path}[/bold]")
 
