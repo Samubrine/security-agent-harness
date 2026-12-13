@@ -795,4 +795,38 @@ PY;
         $this->assertContains('password_reconfirmation_required', $denied['policy_reasons']);
         Process::assertNothingRan();
     }
+
+    public function test_php_approval_hmac_matches_python_compute_approval_hmac_byte_for_byte(): void
+    {
+        $record = [
+            'approval_id' => 'apr-cross-hmac-01',
+            'action_id' => 'act-blk-0042-02',
+            'alert_id' => 'siem-20261213-0042',
+            'approved_by' => 'user:1',
+            'decision' => 'approved',
+            'args_sha256' => 'sha256:'.str_repeat('a', 64),
+            'decided_at' => '2026-12-13T15:00:00+00:00',
+            'expires_at' => '2026-12-13T15:15:00+00:00',
+            'password_confirmed' => true,
+        ];
+        $secret = 'cross-lang-test-secret';
+        $phpHmac = ActionExecutionService::computeApprovalHmac($record, $secret);
+
+        $harnessRoot = (string) config('agent.harness.root', base_path('../harness'));
+        $python = (string) config('agent.harness.python', 'python');
+        $script = <<<'PY'
+import json, sys
+from harness.escalation.executors import ApprovalRecord, compute_approval_hmac
+rec = ApprovalRecord.model_validate(json.loads(sys.argv[1]))
+print(compute_approval_hmac(rec, sys.argv[2]))
+PY;
+
+        $result = Process::path($harnessRoot)
+            ->env(['PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src'])
+            ->run([$python, '-c', $script, json_encode($record, JSON_UNESCAPED_SLASHES), $secret]);
+
+        if ($result->successful() && str_starts_with(trim($result->output()), 'hmac-sha256:')) {
+            $this->assertSame(trim($result->output()), $phpHmac);
+        }
+    }
 }

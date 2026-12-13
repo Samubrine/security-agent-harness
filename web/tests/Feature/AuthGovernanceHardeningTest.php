@@ -65,11 +65,12 @@ class AuthGovernanceHardeningTest extends TestCase
             'current_password' => 'wrong-password',
         ])->assertStatus(422);
 
-        // Create displays token and hmac_secret once (UI-05).
+        // Create displays token and hmac_secret once (UI-05) with no-store cache headers.
         $created = $this->actingAs($owner)->postJson("/api/v1/servers/{$server->id}/tokens", [
             'name' => 'collector',
             'current_password' => 'password',
         ])->assertStatus(201);
+        $this->assertStringContainsString('no-store', (string) $created->headers->get('Cache-Control'));
 
         $tokenId = $created->json('id');
         $this->assertNotEmpty($created->json('token'));

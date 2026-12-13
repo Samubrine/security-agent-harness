@@ -464,7 +464,7 @@ class ActionExecutionService
 
         $hmacSecret = (string) (config('agent.harness.approval_hmac_secret') ?: config('app.key', ''));
         if ($hmacSecret !== '') {
-            $approvalRecord['approval_hmac'] = $this->computeApprovalHmac($approvalRecord, $hmacSecret);
+            $approvalRecord['approval_hmac'] = self::computeApprovalHmac($approvalRecord, $hmacSecret);
         }
 
         $stateDir = (string) ($harness['actions_state_dir'] ?? storage_path('app/harness-actions-state'));
@@ -759,9 +759,18 @@ class ActionExecutionService
      *
      * @param  array<string, mixed>  $record
      */
-    private function computeApprovalHmac(array $record, string $secret): string
+    public static function computeApprovalHmac(array $record, string $secret): string
     {
         unset($record['approval_hmac']);
+        foreach (['decided_at', 'expires_at'] as $tsKey) {
+            if (isset($record[$tsKey]) && is_string($record[$tsKey])) {
+                try {
+                    $record[$tsKey] = CarbonImmutable::parse($record[$tsKey])->utc()->format('Y-m-d\TH:i:s\Z');
+                } catch (\Throwable) {
+                    // Leave invalid timestamps untouched so Python rejects them fail-closed.
+                }
+            }
+        }
         ksort($record, SORT_STRING);
         $canonical = (string) json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
@@ -850,8 +859,8 @@ class ActionExecutionService
             'approved_by' => 'user:'.$approval->user_id,
             'decision' => (string) $approval->decision,
             'args_sha256' => str_starts_with($hash, 'sha256:') ? $hash : 'sha256:'.$hash,
-            'decided_at' => ($approval->decided_at ?? now())->utc()->toIso8601String(),
-            'expires_at' => $approval->expires_at->utc()->toIso8601String(),
+            'decided_at' => ($approval->decided_at ?? now())->utc()->format('Y-m-d\TH:i:s\Z'),
+            'expires_at' => $approval->expires_at->utc()->format('Y-m-d\TH:i:s\Z'),
             'password_confirmed' => $passwordConfirmed,
         ];
     }

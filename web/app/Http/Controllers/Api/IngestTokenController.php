@@ -72,7 +72,9 @@ class IngestTokenController extends Controller
             'token' => $plaintextToken,
             'hmac_secret' => $plaintextSecret,
             'created_at' => $model->created_at?->toIso8601String(),
-        ], 201);
+        ], 201)
+            ->header('Cache-Control', 'no-store, private')
+            ->header('Pragma', 'no-cache');
     }
 
     /**
