@@ -905,3 +905,64 @@ def test_pick_observed_username_filters_all_protected_system_usernames(tmp_path:
     alert_ok = _sample_alert(actor={"src_ip": "198.51.100.44", "user": "www-data"})
     assert _pick_observed_username(alert_ok, findings, observations) == "deploy"
 
+
+def test_forged_long_lived_approval_and_omitted_password_confirmed_are_rejected(tmp_path: Path) -> None:
+    """Issue #42: ApprovalRecord requires explicit password_confirmed and caps expires_at - decided_at <= 900s."""
+    import pytest
+    from pydantic import ValidationError
+
+    scope_path, pub, scope = _signed_scope(tmp_path)
+    proposed = EscalationEngine().evaluate_proposal(
+        action_type="block_source_ip",
+        template_id="block_ip_nftables",
+        title="Block 198.51.100.44",
+        target_alias="lab-web-01",
+        parameters={"src_ip": "198.51.100.44", "port": 22, "ttl_seconds": 3600},
+        supporting_finding_ids=["f-1"],
+        rationale="Verified SSH brute force.",
+        valid_finding_ids={"f-1"},
+        scope=scope,
+        evidence_ips=["198.51.100.44"],
+    )
+
+    now = datetime.now(UTC)
+    # 1. Omitting password_confirmed MUST fail validation (no implicit True default).
+    with pytest.raises(ValidationError):
+        ApprovalRecord.model_validate(
+            {
+                "approval_id": "apr-no-pw",
+                "action_id": proposed.action_id,
+                "alert_id": "siem-issue42",
+                "approved_by": "owner@aegis.local",
+                "decision": "approved",
+                "args_sha256": proposed.parameters["args_sha256"],
+                "decided_at": now.isoformat(),
+                "expires_at": (now + timedelta(minutes=10)).isoformat(),
+            }
+        )
+
+    # 2. Forged long-lived approval (expires_at in 2099) MUST be denied by Gate 3.
+    forged = ApprovalRecord(
+        approval_id="apr-forged-2099",
+        action_id=proposed.action_id,
+        alert_id="siem-issue42",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=now,
+        expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        password_confirmed=True,
+    )
+    receipt = execute_approved_action(
+        proposed,
+        forged,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=True,
+        now=now,
+    )
+    assert receipt.status == "denied"
+    assert "approval_ttl_exceeds_maximum" in receipt.policy_reasons
+
+

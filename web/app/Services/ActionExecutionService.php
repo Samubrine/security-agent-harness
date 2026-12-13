@@ -6,6 +6,7 @@ use App\Models\ActionApproval;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 
@@ -74,11 +75,66 @@ class ActionExecutionService
         string $actionId,
         ActionApproval|array $approvalRecord,
         bool $dryRun = true,
+        ?bool $passwordConfirmed = null,
     ): array {
         $approvalModel = $approvalRecord instanceof ActionApproval ? $approvalRecord : null;
+        // For persisted ActionApproval models, trust ONLY the DB password_confirmed_at stamp (never queue payload boolean).
+        $effectivePasswordConfirmed = $approvalModel !== null
+            ? $approvalModel->password_confirmed_at !== null
+            : $passwordConfirmed;
         $approvalPayload = $approvalModel !== null
-            ? $this->approvalModelToPayload($approvalModel)
-            : $this->normalizeApprovalPayload($approvalRecord);
+            ? $this->approvalModelToPayload($approvalModel, (bool) $effectivePasswordConfirmed)
+            : $this->normalizeApprovalPayload($approvalRecord, $passwordConfirmed);
+
+        if ($approvalModel !== null) {
+            if (
+                $approvalModel->security_alert_id !== $alert->id
+                || $approvalModel->user_id !== $alert->user_id
+                || $approvalModel->alert_id !== $alert->alert_id
+                || $approvalModel->action_id !== $actionId
+                || $approvalModel->decision !== 'approved'
+            ) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                    templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                    tier: 2,
+                    targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                    status: 'denied',
+                    reasons: ['approval_ownership_or_decision_invalid'],
+                    summary: 'Approval model does not match this alert, owner, action ID, or approved state.',
+                    approvalId: (string) $approvalModel->id,
+                    dryRun: $dryRun,
+                );
+            }
+
+            // Atomically claim the approval row so two concurrent workers can never execute the same approval twice.
+            $claimed = ActionApproval::whereKey($approvalModel->id)
+                ->whereNull('execution_result')
+                ->update([
+                    'execution_result' => json_encode([
+                        'status' => 'executing',
+                        'claimed_at' => now()->utc()->toIso8601String(),
+                    ]),
+                ]);
+
+            if ($claimed !== 1) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                    templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                    tier: 2,
+                    targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                    status: 'denied',
+                    reasons: ['approval_already_consumed'],
+                    summary: "Approval {$approvalModel->id} has already been consumed.",
+                    approvalId: (string) $approvalModel->id,
+                    dryRun: $dryRun,
+                );
+            }
+        }
 
         $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
         $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
@@ -199,9 +255,54 @@ class ActionExecutionService
             }
         }
 
-        // Gate 3 (APR-03): Enforce approval & proposal TTL expiry before invoking Python.
+        // Gate 3 (APR-01 / APR-03 / Issue #42): Enforce password confirmation, approval window <= 900s, and TTL expiry.
+        if (($approvalPayload['password_confirmed'] ?? false) !== true) {
+            return $this->finalizeWithApprovalModel(
+                $approvalModel,
+                $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId,
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['password_reconfirmation_required'],
+                    summary: 'Owner password re-confirmation is required before executing Tier 2 actions (AUTHN-07).',
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                ),
+            );
+        }
+
         $now = CarbonImmutable::now('UTC');
+        $approvalDecided = $this->parseTimestamp($approvalPayload['decided_at'] ?? null);
         $approvalExpires = $this->parseTimestamp($approvalPayload['expires_at'] ?? null);
+        if (
+            $approvalDecided !== null
+            && $approvalExpires !== null
+            && ($approvalExpires->lessThanOrEqualTo($approvalDecided) || $approvalDecided->diffInSeconds($approvalExpires) > 900)
+        ) {
+            return $this->finalizeWithApprovalModel(
+                $approvalModel,
+                $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId,
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['approval_ttl_exceeds_maximum'],
+                    summary: 'Approval validity window exceeds the 15-minute maximum (APR-03).',
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                ),
+            );
+        }
+
         if ($approvalExpires === null || $now->greaterThan($approvalExpires)) {
             return $this->finalizeWithApprovalModel(
                 $approvalModel,
@@ -316,13 +417,30 @@ class ActionExecutionService
         file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
         file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
 
+        $scopePath = $this->resolveScopePath($alert);
+        if ($scopePath === null) {
+            return $this->makeLocalReceipt(
+                actionId: (string) ($action['action_id'] ?? 'unknown'),
+                alertId: $alert->alert_id,
+                actionType: (string) ($action['action_type'] ?? 'unknown'),
+                templateId: (string) ($action['parameters']['template_id'] ?? 'unknown'),
+                tier: 2,
+                targetAlias: (string) ($action['target_alias'] ?? $alert->host_alias),
+                status: 'denied',
+                reasons: ['user_scope_missing'],
+                summary: 'Refusing execution: no minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
+                dryRun: $dryRun,
+            );
+        }
+
         try {
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'execute-action',
                 '--action-file', $actionFile,
                 '--approval-file', $approvalFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
             ];
@@ -393,12 +511,26 @@ class ActionExecutionService
         $receiptFile = $workDir.DIRECTORY_SEPARATOR.'receipt-'.Str::lower(Str::random(8)).'.json';
         file_put_contents($receiptFile, json_encode($receipt, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
 
+        $scopePath = $this->resolveScopePath($alert);
+        if ($scopePath === null) {
+            return $this->makeLocalRollbackReceipt(
+                receiptId: (string) ($receipt['receipt_id'] ?? 'unknown'),
+                actionId: (string) ($receipt['action_id'] ?? 'unknown'),
+                targetAlias: (string) ($receipt['target_alias'] ?? $alert->host_alias),
+                rollbackAction: (string) ($receipt['rollback_action'] ?? 'none'),
+                status: 'denied',
+                reasons: ['user_scope_missing'],
+                summary: 'Refusing rollback: no minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                dryRun: $dryRun,
+            );
+        }
+
         try {
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'rollback-action',
                 '--receipt-file', $receiptFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
                 '--json',
@@ -481,66 +613,96 @@ class ActionExecutionService
      */
     private function persistExecutionReceipt(SecurityAlert $alert, int $actionIndex, array $receipt): void
     {
-        $payload = is_array($alert->result_payload) ? $alert->result_payload : [];
-        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
-        $receipts[] = $receipt;
-
-        if (isset($payload['escalation']['proposed_actions'][$actionIndex])) {
-            $action = &$payload['escalation']['proposed_actions'][$actionIndex];
-            $status = (string) ($receipt['status'] ?? 'failed');
-
-            if ($status === 'executed') {
-                $action['approval_status'] = 'approved';
-                $action['execution_result'] = [
-                    'status' => 'executed',
-                    'executed_at' => $receipt['executed_at'] ?? now()->utc()->toIso8601String(),
-                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Executed.'), 600),
-                    'artifact_sha256' => $receipt['receipt_sha256'] ?? null,
-                ];
-            } elseif ($status === 'denied' && (($action['risk_level'] ?? '') !== 'HIGH')) {
-                $action['approval_status'] = 'denied_by_policy';
-                $action['execution_result'] = [
-                    'status' => 'not_executed',
-                    'executed_at' => null,
-                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Denied by policy.'), 600),
-                    'artifact_sha256' => null,
-                ];
-            } else {
-                // Keep HIGH/Tier 3 actions at advisory/not_executed and expired Tier 2 actions at not_executed.
-                $action['execution_result']['status'] = 'not_executed';
-                $action['execution_result']['executed_at'] = null;
-                $action['execution_result']['output_summary'] = Str::limit(
-                    (string) ($receipt['output_summary'] ?? $action['execution_result']['output_summary'] ?? ''),
-                    600,
-                );
-            }
-            unset($action);
-
-            $actions = $payload['escalation']['proposed_actions'];
-            $hasPending = false;
-            $hasAdvisory = false;
-            foreach ($actions as $item) {
-                if (($item['approval_status'] ?? null) === 'pending') {
-                    $hasPending = true;
-                }
-                if (($item['approval_status'] ?? null) === 'advisory') {
-                    $hasAdvisory = true;
-                }
+        DB::transaction(function () use ($alert, $actionIndex, $receipt): void {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
             }
 
-            if (! $hasPending && ($payload['pipeline_status'] ?? null) === 'awaiting_approval') {
-                $payload['pipeline_status'] = 'handled';
-                $payload['escalation']['governance_mode'] = $hasAdvisory ? 'advisory' : 'auto_executed';
+            $payload = is_array($locked->result_payload) ? $locked->result_payload : [];
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
+            $receipts[] = $receipt;
+
+            if (isset($payload['escalation']['proposed_actions'][$actionIndex])) {
+                $action = &$payload['escalation']['proposed_actions'][$actionIndex];
+                $status = (string) ($receipt['status'] ?? 'failed');
+
+                if ($status === 'executed') {
+                    $action['approval_status'] = 'approved';
+                    $action['execution_result'] = [
+                        'status' => 'executed',
+                        'executed_at' => $receipt['executed_at'] ?? now()->utc()->toIso8601String(),
+                        'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Executed.'), 600),
+                        'artifact_sha256' => $receipt['receipt_sha256'] ?? null,
+                    ];
+                } elseif ($status === 'denied' && (($action['risk_level'] ?? '') !== 'HIGH')) {
+                    $action['approval_status'] = 'denied_by_policy';
+                    $action['execution_result'] = [
+                        'status' => 'not_executed',
+                        'executed_at' => null,
+                        'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Denied by policy.'), 600),
+                        'artifact_sha256' => null,
+                    ];
+                } else {
+                    // Keep HIGH/Tier 3 actions at advisory/not_executed and expired Tier 2 actions at not_executed.
+                    $action['execution_result']['status'] = 'not_executed';
+                    $action['execution_result']['executed_at'] = null;
+                    $action['execution_result']['output_summary'] = Str::limit(
+                        (string) ($receipt['output_summary'] ?? $action['execution_result']['output_summary'] ?? ''),
+                        600,
+                    );
+                }
+                unset($action);
+
+                $actions = $payload['escalation']['proposed_actions'];
+                $hasPending = false;
+                $hasAdvisory = false;
+                foreach ($actions as $item) {
+                    if (($item['approval_status'] ?? null) === 'pending') {
+                        $hasPending = true;
+                    }
+                    if (($item['approval_status'] ?? null) === 'advisory') {
+                        $hasAdvisory = true;
+                    }
+                }
+
+                if (! $hasPending && ($payload['pipeline_status'] ?? null) === 'awaiting_approval') {
+                    $payload['pipeline_status'] = 'handled';
+                    $payload['escalation']['governance_mode'] = $hasAdvisory ? 'advisory' : 'auto_executed';
+                }
+            }
+
+            $locked->update([
+                'pipeline_status' => $payload['pipeline_status'] ?? $locked->pipeline_status,
+                'result_payload' => $payload,
+                'action_receipts' => $receipts,
+            ]);
+
+            $this->recordAuditEvent($locked, $receipt);
+        });
+
+        $alert->refresh();
+    }
+
+    /**
+     * Resolve the alert owner's per-user minted Ed25519 scope (OWN-04), failing closed when
+     * `allow_shared_lab_scope_fallback` is disabled and no user scope exists.
+     */
+    private function resolveScopePath(SecurityAlert $alert): ?string
+    {
+        $harness = config('agent.harness');
+        if ($alert->user_id !== null) {
+            $dir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+            $userScope = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
+            if (is_file($userScope)) {
+                return $userScope;
+            }
+            if (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
+                return null;
             }
         }
 
-        $alert->update([
-            'pipeline_status' => $payload['pipeline_status'] ?? $alert->pipeline_status,
-            'result_payload' => $payload,
-            'action_receipts' => $receipts,
-        ]);
-
-        $this->recordAuditEvent($alert, $receipt);
+        return (string) ($harness['scope'] ?? '');
     }
 
     /**
@@ -548,10 +710,18 @@ class ActionExecutionService
      */
     private function appendReceipt(SecurityAlert $alert, array $entry): void
     {
-        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
-        $receipts[] = $entry;
-        $alert->update(['action_receipts' => $receipts]);
-        $this->recordAuditEvent($alert, $entry);
+        DB::transaction(function () use ($alert, $entry): void {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
+            }
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
+            $receipts[] = $entry;
+            $locked->update(['action_receipts' => $receipts]);
+            $this->recordAuditEvent($locked, $entry);
+        });
+
+        $alert->refresh();
     }
 
     /**
@@ -585,7 +755,7 @@ class ActionExecutionService
     /**
      * @return array<string, mixed>
      */
-    private function approvalModelToPayload(ActionApproval $approval): array
+    private function approvalModelToPayload(ActionApproval $approval, bool $passwordConfirmed = false): array
     {
         $hash = (string) $approval->args_hash;
 
@@ -598,7 +768,7 @@ class ActionExecutionService
             'args_sha256' => str_starts_with($hash, 'sha256:') ? $hash : 'sha256:'.$hash,
             'decided_at' => ($approval->decided_at ?? now())->utc()->toIso8601String(),
             'expires_at' => $approval->expires_at->utc()->toIso8601String(),
-            'password_confirmed' => true,
+            'password_confirmed' => $passwordConfirmed,
         ];
     }
 
@@ -606,11 +776,16 @@ class ActionExecutionService
      * @param  array<string, mixed>  $record
      * @return array<string, mixed>
      */
-    private function normalizeApprovalPayload(array $record): array
+    private function normalizeApprovalPayload(array $record, ?bool $passwordConfirmed = null): array
     {
         if (! isset($record['args_sha256']) && isset($record['args_hash'])) {
             $hash = (string) $record['args_hash'];
             $record['args_sha256'] = str_starts_with($hash, 'sha256:') ? $hash : 'sha256:'.$hash;
+        }
+        if ($passwordConfirmed !== null) {
+            $record['password_confirmed'] = $passwordConfirmed;
+        } elseif (! array_key_exists('password_confirmed', $record)) {
+            $record['password_confirmed'] = false;
         }
 
         return $record;

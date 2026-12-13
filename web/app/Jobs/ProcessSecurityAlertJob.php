@@ -6,6 +6,7 @@ use App\Agent\Harness\RunOwnership;
 use App\Contracts\InvestigationResultV1;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
+use App\Security\ActionApprovalService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -68,12 +69,29 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
         );
 
         try {
+            $scopePath = (string) ($harness['scope'] ?? '');
+            if ($alert->user_id !== null) {
+                $userScopesDir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+                $candidateScope = rtrim($userScopesDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
+                if (is_file($candidateScope)) {
+                    $scopePath = $candidateScope;
+                } elseif (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
+                    $alert->update([
+                        'pipeline_status' => 'failed',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'No minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                    ]);
+
+                    return;
+                }
+            }
+
             $providerMode = (string) ($harness['provider_mode'] ?? 'live');
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'investigate-alert',
                 '--alert-file', $alertFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 '--provider-mode', $providerMode,
                 '--run-id', $runId,
@@ -166,6 +184,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                 'result_payload' => $payload,
                 'error_message' => $payload['error'] ?? null,
             ]);
+
+            if ($pipelineStatus === 'awaiting_approval') {
+                app(ActionApprovalService::class)->syncPendingForAlert($alert->fresh());
+            }
 
             // AUD-01 / AUD-03: record immutable alert processing decision without secrets.
             AuditLog::create([

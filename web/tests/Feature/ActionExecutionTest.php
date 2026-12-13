@@ -322,6 +322,7 @@ class ActionExecutionTest extends TestCase
             'rollback_ttl_seconds' => 3600,
             'decision' => 'approved',
             'decided_at' => now()->utc(),
+            'password_confirmed_at' => now()->utc(),
             'expires_at' => now()->utc()->addMinutes(10),
         ]);
 
@@ -353,7 +354,7 @@ class ActionExecutionTest extends TestCase
 
         Process::fake(['*execute-action*' => Process::result(output: $fakeExecOutput, exitCode: 0)]);
 
-        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-0001', $approval, dryRun: true);
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-0001', $approval, dryRun: true, passwordConfirmed: true);
 
         $this->assertSame('executed', $receipt['status']);
         $this->assertSame('rcpt-m0-bridge', $approval->fresh()->execution_result['receipt_id']);

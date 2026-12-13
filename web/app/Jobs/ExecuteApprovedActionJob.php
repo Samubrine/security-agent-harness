@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Services\ActionExecutionService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -43,11 +44,15 @@ class ExecuteApprovedActionJob implements ShouldBeUnique, ShouldQueue
             return;
         }
 
+        $approvalId = isset($this->approvalRecord['approval_id']) ? (string) $this->approvalRecord['approval_id'] : '';
+        $approvalModel = $approvalId !== '' ? ActionApproval::find($approvalId) : null;
+
         $service->executeApproved(
             alert: $alert,
             actionId: $this->actionId,
-            approvalRecord: $this->approvalRecord,
+            approvalRecord: $approvalModel ?? $this->approvalRecord,
             dryRun: $this->dryRun,
+            passwordConfirmed: (bool) ($this->approvalRecord['password_confirmed'] ?? false),
         );
     }
 }
