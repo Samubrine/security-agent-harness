@@ -8,6 +8,7 @@ use App\Models\ChatMessage;
 use App\Models\ChatSession;
 use App\Models\ToolExecutionLog;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
 use Symfony\Component\HttpFoundation\Response;
@@ -34,7 +35,11 @@ class ChatSessionController extends Controller
             },
             'chatMessages.toolExecutionLogs.loggable',
             'chatMessages.toolExecutionLogs.evidenceArtifacts',
-        ])->whereBelongsTo($request->user())->findOrFail($id);
+        ])->find($id);
+
+        if ($chatSession === null || ! Gate::forUser($request->user())->allows('view', $chatSession)) {
+            abort(404);
+        }
 
         return view('chat.show', [
             'chatSession' => $chatSession,
@@ -191,6 +196,11 @@ class ChatSessionController extends Controller
      */
     private function ownedSession(Request $request, int $id): ChatSession
     {
-        return ChatSession::whereBelongsTo($request->user())->findOrFail($id);
+        $session = ChatSession::find($id);
+        if ($session === null || ! Gate::forUser($request->user())->allows('update', $session)) {
+            abort(404);
+        }
+
+        return $session;
     }
 }

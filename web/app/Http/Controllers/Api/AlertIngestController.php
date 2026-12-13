@@ -12,6 +12,7 @@ use App\Support\Audit;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -96,10 +97,14 @@ class AlertIngestController extends Controller
 
         ProcessSecurityAlertJob::dispatch($alert->id);
 
+        $statusUrl = url('/api/v1/alerts/'.$alert->alert_id)
+            .($alert->server_id !== null ? '?server_id='.$alert->server_id : '');
+
         return response()->json([
             'alert_id' => $alert->alert_id,
+            'server_id' => $alert->server_id,
             'pipeline_status' => 'queued',
-            'status_url' => url('/api/v1/alerts/'.$alert->alert_id),
+            'status_url' => $statusUrl,
         ], 202);
     }
 
@@ -120,12 +125,21 @@ class AlertIngestController extends Controller
 
     /**
      * GET /api/v1/alerts/{alertId} — returns 404 for another user's alert (AUTHZ-04).
+     * Accepts optional `?server_id=` to disambiguate identical alert_ids across multiple servers (#47).
      */
     public function show(Request $request, string $alertId): JsonResponse
     {
-        $alert = SecurityAlert::whereBelongsTo($request->user())
-            ->where('alert_id', $alertId)
-            ->firstOrFail();
+        $query = SecurityAlert::whereBelongsTo($request->user())
+            ->where('alert_id', $alertId);
+
+        if ($request->filled('server_id')) {
+            $query->where('server_id', $request->integer('server_id'));
+        }
+
+        $alert = $query->latest('id')->firstOrFail();
+        if (! Gate::forUser($request->user())->allows('view', $alert)) {
+            abort(404);
+        }
 
         return response()->json($alert->toContractArray());
     }
@@ -137,11 +151,15 @@ class AlertIngestController extends Controller
 
     private function duplicate(SecurityAlert $existing): JsonResponse
     {
+        $statusUrl = url('/api/v1/alerts/'.$existing->alert_id)
+            .($existing->server_id !== null ? '?server_id='.$existing->server_id : '');
+
         return response()->json([
             'alert_id' => $existing->alert_id,
+            'server_id' => $existing->server_id,
             'pipeline_status' => $existing->pipeline_status,
             'duplicate' => true,
-            'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
+            'status_url' => $statusUrl,
         ], 200);
     }
 

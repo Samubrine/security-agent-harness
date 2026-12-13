@@ -100,9 +100,12 @@ class ActionApproval extends Model
             'target_alias' => $targetAlias,
             'template_id' => $resolvedTemplateId,
         ];
-        ksort($payload);
+        ksort($payload, SORT_STRING);
 
-        $canonical = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $canonical = json_encode(
+            $payload,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_PRESERVE_ZERO_FRACTION,
+        );
 
         return hash('sha256', (string) $canonical);
     }
@@ -114,7 +117,7 @@ class ActionApproval extends Model
     private static function ksortRecursive(array $data): array
     {
         if (! array_is_list($data)) {
-            ksort($data);
+            ksort($data, SORT_STRING);
         }
         foreach ($data as $key => $value) {
             if (is_array($value)) {

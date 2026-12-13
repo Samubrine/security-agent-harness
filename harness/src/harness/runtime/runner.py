@@ -389,6 +389,12 @@ def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
     # The manager's own index is the same database; sharing it keeps one connection per run.
     index = memory.index
     closers.append(memory.close)
+    if request.public_key_path is None and not request.dev_embedded_key:
+        raise ConfigError(
+            "refusing to start a run without a --public-key trust anchor "
+            "(pass --dev-embedded-key only for local development)"
+        )
+
     resolver = ContextResolver(root=root, memory=memory, index=index)
     resolved: ResolvedContext = resolver.resolve(
         objective=request.objective,
@@ -396,6 +402,7 @@ def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
         scope_path=Path(request.scope_path),
         public_key_path=request.public_key_path,
         run_id=run_id,
+        dev_embedded_key=request.dev_embedded_key,
     )
     authority = _authority_for(request, resolved)
     if request.grant_aliases:

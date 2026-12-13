@@ -141,6 +141,18 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        // APR-01 / #57: per-alert resolve throttle so batch-approving across alerts is not blocked,
+        // while ActionApprovalController enforces a strict per-user failed password-guess limit.
+        RateLimiter::for('action-resolve', function (Request $request) {
+            $userId = (string) ($request->user()?->getAuthIdentifier() ?? $request->ip());
+            $alertId = (string) $request->route('alert_id', 'unknown');
+
+            return [
+                Limit::perMinute(10)->by("action-resolve:{$userId}:{$alertId}"),
+                Limit::perMinute(30)->by("action-resolve-user:{$userId}"),
+            ];
+        });
+
         // AUD-01: authentication events. Credentials never reach the log (Audit scrubs secret-like keys).
         Event::listen(Login::class, fn (Login $e) => Audit::record('auth.login.succeeded', (int) $e->user->getAuthIdentifier()));
         Event::listen(Failed::class, fn (Failed $e) => Audit::record(

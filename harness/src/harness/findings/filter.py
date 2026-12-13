@@ -518,9 +518,13 @@ def investigate_alert(
     """Run the full Layer 2 alert pipeline: Scope -> 0-token Router -> InvestigationLoop -> Filter."""
     started = time.monotonic()
 
-    # Stage A.1: Fail-closed signed-scope verification before any model or tool runs.
+    # Stage A.1: Fail-closed signed-scope verification before any model, routing, or triage_queue slot.
     try:
-        scope = load_scope(scope_path, public_key_path=public_key_path)
+        scope = load_scope(
+            scope_path,
+            public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
+        )
     except ScopeError as exc:
         return failed_result_v1(alert, f"signed scope verification failed: {exc}")
     except Exception as exc:  # noqa: BLE001 - any failure to verify authority is a refusal
