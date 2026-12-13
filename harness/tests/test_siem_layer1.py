@@ -196,7 +196,7 @@ def _web(i: int, query: str) -> RawRecord:
     [
         ("1%27%20UNION%20SELECT%20user,password%20FROM%20users--", True),
         ("%3Cscript%3Ealert(1)%3C/script%3E", False),   # XSS: NGINX-XSS-001's job
-        ("127.0.0.1;cat%20/etc/passwd", False),          # command injection
+        ("127.0.0.1;cat%20/etc/passwd", False),          # command injection: NGINX-CMDI-001's job
     ],
 )
 def test_sqli_rule_fires_only_on_sqli_probes(query: str, fires: bool) -> None:
@@ -205,6 +205,31 @@ def test_sqli_rule_fires_only_on_sqli_probes(query: str, fires: bool) -> None:
     engine = _engine("NGINX-SQLI-001")
     changes = [c for i in range(3) for c in engine.evaluate(decode(_web(i, query)))]
     assert bool(changes) is fires
+
+
+@pytest.mark.parametrize(
+    ("query", "fires"),
+    [
+        ("127.0.0.1;cat%20/etc/passwd", True),
+        ("127.0.0.1%26%26whoami", True),                 # && encoded
+        ("%24(id)", True),                               # $(id)
+        ("1%27%20UNION%20SELECT%20user,password%20FROM%20users--", False),  # SQLi
+        ("%3Cscript%3Ealert(1)%3C/script%3E", False),   # XSS
+    ],
+)
+def test_cmdi_rule_fires_only_on_command_injection_probes(query: str, fires: bool) -> None:
+    engine = _engine("NGINX-CMDI-001")
+    changes = [c for i in range(3) for c in engine.evaluate(decode(_web(i, query)))]
+    assert bool(changes) is fires
+    if fires:
+        assert [c.rule.id for c in changes] == ["NGINX-CMDI-001"]
+        assert changes[0].rule.severity == "high"
+
+
+def test_cmdi_rule_needs_three_probes_in_the_window() -> None:
+    engine = _engine("NGINX-CMDI-001")
+    assert all(engine.evaluate(decode(_web(i, "127.0.0.1;id"))) == [] for i in range(2))
+    assert len(engine.evaluate(decode(_web(2, "127.0.0.1;id")))) == 1
 
 
 def test_success_after_burst_sequence_rule() -> None:

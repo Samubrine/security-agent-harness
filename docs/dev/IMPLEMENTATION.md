@@ -165,7 +165,7 @@ necessity gate.
 
 | Defect | Why it is still open |
 |---|---|
-| Prompt-content egress filtering is dead code | `policy/egress.py` provides `classify_prompt_content` and `redact_for_egress` and they are tested, but nothing calls them, so a run with remote inference enabled sends whatever the context builder assembled. Provider-side egress is enforced; prompt-side is not. Wiring it changes prompt bytes, which is why it waits for a change that can be measured against a recorded run. |
+| ~~Prompt-content egress filtering is dead code~~ | **Closed (K1, D29; `c25c450`).** `InvestigationLoop` in `runtime/loop.py` now runs `classify_prompt_content` and `redact_for_egress` over the assembled system and user prompt before every model call when remote egress is enabled or the model is not local, and appends a `PROMPT_EGRESS_REDACTED` event (classes and count) when anything was redacted. Local runs send the prompt unchanged. Covered by `tests/test_model_byok_and_egress.py::test_prompt_egress_redaction_*` and `tests/test_alert_filtering.py::test_k1_egress_redacts_credentials_and_internal_markers_before_remote_llm`. Both provider-side and prompt-side egress are now enforced. |
 
 ## What is deliberately not implemented
 
@@ -178,7 +178,7 @@ integrity defects — with the command that reproduces each one.
 |---|---|
 | v2 Token Optimizer | Decision D23 defers it until v1 traces exist to tune against. Provider-call telemetry is recorded so those traces exist. |
 | A conflict re-planning *from disagreement* in a shipped run | The wiring exists and is tested, and v1.2 made it reachable: a skill that asks for corroboration (`entry_point.verification.independent_for`) now causes the gate to select two providers for one need, which is what a conflict is correlated from. On the shipped fixtures the synthetic and nmap providers agree, so no conflict arises and no follow-up is scheduled; `tests/test_integration_v11.py::test_with_the_shipped_planner_no_conflict_is_reachable` still asserts that limit. |
-| ~~Prompt-content egress filtering~~ | Moved to the carried-forward defects below: it is a defect, not a deliberate absence. |
+| ~~Prompt-content egress filtering~~ | Moved to the carried-forward defects below, where it is now marked closed (K1, D29). |
 | ~~Auditing a run from the CLI~~ | **Implemented in v1.2.** `harness verify <run-dir>` calls `audit_run_dir`, prints every issue with its severity and exits non-zero on an error; `--json` prints the audit document. `harness replay` remains the integrity check (event chain, evidence spans, findings). |
 | ~~Skill-requested independent verification~~ | **Implemented in v1.2.** `InvestigationLoop._corroboration_required` reads `verification.independent_for` and `allow_second_provider_by_default` and passes `trust_diversity_required` to the gate, where a second provider exists for the capability. `entry_point` asks and the run records the expansion. |
 | Memory persistence as a **cap** check | `memory_persistence` measures whether every promoted entry names its source run. It does not measure that `MEMORY.md` ended under its byte cap, because the active file lives in the workspace rather than in the run directory. The cap itself is still enforced and tested by `MemoryManager`. |

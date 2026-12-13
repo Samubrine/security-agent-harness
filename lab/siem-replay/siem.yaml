@@ -1,0 +1,49 @@
+# Layer 1 collector config for the lab smoke SIEM replay (#19). Used by check.py only.
+#
+# The same sources as harness/config/siem.example.yaml, minus the docker_ps / listen_ports
+# snapshotters (a CI runner's containers and ports are not the lab's) and with ingest disabled:
+# this checks that the collector decodes the lab's real logs and raises the alerts the frozen
+# fixtures raise, not that Laravel accepts them.
+#
+# Relative paths resolve against this file's directory, so ../../runs is the repo-root runs/.
+
+siem_source: aegis-siem
+sensor: lab-smoke-collector
+db_path: ../../runs/siem-replay/events.sqlite
+
+target_ips:
+  lab-web-01: 10.77.0.11
+  lab-web-02: 10.77.0.12
+  dvwa: 10.77.0.13
+  juice-shop: 10.77.0.14
+
+sources:
+  - id: lab-web-01-auth
+    type: docker_logs
+    container: lab-web-01-sshd
+    format: auth
+    host_alias: lab-web-01
+    log_alias: lab-logs
+    log_file: auth.log
+    poll_seconds: 1
+
+  - id: lab-web-02-nginx
+    type: file
+    path: ../../runs/lab-logs/lab-web-02/access.log
+    format: access
+    host_alias: lab-web-02
+    log_alias: lab-logs
+    log_file: nginx_access.log
+
+  - id: dvwa
+    type: docker_logs
+    container: dvwa
+    format: access
+    host_alias: dvwa
+    poll_seconds: 1
+
+  - id: juice-shop
+    type: file
+    path: ../../runs/lab-logs/juice-shop/access.log.*
+    format: access
+    host_alias: juice-shop
