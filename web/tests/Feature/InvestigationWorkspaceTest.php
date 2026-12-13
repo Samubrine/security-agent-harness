@@ -24,7 +24,7 @@ class InvestigationWorkspaceTest extends TestCase
         $this->actingAs(User::factory()->create())
             ->get(route('investigations.index'))
             ->assertOk()
-            ->assertSee('Security investigation overview')
+            ->assertSee('Ringkasan investigasi')
             ->assertSee('lab-web-01')
             ->assertSee('lab-logs')
             ->assertSee(route('investigations.runs'), false);

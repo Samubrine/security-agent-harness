@@ -28,6 +28,8 @@ class SecurityAlert extends Model
         'log_file',
         'pipeline_status',
         'disposition',
+        'owner_resolution',
+        'owner_resolved_at',
         'run_id',
         'detected_at',
         'processed_at',
@@ -45,11 +47,18 @@ class SecurityAlert extends Model
         return [
             'detected_at' => 'datetime',
             'processed_at' => 'datetime',
+            'owner_resolved_at' => 'datetime',
             'inbound_payload' => 'array',
             'result_payload' => 'array',
             'action_receipts' => 'array',
         ];
     }
+
+    /** Owner decisions that close an alert. */
+    public const RESOLUTIONS = ['resolved', 'not_a_threat'];
+
+    /** The owner overrules the AI's "Disaring AI": the alert goes back to Belum ditangani. */
+    public const MARKED_THREAT = 'marked_threat';
 
     /**
      * @return BelongsTo<User, SecurityAlert>

@@ -250,10 +250,10 @@ class AgenticGapsTest extends TestCase
 
         $this->actingAs($user)->get(route('chat.show', $session->id))
             ->assertOk()
-            ->assertSee('2 of 3 checkable facts match the evidence')
+            ->assertSee('2 dari 3 fakta yang bisa dicek cocok dengan bukti')
             ->assertSee('CVE-2099-0001')
-            ->assertSee('Approval needed')
-            ->assertSee('Approve and run again')
+            ->assertSee('Perlu izinmu')
+            ->assertSee('Izinkan dan jalankan lagi')
             ->assertSee('the asset inventory (MCP server)');
     }
 }

@@ -308,13 +308,24 @@ final class Ed25519ScopeSigner
 
     private function normalizePath(string $path): string
     {
-        $resolved = realpath($path);
-        if ($resolved === false) {
-            $dir = realpath(dirname($path)) ?: dirname($path);
-            $resolved = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.basename($path);
+        // Resolve the nearest existing ancestor and re-append the missing tail, so a path under a
+        // directory that does not exist yet is spelled the same way as its existing root
+        // (Windows 8.3 short names, symlinks).
+        $path = str_replace('\\', '/', $path);
+        $tail = [];
+        $current = $path;
+        while (($resolved = realpath($current)) === false) {
+            $parent = dirname($current);
+            if ($parent === $current) {
+                return $path;
+            }
+            array_unshift($tail, basename($current));
+            $current = $parent;
         }
 
-        return str_replace('\\', '/', $resolved);
+        $resolved = rtrim(str_replace('\\', '/', $resolved), '/');
+
+        return $tail === [] ? $resolved : $resolved.'/'.implode('/', $tail);
     }
 
     private function rawPublicKeyBase64FromPrivate(string $privateKeyPath): string

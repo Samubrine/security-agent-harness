@@ -1,26 +1,37 @@
 <?php
 
+use App\Http\Controllers\AlertController;
 use App\Http\Controllers\ChatSessionController;
+use App\Http\Controllers\DashboardController;
 use App\Http\Controllers\InvestigationController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\ServerController;
 use Illuminate\Support\Facades\Route;
 
-// Public landing page; signed-in users get a button into the agent instead of login/sign-up.
+// Public landing page.
 Route::view('/', 'landing')->name('home');
 
-Route::get('/dashboard', function () {
-    return redirect()->route('chat.index');
-})->middleware(['auth', 'verified'])->name('dashboard');
-
-// Agentic AI Chat & Relational Management
 Route::middleware(['auth', 'verified'])->group(function () {
+    // Beranda: where every login lands.
+    Route::get('/dashboard', DashboardController::class)->name('dashboard');
+
+    // Daftar alert and Detail kejadian (#12), scoped to the signed-in owner.
+    Route::get('/alerts', [AlertController::class, 'index'])->name('alerts.index');
+    Route::get('/alerts/{alert}', [AlertController::class, 'show'])->whereNumber('alert')->name('alerts.show');
+    Route::post('/alerts/{alert}/resolution', [AlertController::class, 'resolve'])->whereNumber('alert')->name('alerts.resolve');
+
+    // Asisten AI: the agent chat.
     Route::get('/chat', [ChatSessionController::class, 'index'])->name('chat.index');
     Route::post('/chat', [ChatSessionController::class, 'store'])->name('chat.store');
     Route::get('/chat/{id}', [ChatSessionController::class, 'show'])->name('chat.show');
     Route::post('/chat/{id}/message', [ChatSessionController::class, 'sendMessage'])->name('chat.message');
     Route::post('/chat/{id}/messages/{message}/resolve', [ChatSessionController::class, 'resolveAction'])->name('chat.resolve');
 
-    // Investigation workspace (the harness dashboard) and its JSON records
+    // Investigasi: the harness workspace and its JSON records.
+    Route::get('/servers', [ServerController::class, 'index'])->name('servers.index');
+    Route::post('/servers', [ServerController::class, 'store'])->middleware('throttle:10,1')->name('servers.store');
+    Route::get('/servers/{server}/log', [ServerController::class, 'connect'])->whereNumber('server')->name('servers.connect');
+    Route::post('/servers/{server}/challenge', [ServerController::class, 'challenge'])->whereNumber('server')->middleware('throttle:10,1')->name('servers.challenge');
     Route::get('/investigations', [InvestigationController::class, 'index'])->name('investigations.index');
     Route::post('/investigations', [InvestigationController::class, 'store'])->name('investigations.store');
     Route::get('/investigations/runs', [InvestigationController::class, 'runs'])->name('investigations.runs');

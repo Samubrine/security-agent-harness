@@ -1,12 +1,16 @@
 import Alpine from 'alpinejs';
 import agentChat from './agent-chat';
+import logConnect from './log-connect';
+import verifyServer from './verify-server';
 
 window.Alpine = Alpine;
 Alpine.data('agentChat', agentChat);
+Alpine.data('logConnect', logConnect);
+Alpine.data('verifyServer', verifyServer);
 // Chat list beside the chat: remembered open/closed on wide screens; on phones it starts closed
-// and slides in over the chat. The head script applies the same choice before first paint
-// (html.chat-list-closed), and transitions only switch on once Alpine has taken over (is-ready),
-// so a page load never animates.
+// and slides in over the chat. The layout's head script applies the same choice before first
+// paint (html.chat-list-closed), and transitions only switch on once Alpine has taken over
+// (is-ready), so a page load never animates.
 Alpine.data('chatShell', () => ({
     open: false,
     ready: false,
@@ -97,14 +101,14 @@ document.addEventListener('click', (e) => {
 });
 document.querySelectorAll('.toast[data-autodismiss]').forEach((t) => setTimeout(() => dismiss(t), Number(t.dataset.autodismiss)));
 
-/* Shared helpers for other scripts (workspace.js, agent chat). */
+/* Shared helpers for page scripts. */
 window.aegis = {
     toast,
     announce,
     agent(state) {
         document.documentElement.dataset.agent = state;
         const label = document.getElementById('agent-status');
-        if (label) label.textContent = state === 'busy' ? 'Agent working' : 'Agent idle';
+        if (label) label.textContent = state === 'busy' ? 'Asisten bekerja' : 'Asisten siap';
     },
     pending(button, on, text) {
         if (!button) return;
@@ -229,6 +233,39 @@ document.querySelectorAll('input[type=password][data-reveal-toggle]').forEach((i
     wrap.append(b);
 });
 
+/* ------------------------------------------------------------- count up */
+// Whole numbers marked data-count roll up from 0 once their card has risen in (the card's
+// place in the entrance sequence comes from the CSS --base delay). The final number is in the
+// HTML, so without JS, or with reduced motion, nothing changes.
+if (!reduced) {
+    const format = new Intl.NumberFormat('id-ID');
+    const ms = (v) => (v.trim().endsWith('ms') ? parseFloat(v) : parseFloat(v) * 1000) || 0;
+    document.querySelectorAll('[data-count]').forEach((el) => {
+        const target = Number(el.dataset.count);
+        if (!Number.isFinite(target) || target <= 0) return;
+        el.textContent = '0';
+        const style = getComputedStyle(el);
+        const step = ms(style.getPropertyValue('--step')) || 70;
+        const order = (parseFloat(style.getPropertyValue('--d')) || 0) + (parseFloat(style.getPropertyValue('--k')) || 0);
+        const wait = order * step + 200;
+        const duration = 900;
+        setTimeout(() => {
+            // Progress is read from performance.now() (a frame's own timestamp can be earlier,
+            // which once gave "-46"), and a final timer sets the exact number in case frames
+            // stop, e.g. in a background tab.
+            const start = performance.now();
+            const done = () => { el.textContent = format.format(target); };
+            const tick = () => {
+                const t = Math.min(1, Math.max(0, (performance.now() - start) / duration));
+                el.textContent = format.format(Math.round(target * (1 - (1 - t) ** 3)));
+                if (t < 1) requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+            setTimeout(done, duration + 50);
+        }, wait);
+    });
+}
+
 /* ---------------------------------------------------------- scroll reveal */
 // A few below-the-fold groups fade in once as they enter the viewport. Without JS or
 // IntersectionObserver the groups simply stay visible.
@@ -241,6 +278,19 @@ if ('IntersectionObserver' in window && !reduced && reveals.length) {
 } else {
     reveals.forEach((el) => el.classList.add('is-in'));
 }
+
+/* ------------------------------------------------------------- dialogs */
+// Inline handlers are blocked by the Content-Security-Policy, so dialogs are wired here:
+// data-dialog-open="id" opens one, data-dialog-close closes its own, data-backdrop-close closes
+// on a click outside the box, and dialog[data-open] opens on load (e.g. after a failed submit).
+document.addEventListener('click', (e) => {
+    const opener = e.target.closest('[data-dialog-open]');
+    if (opener) { document.getElementById(opener.dataset.dialogOpen)?.showModal(); return; }
+    const closer = e.target.closest('[data-dialog-close]');
+    if (closer) { closer.closest('dialog')?.close(); return; }
+    if (e.target.matches('dialog[data-backdrop-close]')) e.target.close();
+});
+document.querySelectorAll('dialog[data-open]').forEach((d) => d.showModal());
 
 /* Anchor buttons that should also move keyboard focus to a field (e.g. "Start a conversation"). */
 document.addEventListener('click', (e) => {

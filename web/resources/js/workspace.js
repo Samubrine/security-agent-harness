@@ -10,21 +10,23 @@ let data, view = ['overview','findings','evidence','trace','activity','report'].
 let wantedRun = params.get('run');
 let lastTrigger = null;
 let traceCursor = 0, traceTimer = null, traceSpeed = 1;
+const sevLabel = level => ({critical:'kritis',high:'tinggi',medium:'sedang',low:'rendah',info:'info'})[level] ?? level;
+const runStatus = status => ({completed:'Selesai',complete:'Selesai',succeeded:'Selesai',success:'Selesai',ok:'Selesai',failed:'Gagal',error:'Gagal',running:'Berjalan'})[String(status||'').toLowerCase()] ?? (status || 'Tidak diketahui');
 const nice = value => String(value ?? '').replaceAll('_',' ').replaceAll('.', ' · ');
-const date = value => value ? new Date(value).toLocaleString([], {dateStyle:'medium',timeStyle:'short'}) : 'Not recorded';
-const icon = name => `<svg class="icon" aria-hidden="true"><use href="#${name}"/></svg>`;
+const date = value => value ? new Date(value).toLocaleString('id-ID', {dateStyle:'medium',timeStyle:'short'}) : 'Tidak tercatat';
+const icon = name => `<svg class="ico" aria-hidden="true"><use href="#${name}"/></svg>`;
 const empty = (text, title = '', action = '') => `<div class="empty">${title ? `<span class="empty-icon">${icon('i-shield')}</span><strong>${escape(title)}</strong>` : ''}<p>${escape(text)}</p>${action}</div>`;
 const skeleton = () => `<div class="sk-stats" aria-hidden="true">${'<div><span class="skeleton" style="width:56px;height:34px"></span><span class="skeleton" style="width:96px;height:12px"></span></div>'.repeat(4)}</div><div class="sk-rows" aria-hidden="true">${'<span class="skeleton" style="height:56px"></span>'.repeat(4)}</div>`;
 const setBusy = on => { $('#content').setAttribute('aria-busy', on ? 'true' : 'false'); };
 function showError(text, retry) {
   const box = $('#message');
-  box.className = 'err';
-  box.innerHTML = `<span>${escape(text)}</span><button class="button small" type="button" id="retry">Try again</button>`;
+  box.className = 'flash is-error';
+  box.innerHTML = `<span>${escape(text)}</span><button class="btn btn-sm" type="button" id="retry">Coba lagi</button>`;
   $('#retry').addEventListener('click', retry);
   window.aegis?.announce(text);
 }
 function clearMessage() { const box = $('#message'); box.className = ''; box.textContent = ''; }
-const panel = (title, subtitle, body, action='') => `<section class="panel"><div class="panel-header"><div><h2>${escape(title)}</h2>${subtitle ? `<p>${escape(subtitle)}</p>` : ''}</div>${action}</div>${body}</section>`;
+const panel = (title, subtitle, body, action='') => `<section class="panel"><div class="panel-head"><div><h2>${escape(title)}</h2>${subtitle ? `<p class="panel-sub">${escape(subtitle)}</p>` : ''}</div>${action}</div>${body}</section>`;
 // Render the report's Markdown vocabulary; raw HTML stays escaped.
 function markdownInline(source) {
   const tokens = [];
@@ -98,14 +100,14 @@ function renderMarkdown(source) {
 }
 async function request(url) {
   const response = await fetch(url);
-  if (!response.ok) throw new Error('Could not load the investigation records. Check that the server is running, then try again.');
+  if (!response.ok) throw new Error('Catatan investigasi tidak bisa dimuat. Pastikan server berjalan, lalu coba lagi.');
   return response.json();
 }
 async function loadRuns(event) {
   const manual = event instanceof Event;
   pauseTrace();
   $('#refresh').disabled = true;
-  window.aegis?.pending($('#refresh'), true, 'Refreshing records');
+  window.aegis?.pending($('#refresh'), true, 'Memuat ulang');
   clearMessage();
   if (!data) { $('#content').innerHTML = skeleton(); setBusy(true); }
   let ok = false;
@@ -118,8 +120,8 @@ async function loadRuns(event) {
     wantedRun = null;
     if (!runs.length) {
       data = null;
-      $('#run-status').textContent = 'No records';
-      $('#content').innerHTML = panel('Your workspace is ready', '', empty('Run a first investigation, or ask the agent in Conversations. Its findings appear here.', 'No investigations yet', '<a class="button primary" href="?new=1#new-run">Run an investigation</a>'));
+      $('#run-status').textContent = 'Belum ada';
+      $('#content').innerHTML = panel('Siap dipakai', '', empty('Jalankan investigasi pertama, atau tanya Asisten AI. Temuannya muncul di sini.', 'Belum ada investigasi', '<a class="btn btn-primary" href="?new=1#new-run">Jalankan investigasi</a>'));
       setBusy(false);
       ok = true;
       return;
@@ -130,7 +132,7 @@ async function loadRuns(event) {
   finally {
     window.aegis?.pending($('#refresh'), false);
     $('#refresh').disabled = false;
-    if (ok && manual) window.aegis?.toast('Records refreshed.');
+    if (ok && manual) window.aegis?.toast('Catatan diperbarui.');
   }
 }
 async function loadRun() {
@@ -146,21 +148,21 @@ async function loadRun() {
     if (current !== loadId) return;
     data = result;
     traceCursor = view === 'trace' ? 0 : data.events.length;
-    $('#run-status').textContent = data.run.status || 'Unknown';
-    $('#run-status').className = 'badge ' + (/complet|ok|success/i.test(data.run.status || '') ? 'ok' : /fail|error/i.test(data.run.status || '') ? 'bad' : '');
+    $('#run-status').textContent = runStatus(data.run.status);
+    $('#run-status').className = 'badge ' + (/complet|ok|success/i.test(data.run.status || '') ? 'b-ok' : /fail|error/i.test(data.run.status || '') ? 'b-high' : 'b-low');
     setBusy(false);
     render();
   } catch (error) { if (current === loadId) { setBusy(false); $('#content').replaceChildren(); showError(error.message, loadRun); } }
 }
 function findingRows(findings) {
-  if (!findings.length) return empty('Nothing matches. Clear the search or choose another severity.', 'No findings here');
-  return `<div class="rows">${findings.map(f => { const sev = levels.includes(f.severity)?f.severity:'info'; return `<button type="button" class="finding-row" data-finding="${escape(f.id)}"><span class="severity-dot ${sev}" aria-hidden="true"></span><span class="severity ${sev}">${escape(f.severity)}</span><span class="finding-info"><strong>${escape(f.title)}</strong><small>${escape(f.id)} · ${(f.claims||[]).length} claims</small></span><span class="chip-status ${f.status==='confirmed'?'':'muted'}">${f.status==='confirmed'?'Confirmed':f.status==='possible'?'Possible · needs checking':escape(f.status)}</span><span class="arrow" aria-hidden="true">→</span></button>`; }).join('')}</div>`;
+  if (!findings.length) return empty('Tidak ada yang cocok. Kosongkan pencarian atau pilih tingkat lain.', 'Tidak ada temuan');
+  return `<div class="ws-rows">${findings.map(f => { const sev = levels.includes(f.severity)?f.severity:'info'; return `<button type="button" class="finding-row" data-finding="${escape(f.id)}"><span class="severity-dot ${sev}" aria-hidden="true"></span><span class="severity ${sev}">${escape(sevLabel(f.severity))}</span><span class="finding-info"><strong>${escape(f.title)}</strong><small>${escape(f.id)} · ${(f.claims||[]).length} klaim</small></span><span class="chip-status ${f.status==='confirmed'?'':'muted'}">${f.status==='confirmed'?'Terbukti':f.status==='possible'?'Dugaan · perlu dicek':escape(f.status)}</span><span class="arrow" aria-hidden="true">→</span></button>`; }).join('')}</div>`;
 }
 function sortedFindings() {
   return [...data.findings].sort((a,b) => (levels.indexOf(a.severity)+1||99)-(levels.indexOf(b.severity)+1||99));
 }
 function activities(events) {
-  return events.map(e => `<div class="activity-row"><time>${escape(new Date(e.at).toLocaleTimeString())}</time><div><strong>${escape(nice(e.type).toLowerCase())}</strong><small>Event ${escape(e.seq)}${e.data?.provider ? ' · '+escape(e.data.provider) : ''}</small></div></div>`).join('') || empty('No activity recorded.');
+  return events.map(e => `<div class="activity-row"><time>${escape(new Date(e.at).toLocaleTimeString('id-ID'))}</time><div><strong>${escape(nice(e.type).toLowerCase())}</strong><small>Event ${escape(e.seq)}${e.data?.provider ? ' · '+escape(e.data.provider) : ''}</small></div></div>`).join('') || empty('Belum ada aktivitas tercatat.');
 }
 function syncUrl() {
   const url = new URL(location.href);
@@ -171,7 +173,7 @@ function syncUrl() {
 function render() {
   if (!data) return;
   syncUrl();
-  const titles = {overview:'Security investigation overview',findings:'Investigation findings',evidence:'Evidence records',trace:'Investigation trace',activity:'Activity log',report:'Investigation report'};
+  const titles = {overview:'Ringkasan investigasi',findings:'Temuan investigasi',evidence:'Catatan bukti',trace:'Jejak investigasi',activity:'Log aktivitas',report:'Laporan investigasi'};
   $('#page-title').textContent = titles[view];
   document.querySelectorAll('.nav[data-view]').forEach(button => { const on = button.dataset.view===view; button.classList.toggle('active',on); if (on) button.setAttribute('aria-current','page'); else button.removeAttribute('aria-current'); });
   const content = $('#content'); content.classList.remove('swap'); void content.offsetWidth; content.classList.add('swap');
@@ -179,37 +181,37 @@ function render() {
   if (view === 'overview') { renderOverview(counts); return; }
   if (view === 'trace') { renderTrace(); return; }
   if (view === 'findings') {
-    $('#content').innerHTML = panel('Investigation findings',`${data.findings.length} findings · filter to focus your review.`,`<div class="filterbar"><input id="search" type="search" placeholder="Search findings…" aria-label="Search findings"><select id="severity" aria-label="Filter severity"><option value="">All severities</option>${levels.map(l=>`<option>${l}</option>`).join('')}</select></div><div id="finding-results"></div>`);
+    $('#content').innerHTML = panel('Temuan investigasi',`${data.findings.length} temuan · saring supaya fokus.`,`<div class="filterbar"><input id="search" type="search" placeholder="Cari temuan…" aria-label="Cari temuan"><select id="severity" aria-label="Saring tingkat"><option value="">Semua tingkat</option>${levels.map(l=>`<option value="${l}">${sevLabel(l)}</option>`).join('')}</select></div><div id="finding-results"></div>`);
     const filter = () => {const query = $('#search').value.toLowerCase();$('#finding-results').innerHTML = findingRows(sortedFindings().filter(f=>(!$('#severity').value || f.severity===$('#severity').value) && JSON.stringify(f).toLowerCase().includes(query)));};
     $('#search').addEventListener('input',filter);$('#severity').addEventListener('change',filter);filter();
   } else if (view === 'evidence') {
-    $('#content').innerHTML = panel('Evidence records',`${data.observations.length} observations · expand to inspect the recorded values and provenance.`,(data.observations.length ? `<div class="records">${data.observations.map(o=>`<details class="record"><summary>${escape(nice(o.kind))} · ${escape(o.provider)}<br><span class="small-label">${escape(o.id)}</span></summary><pre>${escape(JSON.stringify(o,null,2))}</pre></details>`).join('')}</div>` : empty('This run recorded no evidence.', 'No evidence')));
+    $('#content').innerHTML = panel('Catatan bukti',`${data.observations.length} observasi · buka untuk melihat nilai yang tercatat dan asal-usulnya.`,(data.observations.length ? `<div class="records">${data.observations.map(o=>`<details class="record"><summary>${escape(nice(o.kind))} · ${escape(o.provider)}<br><span class="small-label">${escape(o.id)}</span></summary><pre>${escape(JSON.stringify(o,null,2))}</pre></details>`).join('')}</div>` : empty('Investigasi ini tidak mencatat bukti.', 'Tidak ada bukti')));
   } else if (view === 'activity') {
-    $('#content').innerHTML = panel('Activity log',`${data.events.length} recorded events · newest first.`,activities([...data.events].reverse()));
+    $('#content').innerHTML = panel('Log aktivitas',`${data.events.length} event tercatat · yang terbaru di atas.`,activities([...data.events].reverse()));
   } else {
-    $('#content').innerHTML = panel('Investigation report','Rendered investigation report.',`<article class="report rendered-report">${renderMarkdown(data.report)}</article>`,'<button class="button" id="download" type="button">Download report</button>');
-    $('#download').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([data.report],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='investigation-report.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);window.aegis?.toast('Report downloaded as investigation-report.md.');});
+    $('#content').innerHTML = panel('Laporan investigasi','Laporan dari investigasi ini, apa adanya dari harness.',`<article class="report rendered-report">${renderMarkdown(data.report)}</article>`,'<button class="btn" id="download" type="button">Unduh laporan</button>');
+    $('#download').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([data.report],{type:'text/markdown'}));const a=document.createElement('a');a.href=url;a.download='investigation-report.md';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);window.aegis?.toast('Laporan diunduh sebagai investigation-report.md.');});
   }
 }
 function milestoneMarkup() {
-  const stages = [['Run started','RUN_STARTED'],['Authority verified','AUTHORITY_VERIFIED'],['Evidence collection started','PROVIDER_STARTED'],['Findings recorded','FINDING_ADDED'],['Run ended','RUN_ENDED']];
+  const stages = [['Investigasi dimulai','RUN_STARTED'],['Izin diverifikasi','AUTHORITY_VERIFIED'],['Pengumpulan bukti dimulai','PROVIDER_STARTED'],['Temuan dicatat','FINDING_ADDED'],['Investigasi selesai','RUN_ENDED']];
   const start = data.events.find(e => e.type === 'RUN_STARTED');
   return `<ol class="milestones">${stages.map(([label,type]) => {
     const event = data.events.find(e => e.type === type);
     const elapsed = event && start ? (new Date(event.at)-new Date(start.at))/1000 : null;
-    return `<li class="milestone ${event?'':'missing'}"><div><strong>${label}</strong><time>${event ? `${escape(date(event.at))} · ${escape(new Date(event.at).toLocaleTimeString([], {hour12:false}))}${elapsed !== null ? ` · +${elapsed.toFixed(3)}s` : ''}` : 'Not recorded'}</time></div></li>`;
+    return `<li class="milestone ${event?'':'missing'}"><div><strong>${label}</strong><time>${event ? `${escape(date(event.at))} · ${escape(new Date(event.at).toLocaleTimeString('id-ID', {hour12:false}))}${elapsed !== null ? ` · +${elapsed.toFixed(3)}s` : ''}` : 'Tidak tercatat'}</time></div></li>`;
   }).join('')}</ol>`;
 }
 function renderOverview(counts) {
   const confirmed = data.findings.filter(f => f.status === 'confirmed').length;
   const possible = data.findings.filter(f => f.status === 'possible').length;
   const other = data.findings.length-confirmed-possible;
-  const stats = [['Total findings',data.findings.length,`${counts.critical} critical · ${counts.high} high`],['Confirmed / possible',`${confirmed} / ${possible}`,other ? `${other} with other statuses` : 'Finding confidence status'],['Evidence records',data.observations.length,'Recorded observations'],['Provider calls',data.run.summary?.provider_calls ?? '—',`${data.gaps.length} coverage gaps`]];
+  const stats = [['Total temuan',data.findings.length,`${counts.critical} kritis · ${counts.high} tinggi`],['Terbukti / dugaan',`${confirmed} / ${possible}`,other ? `${other} status lain` : 'Tingkat keyakinan temuan'],['Catatan bukti',data.observations.length,'Observasi yang tercatat'],['Panggilan alat',data.run.summary?.provider_calls ?? '—',`${data.gaps.length} celah bukti`]];
   const targets = [...new Set(data.events.flatMap(e => e.type === 'CONTEXT_RESOLVED' ? (e.data?.grants || []).map(g=>g.alias).filter(Boolean) : []))];
-  const context = [['Target',targets.join(', ') || 'Not recorded'],['Scope',data.run.scope_id || 'Not recorded'],['Skill',nice(data.run.skill)],['Model',data.run.model?.model_id || 'Unknown'],['Authority',data.run.authority || 'Unknown'],['Started',date(data.run.summary?.started_at || data.run.created_at)],['Ended',date(data.run.summary?.ended_at)],['Status',data.run.status || 'Unknown']];
+  const context = [['Target',targets.join(', ') || 'Tidak tercatat'],['Scope',data.run.scope_id || 'Tidak tercatat'],['Jenis pemeriksaan',nice(data.run.skill)],['Model',data.run.model?.model_id || 'Tidak diketahui'],['Otoritas',data.run.authority || 'Tidak diketahui'],['Mulai',date(data.run.summary?.started_at || data.run.created_at)],['Selesai',date(data.run.summary?.ended_at)],['Status',runStatus(data.run.status)]];
   const max = Math.max(1,...Object.values(counts));
-  const chart = `<div class="distribution" role="img" aria-label="Findings by severity: ${escape(levels.map(l=>`${l} ${counts[l]}`).join(', '))}">${levels.map((l,i)=>`<div class="chart-row ${l}"><span>${l}</span><span class="bar-track"><i class="bar-fill" style="width:${counts[l]/max*100}%;--i:${i}"></i></span><b>${counts[l]}</b></div>`).join('')}</div>`;
-  $('#content').innerHTML = `<div class="stats">${stats.map(([label,value,foot],i)=>`<section class="stat"><div class="stat-number${i===0&&counts.critical>0?' critical-text':''}">${value}</div><div class="stat-label">${label}</div><div class="stat-foot">${foot}</div></section>`).join('')}</div><div class="grid"><div>${panel('Investigation objective','',`<p class="objective">${escape(data.run.objective || 'Not recorded')}</p>`, '<button type="button" class="text-button" data-go="report">Read report</button>')}${panel('Findings to review','Ordered by severity. Possible findings require further validation.',findingRows(sortedFindings()),'<button type="button" class="text-button" data-go="findings">All findings</button>')}${panel('Investigation milestones','First recorded occurrence of each stage; elapsed time from run start.',milestoneMarkup(),'<button type="button" class="text-button" data-go="trace">Explore trace</button>')}</div><div>${panel('Findings by severity','Counts for this investigation.',chart)}${panel('Run context','',`<div class="scope">${context.map(([label,value])=>`<div>${label}<b>${escape(value)}</b></div>`).join('')}</div>`)}</div></div>`;
+  const chart = `<div class="distribution" role="img" aria-label="Temuan per tingkat: ${escape(levels.map(l=>`${sevLabel(l)} ${counts[l]}`).join(', '))}">${levels.map((l,i)=>`<div class="chart-row ${l}"><span>${sevLabel(l)}</span><span class="bar-track"><i class="bar-fill" style="width:${counts[l]/max*100}%;--i:${i}"></i></span><b>${counts[l]}</b></div>`).join('')}</div>`;
+  $('#content').innerHTML = `<div class="stats">${stats.map(([label,value,foot],i)=>`<section class="stat"><div class="stat-number${i===0&&counts.critical>0?' critical-text':''}">${value}</div><div class="stat-label">${label}</div><div class="stat-foot">${foot}</div></section>`).join('')}</div><div class="grid"><div>${panel('Tujuan investigasi','',`<p class="objective">${escape(data.run.objective || 'Tidak tercatat')}</p>`, '<button type="button" class="text-button" data-go="report">Baca laporan</button>')}${panel('Temuan untuk ditinjau','Diurutkan dari yang paling parah. Temuan dugaan masih perlu dicek.',findingRows(sortedFindings()),'<button type="button" class="text-button" data-go="findings">Semua temuan</button>')}${panel('Tahapan investigasi','Kapan tiap tahap pertama kali tercatat, dan berapa lama sejak investigasi dimulai.',milestoneMarkup(),'<button type="button" class="text-button" data-go="trace">Lihat jejak</button>')}</div><div>${panel('Temuan per tingkat','Jumlah untuk investigasi ini.',chart)}${panel('Konteks investigasi','',`<div class="scope">${context.map(([label,value])=>`<div>${label}<b>${escape(value)}</b></div>`).join('')}</div>`)}</div></div>`;
 }
 function pauseTrace() {
   if (traceTimer !== null) clearTimeout(traceTimer);
@@ -220,13 +222,13 @@ function traceRows() {
     const details = e.data || {};
     const explanation = details.reason ?? details.reasons ?? details.evidence_needed ?? details.stop_reason;
     return `<details class="record"><summary><span class="trace-type">${escape(nice(e.type))}</span> <span class="small-label">#${escape(e.seq)}</span><br><time>${escape(e.at)}</time>${details.provider ? `<span class="badge">${escape(details.provider)}</span>` : ''}</summary>${explanation ? `<p class="trace-reason">${escape(typeof explanation === 'string' ? explanation : JSON.stringify(explanation))}</p>` : ''}<pre>${escape(JSON.stringify(e,null,2))}</pre></details>`;
-  }).join('') || empty('Playback is at the beginning. Press Play or Next event.');
+  }).join('') || empty('Pemutaran ada di awal. Tekan Putar atau Event berikutnya.');
 }
 function updateTrace() {
   $('#trace-events').innerHTML = traceRows();
   $('#trace-progress').value = traceCursor;
-  $('#trace-count').textContent = `${traceCursor} / ${data.events.length} events · ${traceCursor === data.events.length ? 'End of recording' : 'Recorded playback'} · newest revealed event first`;
-  $('#trace-play').textContent = traceTimer !== null ? 'Pause' : 'Play';
+  $('#trace-count').textContent = `${traceCursor} / ${data.events.length} event · ${traceCursor === data.events.length ? 'Akhir rekaman' : 'Memutar rekaman'} · event terbaru di atas`;
+  $('#trace-play').textContent = traceTimer !== null ? 'Jeda' : 'Putar';
   $('#trace-next').disabled = traceCursor >= data.events.length;
   $('#trace-play').disabled = !data.events.length;
 }
@@ -239,7 +241,7 @@ function scheduleTrace() {
   traceTimer = setTimeout(() => { traceTimer = null; traceCursor++; scheduleTrace(); updateTrace(); },delay);
 }
 function renderTrace() {
-  $('#content').innerHTML = panel('Recorded playback', 'Replay saved events for review. This does not execute tools or run a new investigation.',`<div class="playback-controls"><button type="button" class="button" id="trace-play">Play</button><button type="button" class="button" id="trace-next">Next event</button><button type="button" class="button" id="trace-reset">Reset</button><label for="trace-speed">Speed</label><select id="trace-speed"><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select><input id="trace-progress" type="range" min="0" max="${data.events.length}" value="${traceCursor}" aria-label="Revealed event count"></div><div id="trace-count" class="trace-state" role="status" aria-live="polite"></div><p class="trace-note">Original timestamps are preserved. Playback spacing is adjusted to 0.35–3 seconds per event at 1× for readability; it is not execution timing. Expand an event to inspect recorded decisions and references.</p><div id="trace-events" class="trace-list"></div>`);
+  $('#content').innerHTML = panel('Putar ulang rekaman', 'Memutar ulang event yang tersimpan untuk ditinjau. Ini tidak menjalankan alat atau investigasi baru.',`<div class="playback-controls"><button type="button" class="btn" id="trace-play">Putar</button><button type="button" class="btn" id="trace-next">Event berikutnya</button><button type="button" class="btn" id="trace-reset">Ulang</button><label for="trace-speed">Kecepatan</label><select id="trace-speed"><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select><input id="trace-progress" type="range" min="0" max="${data.events.length}" value="${traceCursor}" aria-label="Jumlah event yang tampil"></div><div id="trace-count" class="trace-state" role="status" aria-live="polite"></div><p class="trace-note">Waktu aslinya tetap tercatat. Jeda pemutaran diatur 0,35–3 detik per event pada 1× supaya mudah dibaca, jadi bukan waktu eksekusi sebenarnya. Buka satu event untuk melihat keputusan dan rujukan yang tercatat.</p><div id="trace-events" class="trace-list"></div>`);
   $('#trace-speed').value = String(traceSpeed);
   $('#trace-play').addEventListener('click', () => {
     if (traceTimer !== null) pauseTrace();
@@ -260,7 +262,7 @@ document.addEventListener('click', event => {
   if (!finding) return;
   const ids=new Set((finding.claims||[]).flatMap(c=>c.supports||[]));
   const evidence=data.observations.filter(o=>ids.has(o.id));
-  $('#detail-content').innerHTML=`<h2 class="detail-title">${escape(finding.title)}</h2><p><span class="severity ${levels.includes(finding.severity)?finding.severity:'info'}">● ${escape(finding.severity)}</span> &nbsp; <span class="badge ${finding.status==='confirmed'?'ok':''}">${escape(finding.status)}</span></p>${(finding.claims||[]).map(c=>`<div class="claim">${escape(c.statement)}<small>Confidence: ${escape(c.confidence)} · ${escape(c.confidence_basis)}</small></div>`).join('')}<h3>Supporting observations</h3>${evidence.map(o=>`<details class="record"><summary>${escape(o.id)} · ${escape(nice(o.kind))}</summary><pre>${escape(JSON.stringify(o,null,2))}</pre></details>`).join('') || '<p>No linked observations recorded.</p>'}`;
+  $('#detail-content').innerHTML=`<h2 class="detail-title">${escape(finding.title)}</h2><p><span class="severity ${levels.includes(finding.severity)?finding.severity:'info'}">● ${escape(sevLabel(finding.severity))}</span> &nbsp; <span class="badge ${finding.status==='confirmed'?'b-ok':'b-low'}">${finding.status==='confirmed'?'Terbukti':finding.status==='possible'?'Dugaan':escape(finding.status)}</span></p>${(finding.claims||[]).map(c=>`<div class="claim">${escape(c.statement)}<small>Keyakinan: ${escape(c.confidence)} · ${escape(c.confidence_basis)}</small></div>`).join('')}<h3>Observasi pendukung</h3>${evidence.map(o=>`<details class="record"><summary>${escape(o.id)} · ${escape(nice(o.kind))}</summary><pre>${escape(JSON.stringify(o,null,2))}</pre></details>`).join('') || '<p>Tidak ada observasi yang terhubung.</p>'}`;
   lastTrigger = target;
   $('#detail').showModal();
 });

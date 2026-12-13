@@ -27,9 +27,12 @@ class SecurityHeaders
         $response->headers->set('Referrer-Policy', 'strict-origin-when-cross-origin', true);
         // Per-request nonce permits the inline theme-init script without 'unsafe-inline';
         // 'unsafe-eval' is scoped strictly for Alpine.js x-data expression evaluation.
+        // While `npm run dev` is running (public/hot exists, never in a build), the Vite dev
+        // server's origin is allowed too, or its stylesheet, modules and HMR socket are blocked.
+        [$dev, $devSocket] = $this->viteDevOrigins();
         $response->headers->set(
             'Content-Security-Policy',
-            "default-src 'self'; script-src 'self' 'nonce-{$nonce}' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self' 'nonce-{$nonce}' 'unsafe-eval'{$dev}; style-src 'self' 'unsafe-inline'{$dev}; img-src 'self' data:{$dev}; font-src 'self' data:{$dev}; connect-src 'self'{$dev}{$devSocket}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
             true,
         );
 
@@ -38,5 +41,27 @@ class SecurityHeaders
         }
 
         return $response;
+    }
+
+    /**
+     * The Vite dev server's origin (and its websocket) as CSP sources, or empty strings when it
+     * is not running. Only the local environment honours it.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function viteDevOrigins(): array
+    {
+        if (! app()->environment('local') || ! Vite::isRunningHot()) {
+            return ['', ''];
+        }
+        $url = trim((string) @file_get_contents(Vite::hotFile()));
+        $parts = parse_url($url);
+        if (! isset($parts['scheme'], $parts['host']) || ! in_array($parts['scheme'], ['http', 'https'], true)) {
+            return ['', ''];
+        }
+        $origin = $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '');
+        $socket = ($parts['scheme'] === 'https' ? 'wss' : 'ws').substr($origin, strlen($parts['scheme']));
+
+        return [' '.$origin, ' '.$socket];
     }
 }
