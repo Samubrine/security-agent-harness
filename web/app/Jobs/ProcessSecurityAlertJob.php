@@ -7,6 +7,7 @@ use App\Contracts\InvestigationResultV1;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use App\Security\ActionApprovalService;
+use App\Security\ScopeMinter;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -90,11 +91,17 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             }
 
             // OWN-04 / Issue #47: unverified servers MUST NEVER run active live probes against a
-            // shared lab scope or without a passive-only per-user scope (`fs:` aliases only).
+            // shared lab scope or borrow another server's passive log root.
             if ($alert->server !== null && ! $alert->server->isCurrentlyVerified()) {
+                $serverMeta = is_array($alert->server->metadata) ? $alert->server->metadata : [];
+                $rawLogPath = is_string($serverMeta['log_path'] ?? null) ? trim($serverMeta['log_path']) : '';
+                $serverHasOwnPassiveLog = $rawLogPath !== ''
+                    && ScopeMinter::resolveAllowedLogPath($rawLogPath, $alert->user_id) !== null;
                 $scopeData = is_file($scopePath) ? json_decode((string) file_get_contents($scopePath), true) : null;
-                $hasPassiveFs = is_array($scopeData['filesystem'] ?? null) && $scopeData['filesystem'] !== [];
-                if (! $usingUserScope || ! $hasPassiveFs) {
+                $aliasTarget = is_array($scopeData['aliases'] ?? null) ? ($scopeData['aliases'][$alert->host_alias] ?? null) : null;
+                $hasNetAlias = is_string($aliasTarget) && str_starts_with($aliasTarget, 'net:');
+
+                if (! $usingUserScope || ! $serverHasOwnPassiveLog || $hasNetAlias) {
                     $alert->update([
                         'pipeline_status' => 'awaiting_review',
                         'processed_at' => now()->utc(),

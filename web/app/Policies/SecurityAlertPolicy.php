@@ -9,11 +9,11 @@ class SecurityAlertPolicy
 {
     public function view(User $user, SecurityAlert $alert): bool
     {
-        return (int) $alert->user_id === (int) $user->id;
+        return $alert->user_id !== null && (int) $alert->user_id === (int) $user->id;
     }
 
     public function resolve(User $user, SecurityAlert $alert): bool
     {
-        return (int) $alert->user_id === (int) $user->id;
+        return $alert->user_id !== null && (int) $alert->user_id === (int) $user->id;
     }
 }

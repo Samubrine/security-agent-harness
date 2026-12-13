@@ -7,6 +7,7 @@ use App\Models\ActionApproval;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
@@ -390,54 +391,57 @@ class ActionExecutionService
         string $receiptId,
         bool $dryRun = true,
     ): array {
-        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
-        $targetReceipt = null;
-        $alreadyRolledBack = false;
-        foreach ($receipts as $entry) {
-            if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'executed') {
-                $targetReceipt = $entry;
+        return Cache::lock("rollback-receipt:{$alert->id}:{$receiptId}", 30)->block(10, function () use ($alert, $receiptId, $dryRun): array {
+            $alert->refresh();
+            $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
+            $targetReceipt = null;
+            $alreadyRolledBack = false;
+            foreach ($receipts as $entry) {
+                if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'executed') {
+                    $targetReceipt = $entry;
+                }
+                if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'rolled_back') {
+                    $alreadyRolledBack = true;
+                }
             }
-            if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'rolled_back') {
-                $alreadyRolledBack = true;
+
+            if ($alreadyRolledBack) {
+                $denied = $this->makeLocalRollbackReceipt(
+                    receiptId: $receiptId,
+                    actionId: (string) ($targetReceipt['action_id'] ?? 'unknown'),
+                    targetAlias: (string) ($targetReceipt['target_alias'] ?? $alert->host_alias),
+                    rollbackAction: (string) ($targetReceipt['rollback_action'] ?? 'none'),
+                    status: 'denied',
+                    reasons: ['receipt_already_rolled_back'],
+                    summary: "Receipt {$receiptId} has already been rolled back (#49 H-02).",
+                    dryRun: $dryRun,
+                );
+                $this->appendReceipt($alert, $denied);
+
+                return $denied;
             }
-        }
 
-        if ($alreadyRolledBack) {
-            $denied = $this->makeLocalRollbackReceipt(
-                receiptId: $receiptId,
-                actionId: (string) ($targetReceipt['action_id'] ?? 'unknown'),
-                targetAlias: (string) ($targetReceipt['target_alias'] ?? $alert->host_alias),
-                rollbackAction: (string) ($targetReceipt['rollback_action'] ?? 'none'),
-                status: 'denied',
-                reasons: ['receipt_already_rolled_back'],
-                summary: "Receipt {$receiptId} has already been rolled back (#49 H-02).",
-                dryRun: $dryRun,
-            );
-            $this->appendReceipt($alert, $denied);
+            if ($targetReceipt === null) {
+                $denied = $this->makeLocalRollbackReceipt(
+                    receiptId: $receiptId,
+                    actionId: 'unknown',
+                    targetAlias: $alert->host_alias,
+                    rollbackAction: 'none',
+                    status: 'denied',
+                    reasons: ['receipt_not_found_or_not_executed'],
+                    summary: "Executed Tier 2 receipt {$receiptId} was not found on alert {$alert->alert_id}.",
+                    dryRun: $dryRun,
+                );
+                $this->appendReceipt($alert, $denied);
 
-            return $denied;
-        }
+                return $denied;
+            }
 
-        if ($targetReceipt === null) {
-            $denied = $this->makeLocalRollbackReceipt(
-                receiptId: $receiptId,
-                actionId: 'unknown',
-                targetAlias: $alert->host_alias,
-                rollbackAction: 'none',
-                status: 'denied',
-                reasons: ['receipt_not_found_or_not_executed'],
-                summary: "Executed Tier 2 receipt {$receiptId} was not found on alert {$alert->alert_id}.",
-                dryRun: $dryRun,
-            );
-            $this->appendReceipt($alert, $denied);
+            $rbReceipt = $this->invokeHarnessRollback($alert, $targetReceipt, $dryRun);
+            $this->appendReceipt($alert, $rbReceipt);
 
-            return $denied;
-        }
-
-        $rbReceipt = $this->invokeHarnessRollback($alert, $targetReceipt, $dryRun);
-        $this->appendReceipt($alert, $rbReceipt);
-
-        return $rbReceipt;
+            return $rbReceipt;
+        });
     }
 
     /**

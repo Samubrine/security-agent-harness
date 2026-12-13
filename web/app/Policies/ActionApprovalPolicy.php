@@ -9,11 +9,11 @@ class ActionApprovalPolicy
 {
     public function view(User $user, ActionApproval $approval): bool
     {
-        return (int) $approval->user_id === (int) $user->id;
+        return $approval->user_id !== null && (int) $approval->user_id === (int) $user->id;
     }
 
     public function decide(User $user, ActionApproval $approval): bool
     {
-        return (int) $approval->user_id === (int) $user->id;
+        return $approval->user_id !== null && (int) $approval->user_id === (int) $user->id;
     }
 }
