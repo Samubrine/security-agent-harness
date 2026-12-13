@@ -316,13 +316,30 @@ class ActionExecutionService
         file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
         file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
 
+        $scopePath = $this->resolveScopePath($alert);
+        if ($scopePath === null) {
+            return $this->makeLocalReceipt(
+                actionId: (string) ($action['action_id'] ?? 'unknown'),
+                alertId: $alert->alert_id,
+                actionType: (string) ($action['action_type'] ?? 'unknown'),
+                templateId: (string) ($action['parameters']['template_id'] ?? 'unknown'),
+                tier: 2,
+                targetAlias: (string) ($action['target_alias'] ?? $alert->host_alias),
+                status: 'denied',
+                reasons: ['user_scope_missing'],
+                summary: 'Refusing execution: no minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
+                dryRun: $dryRun,
+            );
+        }
+
         try {
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'execute-action',
                 '--action-file', $actionFile,
                 '--approval-file', $approvalFile,
-                '--scope', $this->resolveScopePath($alert),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
             ];
@@ -393,12 +410,26 @@ class ActionExecutionService
         $receiptFile = $workDir.DIRECTORY_SEPARATOR.'receipt-'.Str::lower(Str::random(8)).'.json';
         file_put_contents($receiptFile, json_encode($receipt, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
 
+        $scopePath = $this->resolveScopePath($alert);
+        if ($scopePath === null) {
+            return $this->makeLocalRollbackReceipt(
+                receiptId: (string) ($receipt['receipt_id'] ?? 'unknown'),
+                actionId: (string) ($receipt['action_id'] ?? 'unknown'),
+                targetAlias: (string) ($receipt['target_alias'] ?? $alert->host_alias),
+                rollbackAction: (string) ($receipt['rollback_action'] ?? 'none'),
+                status: 'denied',
+                reasons: ['user_scope_missing'],
+                summary: 'Refusing rollback: no minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                dryRun: $dryRun,
+            );
+        }
+
         try {
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'rollback-action',
                 '--receipt-file', $receiptFile,
-                '--scope', $this->resolveScopePath($alert),
+                '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
                 '--json',
@@ -544,9 +575,10 @@ class ActionExecutionService
     }
 
     /**
-     * Prefer the alert owner's per-user minted Ed25519 scope (OWN-04) when present.
+     * Resolve the alert owner's per-user minted Ed25519 scope (OWN-04), failing closed when
+     * `allow_shared_lab_scope_fallback` is disabled and no user scope exists.
      */
-    private function resolveScopePath(SecurityAlert $alert): string
+    private function resolveScopePath(SecurityAlert $alert): ?string
     {
         $harness = config('agent.harness');
         if ($alert->user_id !== null) {
@@ -554,6 +586,9 @@ class ActionExecutionService
             $userScope = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
             if (is_file($userScope)) {
                 return $userScope;
+            }
+            if (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
+                return null;
             }
         }
 

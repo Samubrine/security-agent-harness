@@ -445,4 +445,61 @@ PY;
         $this->assertSame('executed', $approval->execution_result['status'] ?? null);
         $this->assertSame('rcpt-deadbeef01', $approval->execution_result['receipt_id'] ?? null);
     }
+
+    public function test_action_execution_fails_closed_when_user_has_no_minted_scope(): void
+    {
+        config(['agent.harness.allow_shared_lab_scope_fallback' => false]);
+        Process::fake();
+
+        $owner = User::factory()->create();
+        $alert = $this->createAwaitingAlert($owner, actions: [
+            [
+                'action_id' => 'act-blk-noscope',
+                'action_type' => 'block_source_ip',
+                'title' => 'Block 198.51.100.44',
+                'target_alias' => 'lab-web-01',
+                'parameters' => [
+                    'template_id' => 'block_ip_nftables',
+                    'tier' => 2,
+                    'src_ip' => '198.51.100.44',
+                    'port' => 22,
+                    'ttl_seconds' => 3600,
+                ],
+                'supporting_finding_ids' => ['f-9c2a1b40e112'],
+                'rationale' => 'Verified brute force.',
+                'risk_level' => 'MEDIUM',
+                'policy_verdict' => 'ask',
+                'policy_reasons' => ['tier2_reversible_ask'],
+                'approval_status' => 'approved',
+                'execution_result' => [
+                    'status' => 'not_executed',
+                    'executed_at' => null,
+                    'output_summary' => 'Paused awaiting Owner approval.',
+                    'artifact_sha256' => null,
+                ],
+            ],
+        ]);
+
+        $argsHash = ActionApproval::computeArgsHash(
+            'block_source_ip',
+            'lab-web-01',
+            $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+        );
+
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-noscope', [
+            'approval_id' => 'apr-noscope',
+            'action_id' => 'act-blk-noscope',
+            'alert_id' => $alert->alert_id,
+            'approved_by' => 'user:'.$owner->id,
+            'decision' => 'approved',
+            'args_sha256' => 'sha256:'.$argsHash,
+            'decided_at' => now()->utc()->toIso8601String(),
+            'expires_at' => now()->addMinutes(15)->utc()->toIso8601String(),
+            'password_confirmed' => true,
+        ]);
+
+        Process::assertNothingRan();
+        $this->assertSame('denied', $receipt['status']);
+        $this->assertContains('user_scope_missing', $receipt['policy_reasons']);
+    }
 }
