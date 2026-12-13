@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Agent\Harness\RunOwnership;
 use App\Models\SecurityAlert;
+use App\Security\ActionApprovalService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -158,6 +159,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                 'result_payload' => $payload,
                 'error_message' => $payload['error'] ?? null,
             ]);
+
+            if ($pipelineStatus === 'awaiting_approval') {
+                app(ActionApprovalService::class)->syncPendingForAlert($alert->fresh());
+            }
         } catch (Throwable $e) {
             report($e);
             $alert->update([
