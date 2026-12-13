@@ -3,6 +3,8 @@
 namespace App\Agent\Harness;
 
 use App\Agent\Progress;
+use App\Models\InvestigationRun;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 
@@ -113,9 +115,26 @@ class HarnessRunner
     private function invoke(string $skill, string $objective, ?string $target, string $planner, array $approvals = []): HarnessRun
     {
         $runId = 'run-'.now()->utc()->format('Ymd\THis').'-'.Str::lower(Str::random(4));
-        $runDir = $this->runsDir().DIRECTORY_SEPARATOR.$runId;
         // Claim the run for the user it is started for before it exists on disk (AUTHZ-01, D33).
         app(RunOwnership::class)->record($runId, 'harness');
+        $started = false;
+        try {
+            return $this->launch($runId, $skill, $objective, $target, $planner, $approvals, $started);
+        } catch (\Throwable $e) {
+            if (! $started) {
+                // The harness never started: drop the ownership row so no phantom run is listed.
+                InvestigationRun::where('run_id', $runId)->delete();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @param  list<bool>  $approvals
+     */
+    private function launch(string $runId, string $skill, string $objective, ?string $target, string $planner, array $approvals, bool &$started): HarnessRun
+    {
+        $runDir = $this->runsDir().DIRECTORY_SEPARATOR.$runId;
         if (! is_dir($this->runsDir())) {
             mkdir($this->runsDir(), 0775, true);
         }
@@ -169,6 +188,7 @@ class HarnessRunner
             ->env($env)
             ->timeout($this->config['timeout'])
             ->start($command);
+        $started = true;
         $events = $runDir.DIRECTORY_SEPARATOR.'events.jsonl';
         $offset = 0;
         while ($process->running()) {
@@ -181,7 +201,9 @@ class HarnessRunner
         $summary = $this->parseSummary($result->output());
         if (! $result->successful() || $summary === null) {
             $why = trim($result->errorOutput()) ?: trim($result->output());
-            throw new HarnessException("The harness run failed (exit {$result->exitCode()}): ".Str::limit(preg_replace('/\s+/', ' ', $why), 600));
+            Log::warning('Harness run failed', ['run_id' => $runId, 'exit' => $result->exitCode(), 'detail' => Str::limit($why, 2000)]);
+            // M-9: internal paths, URLs and tracebacks stay in the log, not in chat replies.
+            throw new HarnessException("The harness run failed (exit {$result->exitCode()}): ".JsonOutput::sanitize($why, 300));
         }
 
         return new HarnessRun($summary['run_id'] ?? $runId, $runDir, $summary, $planner);
@@ -226,13 +248,8 @@ class HarnessRunner
      */
     private function parseSummary(string $output): ?array
     {
-        $start = strpos($output, '{');
-        $end = strrpos($output, '}');
-        if ($start === false || $end === false) {
-            return null;
-        }
-        $data = json_decode(substr($output, $start, $end - $start + 1), true);
+        $data = JsonOutput::parseObject($output);
 
-        return is_array($data) && isset($data['status']) ? $data : null;
+        return $data !== null && isset($data['status']) ? $data : null;
     }
 }
