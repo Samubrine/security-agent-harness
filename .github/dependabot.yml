@@ -9,6 +9,9 @@
 # * cooldown waits until a release is 7 days old, so a release that is yanked or broken in its
 #   first days never reaches a PR.
 #
+# YAML anchors and aliases are not allowed here: Dependabot's parser rejects them
+# (dependabot/dependabot-core#1582), so every block is written out in full.
+#
 # Security updates are a separate repository setting (Settings -> Code security), and an admin
 # turns them on. They are not limited by this file's schedule.
 
@@ -17,14 +20,14 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
-    schedule: &weekly
+    schedule:
       interval: weekly
       day: monday
       time: "08:00"
       timezone: Asia/Jakarta
-    cooldown: &cooldown
+    cooldown:
       default-days: 7
-    ignore: &no-majors
+    ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
     groups:
@@ -35,9 +38,16 @@ updates:
 
   - package-ecosystem: pip
     directory: /harness
-    schedule: *weekly
-    cooldown: *cooldown
-    ignore: *no-majors
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: Asia/Jakarta
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       harness:
         patterns: ["*"]
@@ -46,9 +56,16 @@ updates:
 
   - package-ecosystem: composer
     directory: /web
-    schedule: *weekly
-    cooldown: *cooldown
-    ignore: *no-majors
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: Asia/Jakarta
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       web-composer:
         patterns: ["*"]
@@ -57,9 +74,16 @@ updates:
 
   - package-ecosystem: npm
     directory: /web
-    schedule: *weekly
-    cooldown: *cooldown
-    ignore: *no-majors
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: Asia/Jakarta
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       web-npm:
         patterns: ["*"]
