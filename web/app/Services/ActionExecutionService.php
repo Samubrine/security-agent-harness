@@ -138,122 +138,156 @@ class ActionExecutionService
             }
         }
 
-        $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
-        $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
-        $actionIndex = $this->findActionIndex($proposedActions, $actionId);
-
-        if ($actionIndex === null) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: 'unknown',
-                    templateId: 'unknown',
-                    tier: 3,
-                    targetAlias: $alert->host_alias,
-                    status: 'denied',
-                    reasons: ['action_not_found'],
-                    summary: "Proposed action {$actionId} was not found on alert {$alert->alert_id}.",
-                    approvalId: (string) ($approvalPayload['approval_id'] ?? ''),
-                    dryRun: $dryRun,
-                ),
-            );
-        }
-
-        $action = $proposedActions[$actionIndex];
-        $actionType = (string) ($action['action_type'] ?? '');
-        $riskLevel = (string) ($action['risk_level'] ?? 'HIGH');
-        $params = is_array($action['parameters'] ?? null) ? $action['parameters'] : [];
-        $templateId = (string) ($params['template_id'] ?? '');
-        $targetAlias = (string) ($action['target_alias'] ?? $alert->host_alias);
+        // Post-claim execution block: every exit path (including unexpected exceptions) MUST finalize
+        // the approval row so execution_result is never left stuck at `executing` (#57).
+        // Gate refusals after the claim intentionally consume the approval (fail-closed, single-use).
+        $actionIndex = null;
+        $actionType = (string) ($approvalModel?->action_type ?? 'unknown');
+        $templateId = (string) ($approvalModel?->parameters['template_id'] ?? 'unknown');
+        $targetAlias = (string) ($approvalModel?->target_alias ?? $alert->host_alias);
         $approvalId = (string) ($approvalPayload['approval_id'] ?? '');
 
-        // Gate 0 (#49 H-02): prevent re-executing an already-executed action on this alert.
-        if (($action['execution_result']['status'] ?? null) === 'executed') {
-            return $this->recordLocalRefusal(
-                $alert,
-                actionId: $actionId,
-                actionType: $actionType,
-                templateId: $templateId ?: 'unknown',
-                tier: 2,
-                targetAlias: $targetAlias,
-                status: 'denied',
-                reasons: ['action_already_executed'],
-                summary: "Proposed action {$actionId} has already been executed (#49 H-02).",
-                approvalId: $approvalId,
-                dryRun: $dryRun,
-            );
-        }
+        try {
+            $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
+            $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
+            $actionIndex = $this->findActionIndex($proposedActions, $actionId);
 
-        // Gate 1 (T-09): Hard-refuse Tier 3 actions — zero execution path.
-        if (
-            $riskLevel === 'HIGH'
-            || in_array($actionType, self::TIER3_ACTION_TYPES, true)
-            || ((int) ($params['tier'] ?? 0)) === 3
-        ) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId ?: 'advisory',
-                    tier: 3,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['tier3_no_execution_path', 'tier3_execution_refused'],
-                    summary: 'Hard-refused (T-09): Tier 3 host-wide OS mutations have no system execution path.',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
+            if ($actionIndex === null) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: 'unknown',
+                        templateId: 'unknown',
+                        tier: 3,
+                        targetAlias: $alert->host_alias,
+                        status: 'denied',
+                        reasons: ['action_not_found'],
+                        summary: "Proposed action {$actionId} was not found on alert {$alert->alert_id}.",
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                    ),
+                );
+            }
 
-        if (! in_array($actionType, self::TIER2_ACTION_TYPES, true)) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId ?: 'unknown',
-                    tier: (int) ($params['tier'] ?? 0),
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['not_tier2_action'],
-                    summary: "Only Tier 2 reversible containment actions can be executed via execute-action (got {$actionType}).",
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
+            $action = $proposedActions[$actionIndex];
+            $actionType = (string) ($action['action_type'] ?? '');
+            $riskLevel = (string) ($action['risk_level'] ?? 'HIGH');
+            $params = is_array($action['parameters'] ?? null) ? $action['parameters'] : [];
+            $templateId = (string) ($params['template_id'] ?? '');
+            $targetAlias = (string) ($action['target_alias'] ?? $alert->host_alias);
 
-        // Gate 2 (T-12): Template allowlist & raw-shell guard.
-        if (! in_array($templateId, self::ALLOWLISTED_TIER2_TEMPLATES, true)) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId ?: 'unknown',
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['template_validation_failed', 'unknown_template_id'],
-                    summary: "Denied (T-12): template_id '{$templateId}' is not on the Tier 2 allowlist.",
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
+            // Gate 0 (#49 H-02): prevent re-executing an already-executed action on this alert.
+            if (($action['execution_result']['status'] ?? null) === 'executed') {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId ?: 'unknown',
+                        tier: 2,
+                        targetAlias: $targetAlias,
+                        status: 'denied',
+                        reasons: ['action_already_executed'],
+                        summary: "Proposed action {$actionId} has already been executed (#49 H-02).",
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                    ),
+                );
+            }
 
-        foreach (array_keys($params) as $key) {
-            if (in_array(strtolower((string) $key), self::FORBIDDEN_SHELL_KEYS, true)) {
+            // Gate 1 (T-09): Hard-refuse Tier 3 actions — zero execution path.
+            if (
+                $riskLevel === 'HIGH'
+                || in_array($actionType, self::TIER3_ACTION_TYPES, true)
+                || ((int) ($params['tier'] ?? 0)) === 3
+            ) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId ?: 'advisory',
+                        tier: 3,
+                        targetAlias: $targetAlias,
+                        status: 'denied',
+                        reasons: ['tier3_no_execution_path', 'tier3_execution_refused'],
+                        summary: 'Hard-refused (T-09): Tier 3 host-wide OS mutations have no system execution path.',
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            if (! in_array($actionType, self::TIER2_ACTION_TYPES, true)) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId ?: 'unknown',
+                        tier: (int) ($params['tier'] ?? 0),
+                        targetAlias: $targetAlias,
+                        status: 'denied',
+                        reasons: ['not_tier2_action'],
+                        summary: "Only Tier 2 reversible containment actions can be executed via execute-action (got {$actionType}).",
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            // Gate 2 (T-12): Template allowlist & raw-shell guard.
+            if (! in_array($templateId, self::ALLOWLISTED_TIER2_TEMPLATES, true)) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId ?: 'unknown',
+                        tier: 2,
+                        targetAlias: $targetAlias,
+                        status: 'denied',
+                        reasons: ['template_validation_failed', 'unknown_template_id'],
+                        summary: "Denied (T-12): template_id '{$templateId}' is not on the Tier 2 allowlist.",
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            foreach (array_keys($params) as $key) {
+                if (in_array(strtolower((string) $key), self::FORBIDDEN_SHELL_KEYS, true)) {
+                    return $this->finalizeWithApprovalModel(
+                        $approvalModel,
+                        $this->recordLocalRefusal(
+                            $alert,
+                            actionId: $actionId,
+                            actionType: $actionType,
+                            templateId: $templateId,
+                            tier: 2,
+                            targetAlias: $targetAlias,
+                            status: 'denied',
+                            reasons: ['template_validation_failed', 'forbidden_raw_shell_parameter'],
+                            summary: "Denied (T-12): forbidden raw shell parameter '{$key}' rejected.",
+                            approvalId: $approvalId,
+                            dryRun: $dryRun,
+                            actionIndex: $actionIndex,
+                        ),
+                    );
+                }
+            }
+
+            // Gate 3 (APR-01 / APR-03 / Issue #42): Enforce password confirmation, approval window <= 900s, and TTL expiry.
+            if (($approvalPayload['password_confirmed'] ?? false) !== true) {
                 return $this->finalizeWithApprovalModel(
                     $approvalModel,
                     $this->recordLocalRefusal(
@@ -264,121 +298,126 @@ class ActionExecutionService
                         tier: 2,
                         targetAlias: $targetAlias,
                         status: 'denied',
-                        reasons: ['template_validation_failed', 'forbidden_raw_shell_parameter'],
-                        summary: "Denied (T-12): forbidden raw shell parameter '{$key}' rejected.",
+                        reasons: ['password_reconfirmation_required'],
+                        summary: 'Owner password re-confirmation is required before executing Tier 2 actions (AUTHN-07).',
                         approvalId: $approvalId,
                         dryRun: $dryRun,
                         actionIndex: $actionIndex,
                     ),
                 );
             }
-        }
 
-        // Gate 3 (APR-01 / APR-03 / Issue #42): Enforce password confirmation, approval window <= 900s, and TTL expiry.
-        if (($approvalPayload['password_confirmed'] ?? false) !== true) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId,
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['password_reconfirmation_required'],
-                    summary: 'Owner password re-confirmation is required before executing Tier 2 actions (AUTHN-07).',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
+            $now = CarbonImmutable::now('UTC');
+            $approvalDecided = $this->parseTimestamp($approvalPayload['decided_at'] ?? null);
+            $approvalExpires = $this->parseTimestamp($approvalPayload['expires_at'] ?? null);
+            if (
+                $approvalDecided !== null
+                && $approvalExpires !== null
+                && ($approvalExpires->lessThanOrEqualTo($approvalDecided) || $approvalDecided->diffInSeconds($approvalExpires) > 900)
+            ) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId,
+                        tier: 2,
+                        targetAlias: $targetAlias,
+                        status: 'denied',
+                        reasons: ['approval_ttl_exceeds_maximum'],
+                        summary: 'Approval validity window exceeds the 15-minute maximum (APR-03).',
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            if ($approvalExpires === null || $now->greaterThan($approvalExpires)) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId,
+                        tier: 2,
+                        targetAlias: $targetAlias,
+                        status: 'expired',
+                        reasons: ['approval_expired'],
+                        summary: 'Approval record TTL has elapsed (APR-03); request a fresh Owner approval.',
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            $actionExpires = $this->parseTimestamp($params['expires_at'] ?? null);
+            if ($actionExpires !== null && $now->greaterThan($actionExpires)) {
+                return $this->finalizeWithApprovalModel(
+                    $approvalModel,
+                    $this->recordLocalRefusal(
+                        $alert,
+                        actionId: $actionId,
+                        actionType: $actionType,
+                        templateId: $templateId,
+                        tier: 2,
+                        targetAlias: $targetAlias,
+                        status: 'expired',
+                        reasons: ['action_proposal_expired'],
+                        summary: 'Proposed action TTL has elapsed; re-run Layer 2/3 before executing.',
+                        approvalId: $approvalId,
+                        dryRun: $dryRun,
+                        actionIndex: $actionIndex,
+                    ),
+                );
+            }
+
+            // Delegate verified execution to `python -m harness.cli execute-action --json`.
+            $receipt = $this->invokeHarnessExecute($alert, $action, $approvalPayload, $dryRun);
+            $this->persistExecutionReceipt($alert, $actionIndex, $receipt);
+
+            // #49 H-05: schedule automatic rollback at ttl_seconds on async queue drivers (avoid immediate sync reversal).
+            if (
+                config('queue.default') !== 'sync'
+                && ($receipt['status'] ?? null) === 'executed'
+                && is_string($receipt['receipt_id'] ?? null)
+                && ($ttl = (int) ($receipt['ttl_seconds'] ?? 0)) > 0
+            ) {
+                RollbackExecutedActionJob::dispatch($alert->id, $receipt['receipt_id'], $dryRun)
+                    ->delay(now()->addSeconds($ttl));
+            }
+
+            return $this->finalizeWithApprovalModel($approvalModel, $receipt);
+        } catch (\Throwable $e) {
+            $failedReceipt = $this->makeLocalReceipt(
+                actionId: $actionId,
+                alertId: $alert->alert_id,
+                actionType: $actionType ?: 'unknown',
+                templateId: $templateId ?: 'unknown',
+                tier: 2,
+                targetAlias: $targetAlias,
+                status: 'failed',
+                reasons: ['harness_execution_exception'],
+                summary: Str::limit('Action execution failed unexpectedly: '.$e->getMessage(), 500),
+                approvalId: $approvalId,
+                dryRun: $dryRun,
             );
+
+            try {
+                if ($actionIndex !== null) {
+                    $this->persistExecutionReceipt($alert, $actionIndex, $failedReceipt);
+                } else {
+                    $this->appendReceipt($alert, $failedReceipt);
+                }
+            } catch (\Throwable) {
+                // Best-effort alert receipt persistence; still finalize the approval row below.
+            }
+
+            return $this->finalizeWithApprovalModel($approvalModel, $failedReceipt);
         }
-
-        $now = CarbonImmutable::now('UTC');
-        $approvalDecided = $this->parseTimestamp($approvalPayload['decided_at'] ?? null);
-        $approvalExpires = $this->parseTimestamp($approvalPayload['expires_at'] ?? null);
-        if (
-            $approvalDecided !== null
-            && $approvalExpires !== null
-            && ($approvalExpires->lessThanOrEqualTo($approvalDecided) || $approvalDecided->diffInSeconds($approvalExpires) > 900)
-        ) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId,
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['approval_ttl_exceeds_maximum'],
-                    summary: 'Approval validity window exceeds the 15-minute maximum (APR-03).',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
-
-        if ($approvalExpires === null || $now->greaterThan($approvalExpires)) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId,
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'expired',
-                    reasons: ['approval_expired'],
-                    summary: 'Approval record TTL has elapsed (APR-03); request a fresh Owner approval.',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
-
-        $actionExpires = $this->parseTimestamp($params['expires_at'] ?? null);
-        if ($actionExpires !== null && $now->greaterThan($actionExpires)) {
-            return $this->finalizeWithApprovalModel(
-                $approvalModel,
-                $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId,
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'expired',
-                    reasons: ['action_proposal_expired'],
-                    summary: 'Proposed action TTL has elapsed; re-run Layer 2/3 before executing.',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                ),
-            );
-        }
-
-        // Delegate verified execution to `python -m harness.cli execute-action --json`.
-        $receipt = $this->invokeHarnessExecute($alert, $action, $approvalPayload, $dryRun);
-        $this->persistExecutionReceipt($alert, $actionIndex, $receipt);
-
-        // #49 H-05: schedule automatic rollback at ttl_seconds on async queue drivers (avoid immediate sync reversal).
-        if (
-            config('queue.default') !== 'sync'
-            && ($receipt['status'] ?? null) === 'executed'
-            && is_string($receipt['receipt_id'] ?? null)
-            && ($ttl = (int) ($receipt['ttl_seconds'] ?? 0)) > 0
-        ) {
-            RollbackExecutedActionJob::dispatch($alert->id, $receipt['receipt_id'], $dryRun)
-                ->delay(now()->addSeconds($ttl));
-        }
-
-        return $this->finalizeWithApprovalModel($approvalModel, $receipt);
     }
 
     /**

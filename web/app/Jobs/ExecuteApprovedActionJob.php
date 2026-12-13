@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Services\ActionExecutionService;
+use App\Support\Audit;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -47,12 +48,23 @@ class ExecuteApprovedActionJob implements ShouldBeUnique, ShouldQueue
         $approvalId = isset($this->approvalRecord['approval_id']) ? (string) $this->approvalRecord['approval_id'] : '';
         $approvalModel = $approvalId !== '' ? ActionApproval::find($approvalId) : null;
 
+        // #57: Fail closed if the persisted ActionApproval row is missing — never fall back to trusting queue payload.
+        if ($approvalModel === null) {
+            Audit::record('action.execution.denied_missing_approval', $alert->user_id, 'system', $alert, [
+                'alert_id' => $alert->alert_id,
+                'action_id' => $this->actionId,
+                'approval_id' => $approvalId !== '' ? $approvalId : null,
+                'reason' => 'approval_record_not_found',
+            ]);
+
+            return;
+        }
+
         $service->executeApproved(
             alert: $alert,
             actionId: $this->actionId,
-            approvalRecord: $approvalModel ?? $this->approvalRecord,
+            approvalRecord: $approvalModel,
             dryRun: $this->dryRun,
-            passwordConfirmed: (bool) ($this->approvalRecord['password_confirmed'] ?? false),
         );
     }
 }

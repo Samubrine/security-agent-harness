@@ -12,6 +12,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\RateLimiter;
 use InvalidArgumentException;
 
 /**
@@ -47,18 +48,34 @@ class ActionApprovalController extends Controller
             'server_id' => ['nullable', 'integer'],
         ]);
 
-        // AUTHN-07 / APR-01 / #42: require explicit current_password on every resolve (never reuse 15-min session confirmation).
+        // AUTHN-07 / APR-01 / #42 / #57: require explicit current_password on every resolve,
+        // with a dedicated per-user brute-force throttle on failed password attempts.
+        $passwordThrottleKey = 'action-resolve-password:'.$user->id;
+        if (RateLimiter::tooManyAttempts($passwordThrottleKey, 5)) {
+            $retryAfter = RateLimiter::availableIn($passwordThrottleKey);
+
+            return response()->json([
+                'error' => 'password_attempts_exceeded',
+                'message' => 'Too many failed password confirmation attempts. Please wait before retrying.',
+                'retry_after' => $retryAfter,
+            ], 429)->header('Retry-After', (string) $retryAfter);
+        }
+
         $currentPassword = $validated['current_password'] ?? null;
         $passwordConfirmed = $currentPassword !== null
             && $currentPassword !== ''
             && Hash::check($currentPassword, $user->password);
 
         if (! $passwordConfirmed) {
+            RateLimiter::hit($passwordThrottleKey, 60);
+
             return response()->json([
                 'error' => 'password_confirmation_required',
                 'message' => 'Fresh Owner password confirmation (`current_password`) is required to resolve actions (AUTHN-07).',
             ], 422);
         }
+
+        RateLimiter::clear($passwordThrottleKey);
 
         $dispatchJob = null;
 

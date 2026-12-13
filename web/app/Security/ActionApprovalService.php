@@ -168,21 +168,15 @@ final class ActionApprovalService
     }
 
     /**
-     * Count how many times the Owner has declined this action_type within the same run/alert (APR-05).
+     * Count how many times the Owner has declined this action_type on this alert (APR-05, #57).
      */
     public function rejectionCountForAction(SecurityAlert $alert, string $actionType): int
     {
-        $query = ActionApproval::where('user_id', $alert->user_id)
+        return ActionApproval::where('user_id', $alert->user_id)
+            ->where('security_alert_id', $alert->id)
             ->where('action_type', $actionType)
-            ->where('decision', 'declined');
-
-        if ($alert->run_id !== null && $alert->run_id !== '') {
-            $query->where('run_id', $alert->run_id);
-        } else {
-            $query->where('alert_id', $alert->alert_id);
-        }
-
-        return $query->count();
+            ->where('decision', 'declined')
+            ->count();
     }
 
     /**
