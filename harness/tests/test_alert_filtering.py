@@ -401,6 +401,50 @@ def test_log_query_provider_enforces_bounds_and_deduplicates_sqlite_events(tmp_p
     assert ok.structured["events"][0]["count"] == 2
 
 
+def test_log_query_provider_reads_a_real_layer1_event_store(tmp_path: Path) -> None:
+    # The DB is written by Layer 1 itself (PR #18), so the query goes through EventStore.query,
+    # which needs timezone-aware datetimes, not the ISO strings the request carries.
+    from harness.siem.pipeline import Pipeline, replay_file
+    from harness.siem.store import EventStore
+
+    db = tmp_path / "events.sqlite"
+    with EventStore(db) as store:
+        replay_file(Pipeline(store), Path(__file__).parent / "fixtures" / "logs" / "auth.log",
+                    host="lab-web-01")
+    provider = LogQueryProvider(db_path=db)
+    grant = Grant(
+        id="g-fs-l1",
+        resource=f"fs:{tmp_path}",
+        alias="lab-logs",
+        capabilities=["fs.read", "log.query"],
+        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+        origin="test",
+        kind="fs",
+    )
+
+    def query(since: str, until: str) -> Any:
+        return provider.invoke(
+            ProviderRequest(
+                run_id="run-l1",
+                execution_id=new_id("x"),
+                capability="log.query",
+                args={"since": since, "until": until, "limit": 50,
+                      "src_ip": "10.77.0.44", "deduplicate": False},
+                grant=grant,
+                target_alias="lab-logs",
+                timeout_s=30,
+            )
+        )
+
+    ok = query("2026-09-15T07:00:00Z", "2026-09-15T09:00:00Z")
+    assert ok.exit_status == "completed", ok
+    assert len(ok.structured["events"]) == 15
+    # A naive timestamp is read as UTC rather than failing inside EventStore.
+    naive = query("2026-09-15T07:00:00", "2026-09-15T09:00:00")
+    assert naive.exit_status == "completed", naive
+    assert len(naive.structured["events"]) == 15
+
+
 def test_triage_queue_deduplicates_alerts_and_enforces_hourly_budget(tmp_path: Path) -> None:
     queue = AlertTriageQueue(tmp_path / "queue.sqlite", max_runs_per_hour=2)
     assert queue.acquire("alert-001")[0] is True
@@ -692,8 +736,8 @@ def test_log_query_delegates_to_event_store_and_cites_ecs_ids_and_hashes(
         def query(
             self,
             *,
-            start: str | None = None,
-            end: str | None = None,
+            start: datetime | None = None,
+            end: datetime | None = None,
             limit: int = 50,
             host: str | None = None,
             text: str | None = None,
@@ -759,8 +803,9 @@ def test_log_query_delegates_to_event_store_and_cites_ecs_ids_and_hashes(
     assert res.exit_status == "completed"
     assert recorded_init["read_only"] is True
     assert recorded_init["closed"] is True
-    assert recorded_query["start"] == "2026-12-13T08:00:00Z"
-    assert recorded_query["end"] == "2026-12-13T08:30:00Z"
+    # The real EventStore.query takes timezone-aware datetimes, not the request's ISO strings.
+    assert recorded_query["start"] == datetime(2026, 12, 13, 8, 0, tzinfo=UTC)
+    assert recorded_query["end"] == datetime(2026, 12, 13, 8, 30, tzinfo=UTC)
     assert recorded_query["limit"] == 25
     assert recorded_query["host"] == "lab-web-02"
     assert recorded_query["src_ip"] == "198.51.100.44"
