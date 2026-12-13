@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\ExecuteApprovedActionJob;
 use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Security\ActionApprovalService;
@@ -208,12 +209,34 @@ class ActionApprovalController extends Controller
         $alert->result_payload = $resultPayload;
         $alert->save();
 
+        $executionDispatched = false;
+        if ($decision === 'approve') {
+            ExecuteApprovedActionJob::dispatch(
+                securityAlertId: $alert->id,
+                actionId: $actionId,
+                approvalRecord: [
+                    'approval_id' => (string) $approval->id,
+                    'action_id' => (string) $approval->action_id,
+                    'alert_id' => (string) $approval->alert_id,
+                    'approved_by' => 'user:'.$user->id,
+                    'decision' => 'approved',
+                    'args_sha256' => 'sha256:'.$approval->args_hash,
+                    'decided_at' => ($approval->decided_at ?? now())->utc()->toIso8601String(),
+                    'expires_at' => $approval->expires_at->utc()->toIso8601String(),
+                    'password_confirmed' => true,
+                ],
+                dryRun: (bool) config('agent.escalation.dry_run', true),
+            );
+            $executionDispatched = true;
+        }
+
         Audit::record('approval.decided', $user->id, 'user', $approval, [
             'alert_id' => $alert->alert_id,
             'action_id' => $actionId,
             'action_type' => $actionType,
             'decision' => $approval->decision,
             'args_hash' => $approval->args_hash,
+            'execution_dispatched' => $executionDispatched,
             'run_stopped' => $runStopped,
         ]);
 
@@ -224,6 +247,7 @@ class ActionApprovalController extends Controller
             'decision' => $approval->decision,
             'args_hash' => $approval->args_hash,
             'pipeline_status' => $alert->pipeline_status,
+            'execution_dispatched' => $executionDispatched,
             'run_stopped' => $runStopped,
             'stop_reason' => $runStopped ? 'max_tool_rejections_reached' : null,
         ]);

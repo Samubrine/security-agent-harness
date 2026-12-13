@@ -2,12 +2,14 @@
 
 namespace Tests\Feature\Api;
 
+use App\Jobs\ExecuteApprovedActionJob;
 use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Models\Server;
 use App\Models\User;
 use App\Security\ActionApprovalService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
 /**
@@ -116,6 +118,8 @@ class ActionApprovalTest extends TestCase
 
     public function test_owner_approval_requires_password_confirmation_and_binds_args_hash(): void
     {
+        Queue::fake();
+
         $owner = User::factory()->create();
         $alert = $this->createAwaitingAlert($owner);
 
@@ -123,6 +127,8 @@ class ActionApprovalTest extends TestCase
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
             'decision' => 'approve',
         ])->assertStatus(422)->assertJsonPath('error', 'password_confirmation_required');
+
+        Queue::assertNothingPushed();
 
         $expectedHash = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', [
             'duration_minutes' => 60,
@@ -138,6 +144,7 @@ class ActionApprovalTest extends TestCase
         ])->assertOk()
             ->assertJsonPath('decision', 'approved')
             ->assertJsonPath('args_hash', $expectedHash)
+            ->assertJsonPath('execution_dispatched', true)
             ->assertJsonPath('pipeline_status', 'handled');
 
         $approval = ActionApproval::sole();
@@ -145,6 +152,16 @@ class ActionApprovalTest extends TestCase
         $this->assertSame($expectedHash, $approval->args_hash);
         $this->assertSame(3600, $approval->rollback_ttl_seconds);
         $this->assertNotNull($approval->decided_at);
+
+        Queue::assertPushed(ExecuteApprovedActionJob::class, function (ExecuteApprovedActionJob $job) use ($alert, $approval, $expectedHash): bool {
+            return $job->securityAlertId === $alert->id
+                && $job->actionId === 'act-blk-0042-02'
+                && ($job->approvalRecord['approval_id'] ?? null) === (string) $approval->id
+                && ($job->approvalRecord['args_sha256'] ?? null) === 'sha256:'.$expectedHash
+                && ($job->approvalRecord['decision'] ?? null) === 'approved'
+                && ($job->approvalRecord['password_confirmed'] ?? false) === true
+                && $job->dryRun === true;
+        });
     }
 
     public function test_tampered_arguments_and_expired_approvals_are_rejected(): void
@@ -262,12 +279,17 @@ class ActionApprovalTest extends TestCase
             ]);
         }
 
+        Queue::fake();
+
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
             'decision' => 'decline',
             'current_password' => 'password',
         ])->assertOk()
             ->assertJsonPath('decision', 'declined')
+            ->assertJsonPath('execution_dispatched', false)
             ->assertJsonPath('run_stopped', true)
             ->assertJsonPath('stop_reason', 'max_tool_rejections_reached');
+
+        Queue::assertNothingPushed();
     }
 }
