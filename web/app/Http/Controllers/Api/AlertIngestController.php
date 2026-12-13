@@ -5,89 +5,94 @@ namespace App\Http\Controllers\Api;
 use App\Contracts\SiemAlertV1;
 use App\Http\Controllers\Controller;
 use App\Jobs\ProcessSecurityAlertJob;
+use App\Models\IngestToken;
 use App\Models\SecurityAlert;
-use App\Models\Server;
+use App\Security\IngestRequestVerifier;
+use App\Support\Audit;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class AlertIngestController extends Controller
 {
     /**
      * POST /api/v1/alerts/ingest (siem_alert_v1)
      *
-     * Validates Bearer/HMAC when configured (ING-01..04), enforces alert_id idempotency (ING-05),
-     * persists SecurityAlert, and dispatches ProcessSecurityAlertJob asynchronously (202 Accepted).
+     * Order of checks, each answered with the status the Layer 1 sender expects:
+     *   413 body over the size limit (permanent)
+     *   401 unknown/revoked token, missing or stale timestamp, bad signature (ING-01..04, permanent)
+     *   422 payload fails siem_alert_v1 (permanent)
+     *   403 alert names a server other than the token's own (ING-02, permanent)
+     *   200 alert_id already received for this server (ING-05)
+     *   202 accepted; ProcessSecurityAlertJob runs asynchronously
+     * 429 comes from the `ingest` rate limiter before this method runs (ING-06).
      */
-    public function ingest(Request $request): JsonResponse
+    public function ingest(Request $request, IngestRequestVerifier $verifier): JsonResponse
     {
-        if (! $this->verifyIngestAuth($request)) {
+        $maxBytes = (int) config('agent.ingest.max_body_bytes', 1_048_576);
+        if (strlen($request->getContent()) > $maxBytes) {
+            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => 'body_too_large']);
+
+            return response()->json(['message' => 'Payload too large.'], 413);
+        }
+
+        [$token, $failure] = $verifier->verify($request);
+        if ($token === null) {
+            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => $failure]);
+
             return response()->json(['message' => 'Unauthorized ingest request.'], 401);
         }
 
-        $validated = $request->validate([
-            'schema_version' => ['required', 'string', 'in:1.0'],
-            'alert_id' => ['required', 'string', 'regex:/^[A-Za-z0-9._:-]{4,128}$/'],
-            'detected_at' => ['required', 'date'],
-            'siem_source' => ['required', 'string', 'min:1', 'max:64'],
-            'rule' => ['required', 'array'],
-            'rule.id' => ['required', 'string', 'min:1', 'max:64'],
-            'rule.name' => ['required', 'string', 'min:1', 'max:200'],
-            'rule.category' => ['nullable', 'string', 'in:authentication,web_attack,port_scan,service_anomaly,vulnerability,policy_drift,other'],
-            'rule.severity' => ['required', 'string', 'in:info,low,medium,high,critical'],
-            'target' => ['required', 'array'],
-            'target.host_alias' => ['required', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
-            'target.ip' => ['nullable', 'string', 'max:64'],
-            'target.service_hint' => ['nullable', 'string', 'max:64'],
-            'target.port_hint' => ['nullable', 'integer', 'min:1', 'max:65535'],
-            'actor' => ['nullable', 'array'],
-            'actor.src_ip' => ['nullable', 'string', 'max:64'],
-            'actor.user' => ['nullable', 'string', 'max:128'],
-            'actor.user_agent' => ['nullable', 'string', 'max:512'],
-            'evidence_context' => ['required', 'array'],
-            'evidence_context.log_alias' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
-            'evidence_context.log_file' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._\/-]{1,128}$/'],
-            'evidence_context.event_count' => ['nullable', 'integer', 'min:1'],
-            'evidence_context.window_seconds' => ['nullable', 'integer', 'min:1'],
-            'evidence_context.raw_excerpt' => ['required', 'array', 'min:1', 'max:20'],
-            'evidence_context.raw_excerpt.*' => ['required', 'string', 'max:2048'],
-            'metadata' => ['nullable', 'array'],
-        ]);
+        $token->forceFill(['last_used_at' => now()])->saveQuietly();
 
+        $validated = $this->validateAlertPayload($request);
         $dto = SiemAlertV1::fromArray($validated);
-        $userId = $request->user()?->id;
-        $server = $userId !== null
-            ? Server::where('user_id', $userId)->where('alias', $dto->target['host_alias'])->first()
-            : null;
 
-        // ING-05: idempotent on (server_id, alert_id) — duplicates return 200 OK without dispatching a new job.
-        $existing = SecurityAlert::where('alert_id', $dto->alertId)
-            ->when($server !== null, fn ($q) => $q->where('server_id', $server->id))
-            ->first();
-        if ($existing !== null) {
-            return response()->json([
-                'alert_id' => $existing->alert_id,
-                'pipeline_status' => $existing->pipeline_status,
-                'duplicate' => true,
-                'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
-            ], 200);
+        // ING-02: a token speaks only for its own server.
+        $server = $token->server;
+        if ($server === null || $server->alias !== $dto->target['host_alias']) {
+            Audit::record('ingest.rejected', $token->user_id, 'siem_token', $token, [
+                'reason' => 'server_mismatch',
+                'host_alias' => $dto->target['host_alias'],
+            ]);
+
+            return response()->json(['message' => 'This token is not bound to the alert\'s server.'], 403);
         }
 
-        $alert = SecurityAlert::create([
-            'user_id' => $userId,
-            'server_id' => $server?->id,
-            'alert_id' => $dto->alertId,
-            'siem_source' => $dto->siemSource,
-            'rule_id' => $dto->rule['id'],
-            'rule_name' => $dto->rule['name'],
-            'rule_category' => $dto->rule['category'] ?? null,
-            'siem_severity' => $dto->rule['severity'],
-            'host_alias' => $dto->target['host_alias'],
-            'src_ip' => $dto->actor['src_ip'] ?? null,
-            'log_file' => $dto->evidenceContext['log_file'] ?? null,
-            'pipeline_status' => 'queued',
-            'detected_at' => $dto->detectedAt,
-            'inbound_payload' => $dto->toArray(),
-        ]);
+        // ING-05: idempotent per server — duplicates return 200 OK without dispatching a new job.
+        $existing = $this->existing($token, $dto->alertId);
+        if ($existing !== null) {
+            return $this->duplicate($existing);
+        }
+
+        try {
+            $alert = SecurityAlert::create([
+                'user_id' => $token->user_id,
+                'server_id' => $server->id,
+                'alert_id' => $dto->alertId,
+                'siem_source' => $dto->siemSource,
+                'rule_id' => $dto->rule['id'],
+                'rule_name' => $dto->rule['name'],
+                'rule_category' => $dto->rule['category'] ?? null,
+                'siem_severity' => $dto->rule['severity'],
+                'host_alias' => $dto->target['host_alias'],
+                'src_ip' => $dto->actor['src_ip'] ?? null,
+                'log_file' => $dto->evidenceContext['log_file'] ?? null,
+                'pipeline_status' => 'queued',
+                'detected_at' => $dto->detectedAt,
+                'inbound_payload' => $dto->toArray(),
+            ]);
+        } catch (UniqueConstraintViolationException $e) {
+            // Two deliveries of the same alert raced past the check above.
+            $raced = $this->existing($token, $dto->alertId);
+            if ($raced === null) {
+                throw $e;
+            }
+
+            return $this->duplicate($raced);
+        }
 
         ProcessSecurityAlertJob::dispatch($alert->id);
 
@@ -125,31 +130,94 @@ class AlertIngestController extends Controller
         return response()->json($alert->toContractArray());
     }
 
-    private function verifyIngestAuth(Request $request): bool
+    private function existing(IngestToken $token, string $alertId): ?SecurityAlert
     {
-        $expectedToken = (string) config('agent.ingest.token', '');
-        $hmacSecret = (string) config('agent.ingest.hmac_secret', '');
-        $maxSkew = (int) config('agent.ingest.skew_seconds', 300);
+        return SecurityAlert::where('server_id', $token->server_id)->where('alert_id', $alertId)->first();
+    }
 
-        if ($expectedToken !== '') {
-            $provided = (string) $request->bearerToken();
-            if ($provided === '' || ! hash_equals($expectedToken, $provided)) {
-                return false;
+    private function duplicate(SecurityAlert $existing): JsonResponse
+    {
+        return response()->json([
+            'alert_id' => $existing->alert_id,
+            'pipeline_status' => $existing->pipeline_status,
+            'duplicate' => true,
+            'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
+        ], 200);
+    }
+
+    /**
+     * Validate inbound payload strictly against docs/contracts/siem_alert_v1.schema.json.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws ValidationException
+     */
+    private function validateAlertPayload(Request $request): array
+    {
+        $payload = $request->all();
+
+        $allowedByPath = [
+            '' => ['schema_version', 'alert_id', 'detected_at', 'siem_source', 'rule', 'target', 'actor', 'evidence_context', 'metadata'],
+            'rule' => ['id', 'name', 'category', 'severity'],
+            'target' => ['host_alias', 'ip', 'service_hint', 'port_hint'],
+            'actor' => ['src_ip', 'user', 'user_agent'],
+            'evidence_context' => ['log_alias', 'log_file', 'event_count', 'window_seconds', 'raw_excerpt'],
+        ];
+
+        $unexpectedErrors = [];
+        foreach ($allowedByPath as $path => $allowed) {
+            $node = $path === '' ? $payload : ($payload[$path] ?? null);
+            if (! is_array($node) || ($path !== '' && array_is_list($node))) {
+                continue;
+            }
+            foreach (array_keys($node) as $key) {
+                if (! in_array($key, $allowed, true)) {
+                    $field = $path === '' ? (string) $key : "{$path}.{$key}";
+                    $unexpectedErrors[$field][] = "The {$field} field is not permitted by siem_alert_v1.";
+                }
             }
         }
 
-        if ($hmacSecret !== '') {
-            $timestamp = (string) $request->header('X-AEGIS-Timestamp', '');
-            $signature = (string) $request->header('X-AEGIS-Signature', '');
-            if ($timestamp === '' || ! ctype_digit($timestamp) || abs(time() - (int) $timestamp) > $maxSkew) {
-                return false;
-            }
-            $expectedSig = 'v1='.hash_hmac('sha256', $timestamp.'.'.$request->getContent(), $hmacSecret);
-            if ($signature === '' || ! hash_equals($expectedSig, $signature)) {
-                return false;
-            }
+        if ($unexpectedErrors !== []) {
+            throw ValidationException::withMessages($unexpectedErrors);
         }
 
-        return true;
+        return Validator::make($payload, [
+            'schema_version' => ['required', 'string', 'in:1.0'],
+            'alert_id' => ['required', 'string', 'regex:/^[A-Za-z0-9._:-]{4,128}$/'],
+            'detected_at' => [
+                'required',
+                'string',
+                'regex:/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/',
+                function (string $attribute, mixed $value, \Closure $fail): void {
+                    if (date_create_immutable((string) $value) === false) {
+                        $fail("The {$attribute} field must be a valid RFC 3339 date-time.");
+                    }
+                },
+            ],
+            'siem_source' => ['required', 'string', 'min:1', 'max:64'],
+            'rule' => ['required', 'array'],
+            'rule.id' => ['required', 'string', 'min:1', 'max:64'],
+            'rule.name' => ['required', 'string', 'min:1', 'max:200'],
+            'rule.category' => ['nullable', 'string', 'in:authentication,web_attack,port_scan,service_anomaly,vulnerability,policy_drift,other'],
+            'rule.severity' => ['required', 'string', 'in:info,low,medium,high,critical'],
+            'target' => ['required', 'array'],
+            'target.host_alias' => ['required', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
+            'target.ip' => ['nullable', 'string', 'max:64'],
+            'target.service_hint' => ['nullable', 'string', 'max:64'],
+            'target.port_hint' => ['nullable', 'integer', 'min:1', 'max:65535'],
+            'actor' => ['nullable', 'array'],
+            'actor.src_ip' => ['nullable', 'string', 'max:64'],
+            'actor.user' => ['nullable', 'string', 'max:128'],
+            'actor.user_agent' => ['nullable', 'string', 'max:512'],
+            'evidence_context' => ['required', 'array'],
+            'evidence_context.log_alias' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
+            'evidence_context.log_file' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._\/-]{1,128}$/'],
+            'evidence_context.event_count' => ['nullable', 'integer', 'min:1'],
+            'evidence_context.window_seconds' => ['nullable', 'integer', 'min:1'],
+            'evidence_context.raw_excerpt' => ['required', 'array', 'min:1', 'max:20'],
+            'evidence_context.raw_excerpt.*' => ['required', 'string', 'max:2048'],
+            'metadata' => ['nullable', 'array'],
+        ])->validate();
     }
 }

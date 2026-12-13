@@ -55,4 +55,15 @@ class EmailVerificationTest extends TestCase
 
         $this->assertFalse($user->fresh()->hasVerifiedEmail());
     }
+
+    public function test_unverified_users_cannot_access_verified_application_routes(): void
+    {
+        $unverified = User::factory()->unverified()->create();
+
+        $this->actingAs($unverified)->get(route('chat.index'))->assertRedirect(route('verification.notice'));
+        $this->actingAs($unverified)->get(route('investigations.index'))->assertRedirect(route('verification.notice'));
+
+        $verified = User::factory()->create();
+        $this->actingAs($verified)->get(route('chat.index'))->assertOk();
+    }
 }

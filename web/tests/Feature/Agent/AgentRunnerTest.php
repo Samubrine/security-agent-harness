@@ -7,6 +7,7 @@ use App\Models\ChatMessage;
 use App\Models\ChatSession;
 use App\Models\KnowledgeSource;
 use App\Models\ToolExecutionLog;
+use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -41,7 +42,8 @@ class AgentRunnerTest extends TestCase
 
     public function test_the_agent_chains_tools_it_chose_and_logs_each_call(): void
     {
-        $runId = $this->seedRecordedRun();
+        $session = $this->sessionWithQuestion('Is lab-web-01 safe?');
+        $runId = $this->seedRecordedRun(owner: $session->user);
         Http::fake([
             'nvd.test/*' => Http::response($this->nvdRecord()),
             'llm.test/*' => Http::sequence()
@@ -50,7 +52,6 @@ class AgentRunnerTest extends TestCase
                 ->push($this->llmReply("**Verdict: at risk.** Run `{$runId}` found Tomcat 9.0.30 (CVE-2020-1938, CVSS 9.8, exploited in the wild).", [], 120)),
         ]);
 
-        $session = $this->sessionWithQuestion('Is lab-web-01 safe?');
         $reply = app(AgentRunner::class)->respond($session);
 
         $this->assertSame('assistant', $reply->role);
@@ -96,14 +97,15 @@ class AgentRunnerTest extends TestCase
     public function test_the_loop_stops_at_the_step_limit_and_still_answers(): void
     {
         config(['agent.max_steps' => 2]);
-        $this->seedRecordedRun();
+        $session = $this->sessionWithQuestion('loop forever');
+        $this->seedRecordedRun(owner: $session->user);
         Http::fake(['llm.test/*' => Http::sequence()
             ->push($this->llmReply('', [['list_investigations', []]]))
             ->push($this->llmReply('', [['list_investigations', []]]))
             ->push($this->llmReply('Here is what I have so far.')),
         ]);
 
-        $reply = app(AgentRunner::class)->respond($this->sessionWithQuestion('loop forever'));
+        $reply = app(AgentRunner::class)->respond($session);
 
         $this->assertSame('Here is what I have so far.', $reply->content);
         $this->assertSame(2, ToolExecutionLog::count());
@@ -136,5 +138,28 @@ class AgentRunnerTest extends TestCase
 
         $this->assertStringContainsString('could not be reached', $reply->content);
         $this->assertStringContainsString('LLM_API_KEY', $reply->content);
+    }
+
+    public function test_agent_tools_cannot_list_or_read_another_users_investigation_runs(): void
+    {
+        $owner = User::factory()->create();
+        $runId = $this->seedRecordedRun(owner: $owner);
+
+        $otherSession = $this->sessionWithQuestion('Show me previous investigations');
+        Http::fake(['llm.test/*' => Http::sequence()
+            ->push($this->llmReply('', [['list_investigations', []]]))
+            ->push($this->llmReply('', [['get_investigation', ['run_id' => $runId]]]))
+            ->push($this->llmReply('You have no accessible investigations.')),
+        ]);
+
+        $reply = app(AgentRunner::class)->respond($otherSession);
+
+        $this->assertSame('You have no accessible investigations.', $reply->content);
+        $logs = ToolExecutionLog::orderBy('id')->get();
+        $this->assertSame(['list_investigations', 'get_investigation'], $logs->pluck('tool_name')->all());
+        $this->assertSame('success', $logs[0]->status);
+        $this->assertSame(0, $logs[0]->output_payload['count']);
+        $this->assertSame('failed', $logs[1]->status);
+        $this->assertStringContainsString($runId, $logs[1]->output_payload['error']);
     }
 }

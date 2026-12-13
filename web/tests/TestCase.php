@@ -2,6 +2,8 @@
 
 namespace Tests;
 
+use App\Models\InvestigationRun;
+use App\Models\User;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
@@ -10,6 +12,8 @@ abstract class TestCase extends BaseTestCase
 {
     protected string $runsDir;
 
+    protected string $pwnedRange = '';
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -17,6 +21,9 @@ abstract class TestCase extends BaseTestCase
         // Feature tests render views without a Vite build, and never reach the real LLM or NVD.
         $this->withoutVite();
         Http::preventStrayRequests();
+        // Password::defaults() checks Have I Been Pwned (AUTHN-03). Tests list a breached password by
+        // setting $pwnedRange to that range's "SUFFIX:COUNT" lines; by default nothing is listed.
+        Http::fake(['api.pwnedpasswords.com/*' => fn () => Http::response($this->pwnedRange)]);
 
         $this->runsDir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'aegis-test-runs-'.uniqid();
         File::ensureDirectoryExists($this->runsDir);
@@ -52,9 +59,13 @@ abstract class TestCase extends BaseTestCase
     /**
      * Copy the recorded port-scan run into the test runs directory under a run id.
      */
-    protected function seedRecordedRun(string $runId = 'run-20260915T124800-test'): string
+    protected function seedRecordedRun(string $runId = 'run-20260915T124800-test', ?User $owner = null): string
     {
         File::copyDirectory(self::harnessPath('tests/fixtures/run/port_scan'), $this->runsDir.DIRECTORY_SEPARATOR.$runId);
+        if ($owner !== null) {
+            // Runs are only visible to their owner (AUTHZ-01, D33).
+            InvestigationRun::create(['run_id' => $runId, 'user_id' => $owner->id, 'source' => 'test']);
+        }
 
         return $runId;
     }

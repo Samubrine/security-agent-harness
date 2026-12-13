@@ -91,6 +91,8 @@ class HarnessRunner
     {
         $runId = 'run-'.now()->utc()->format('Ymd\THis').'-'.Str::lower(Str::random(4));
         $runDir = $this->runsDir().DIRECTORY_SEPARATOR.$runId;
+        // Claim the run for the user it is started for before it exists on disk (AUTHZ-01, D33).
+        app(RunOwnership::class)->record($runId, 'harness');
         if (! is_dir($this->runsDir())) {
             mkdir($this->runsDir(), 0775, true);
         }

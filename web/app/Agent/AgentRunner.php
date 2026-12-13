@@ -2,6 +2,7 @@
 
 namespace App\Agent;
 
+use App\Agent\Harness\RunOwnership;
 use App\Agent\Tools\NeedsContext;
 use App\Agent\Tools\ToolException;
 use App\Models\ChatMessage;
@@ -57,7 +58,8 @@ class AgentRunner
     {
         $this->progress?->listen($onEvent);
         try {
-            return $this->turn($session);
+            // Tools read and start runs on behalf of the session's owner, never anyone else's (D33).
+            return app(RunOwnership::class)->actingFor((int) $session->user_id, fn () => $this->turn($session));
         } finally {
             $this->progress?->listen(null);
         }

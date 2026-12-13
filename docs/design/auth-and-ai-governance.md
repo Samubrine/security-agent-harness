@@ -220,11 +220,25 @@ Endpoint: `POST /api/v1/alerts/ingest`
 | ING-02 | A token is authorized only for the ingest endpoint and only for the server it is bound to. Alerts referencing another server MUST be rejected. | [R2] |
 | ING-03 | The signature MUST be verified over the raw body before parsing, using a constant-time comparison (`hash_equals`). | [R9] |
 | ING-04 | Requests whose timestamp differs from server time by more than 300 seconds MUST be rejected. | [R9] |
-| ING-05 | An `alert_id` that has already been received MUST NOT be processed again (idempotency). | [R9] |
+| ING-05 | An `alert_id` that has already been received **from the same server** MUST NOT be processed again (idempotency). Uniqueness is per server, so one account cannot pre-claim another account's `alert_id`. | [R9] |
 | ING-06 | The endpoint MUST be rate-limited to 60 requests per minute per token and served over HTTPS only. The CSRF exemption applies to this route only. | [R9] |
 | ING-07 | Tokens MUST be revocable, and their last-used time MUST be recorded. | — |
+| ING-08 | The HMAC is keyed with a **separate per-server signing secret**, issued together with the Bearer token. Both are shown once. The secret is at least 32 random bytes. Keying the HMAC with `sha256(token)` is rejected, because the stored hash would then be a signing key. | #9 |
+| ING-09 | The token is stored as `sha256(token)`; the signing secret is stored encrypted at rest (`APP_KEY`). Neither appears in logs (AUD-03). | #9 |
+| ING-10 | Revoking a token revokes its secret. Rotation issues a new pair. | #9 |
+| ING-11 | The signature is verified over the raw request bytes before any JSON parsing, so the receiver needs no canonicalization. | #9 |
+| ING-12 | Request bodies larger than 1 MB MUST be rejected with `413`. | #9 |
+| ING-13 | The endpoint fails closed: there is no shared or global token, and no configuration under which an unsigned request is accepted. | #9 |
 
-Responses: `202 Accepted` for a new alert, `200 OK` for a duplicate `alert_id`, `401` for an invalid token or signature, `403` for a server not bound to the token, `422` for a payload that fails schema validation, and `429` when the rate limit is exceeded.
+Responses: `202 Accepted` for a new alert, `200 OK` for a duplicate `alert_id`, `401` for an invalid token or signature, `403` for a server not bound to the token, `413` for a body over the size limit, `422` for a payload that fails schema validation, and `429` when the rate limit is exceeded. The sender treats `401`/`403`/`413`/`422` as permanent and retries `429`/`5xx` with backoff, re-signing every attempt.
+
+Credentials are issued from the command line until the server-management screen exists:
+
+```
+php artisan aegis:server-register <email> <alias> <address>   # unverified server (OWN-04)
+php artisan aegis:ingest-token <email> <alias> [--name=...]    # prints AEGIS_INGEST_TOKEN / AEGIS_INGEST_SECRET once
+php artisan aegis:ingest-token-revoke <id>
+```
 
 ### 9.3 Server ownership verification
 
