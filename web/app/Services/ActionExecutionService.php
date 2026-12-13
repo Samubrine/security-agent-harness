@@ -74,11 +74,12 @@ class ActionExecutionService
         string $actionId,
         ActionApproval|array $approvalRecord,
         bool $dryRun = true,
+        ?bool $passwordConfirmed = null,
     ): array {
         $approvalModel = $approvalRecord instanceof ActionApproval ? $approvalRecord : null;
         $approvalPayload = $approvalModel !== null
-            ? $this->approvalModelToPayload($approvalModel)
-            : $this->normalizeApprovalPayload($approvalRecord);
+            ? $this->approvalModelToPayload($approvalModel, (bool) ($passwordConfirmed ?? false))
+            : $this->normalizeApprovalPayload($approvalRecord, $passwordConfirmed);
 
         $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
         $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
@@ -199,9 +200,54 @@ class ActionExecutionService
             }
         }
 
-        // Gate 3 (APR-03): Enforce approval & proposal TTL expiry before invoking Python.
+        // Gate 3 (APR-01 / APR-03 / Issue #42): Enforce password confirmation, approval window <= 900s, and TTL expiry.
+        if (($approvalPayload['password_confirmed'] ?? false) !== true) {
+            return $this->finalizeWithApprovalModel(
+                $approvalModel,
+                $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId,
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['password_reconfirmation_required'],
+                    summary: 'Owner password re-confirmation is required before executing Tier 2 actions (AUTHN-07).',
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                ),
+            );
+        }
+
         $now = CarbonImmutable::now('UTC');
+        $approvalDecided = $this->parseTimestamp($approvalPayload['decided_at'] ?? null);
         $approvalExpires = $this->parseTimestamp($approvalPayload['expires_at'] ?? null);
+        if (
+            $approvalDecided !== null
+            && $approvalExpires !== null
+            && ($approvalExpires->lessThanOrEqualTo($approvalDecided) || $approvalDecided->diffInSeconds($approvalExpires) > 900)
+        ) {
+            return $this->finalizeWithApprovalModel(
+                $approvalModel,
+                $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId,
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['approval_ttl_exceeds_maximum'],
+                    summary: 'Approval validity window exceeds the 15-minute maximum (APR-03).',
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                ),
+            );
+        }
+
         if ($approvalExpires === null || $now->greaterThan($approvalExpires)) {
             return $this->finalizeWithApprovalModel(
                 $approvalModel,
@@ -637,7 +683,7 @@ class ActionExecutionService
     /**
      * @return array<string, mixed>
      */
-    private function approvalModelToPayload(ActionApproval $approval): array
+    private function approvalModelToPayload(ActionApproval $approval, bool $passwordConfirmed = false): array
     {
         $hash = (string) $approval->args_hash;
 
@@ -650,7 +696,7 @@ class ActionExecutionService
             'args_sha256' => str_starts_with($hash, 'sha256:') ? $hash : 'sha256:'.$hash,
             'decided_at' => ($approval->decided_at ?? now())->utc()->toIso8601String(),
             'expires_at' => $approval->expires_at->utc()->toIso8601String(),
-            'password_confirmed' => true,
+            'password_confirmed' => $passwordConfirmed,
         ];
     }
 
@@ -658,11 +704,16 @@ class ActionExecutionService
      * @param  array<string, mixed>  $record
      * @return array<string, mixed>
      */
-    private function normalizeApprovalPayload(array $record): array
+    private function normalizeApprovalPayload(array $record, ?bool $passwordConfirmed = null): array
     {
         if (! isset($record['args_sha256']) && isset($record['args_hash'])) {
             $hash = (string) $record['args_hash'];
             $record['args_sha256'] = str_starts_with($hash, 'sha256:') ? $hash : 'sha256:'.$hash;
+        }
+        if ($passwordConfirmed !== null) {
+            $record['password_confirmed'] = $passwordConfirmed;
+        } elseif (! array_key_exists('password_confirmed', $record)) {
+            $record['password_confirmed'] = false;
         }
 
         return $record;

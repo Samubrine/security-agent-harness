@@ -85,6 +85,17 @@ rules:
     window_seconds: 60
     service: http
 
+  - id: NGINX-CMDI-001
+    name: OS command injection probe burst from one source
+    category: web_attack
+    severity: high
+    type: window
+    selection: {event.action: http_request, tags: cmd_injection_probe}
+    group_by: [source.ip]
+    threshold: 3
+    window_seconds: 60
+    service: http
+
   - id: NGINX-TRAV-001
     name: Path traversal probe burst from one source
     category: web_attack
