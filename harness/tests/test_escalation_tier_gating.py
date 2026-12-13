@@ -711,3 +711,197 @@ def test_cli_execute_action_and_rollback_action_end_to_end(tmp_path: Path) -> No
     t3_receipt = ActionExecutionReceipt.model_validate_json(t3_res.stdout)
     assert t3_receipt.status == "denied"
     assert "tier3_no_execution_path" in t3_receipt.policy_reasons
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #35 Review Notes: CLI Allowlist/Evidence Flags, Rollback Cleanup & Protected Users
+# ---------------------------------------------------------------------------
+
+
+def test_cli_execute_action_enforces_owner_allowlist_and_evidence_ips(tmp_path: Path) -> None:
+    scope_path, pub, scope = _signed_scope(tmp_path)
+    engine = EscalationEngine()
+    proposed = engine.evaluate_proposal(
+        action_type="block_source_ip",
+        template_id="block_ip_nftables",
+        title="Block 198.51.100.44 via nftables",
+        target_alias="lab-web-01",
+        parameters={"src_ip": "198.51.100.44", "port": 22, "protocol": "tcp", "ttl_seconds": 3600},
+        supporting_finding_ids=["f-brute-01"],
+        rationale="SSH brute force from 198.51.100.44.",
+        valid_finding_ids={"f-brute-01"},
+        scope=scope,
+        evidence_ips=["198.51.100.44"],
+    )
+    now = datetime.now(UTC)
+    approval = ApprovalRecord(
+        approval_id="apr-cli-allow-01",
+        action_id=proposed.action_id,
+        alert_id="siem-cli-allow-01",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=now,
+        expires_at=now + timedelta(minutes=15),
+        password_confirmed=True,
+    )
+    action_file = tmp_path / "block_action.json"
+    approval_file = tmp_path / "block_approval.json"
+    action_file.write_text(proposed.model_dump_json(indent=2), encoding="utf-8")
+    approval_file.write_text(approval.model_dump_json(indent=2), encoding="utf-8")
+
+    runner = CliRunner()
+
+    # 1. --owner-allowlist blocks execution when src_ip is on Owner's custom allowlist
+    res_allow = runner.invoke(
+        cli_app,
+        [
+            "execute-action",
+            "--action-file", str(action_file),
+            "--approval-file", str(approval_file),
+            "--scope", str(scope_path),
+            "--public-key", str(pub),
+            "--owner-allowlist", "192.0.2.5,198.51.100.44",
+            "--json",
+        ],
+    )
+    assert res_allow.exit_code == 2
+    rec_allow = ActionExecutionReceipt.model_validate_json(res_allow.stdout)
+    assert rec_allow.status == "denied"
+    assert "owner_allowlist_ip_protected" in rec_allow.policy_reasons
+
+    # 2. --evidence-ips blocks execution when src_ip is NOT present in verified evidence IPs
+    res_ev_miss = runner.invoke(
+        cli_app,
+        [
+            "execute-action",
+            "--action-file", str(action_file),
+            "--approval-file", str(approval_file),
+            "--scope", str(scope_path),
+            "--public-key", str(pub),
+            "--evidence-ips", "203.0.113.10",
+            "--evidence-ips", "203.0.113.11",
+            "--json",
+        ],
+    )
+    assert res_ev_miss.exit_code == 2
+    rec_ev_miss = ActionExecutionReceipt.model_validate_json(res_ev_miss.stdout)
+    assert rec_ev_miss.status == "denied"
+    assert "ip_not_in_verified_evidence" in rec_ev_miss.policy_reasons
+
+    # 3. Matching --evidence-ips + non-matching --owner-allowlist succeeds cleanly
+    res_ok = runner.invoke(
+        cli_app,
+        [
+            "execute-action",
+            "--action-file", str(action_file),
+            "--approval-file", str(approval_file),
+            "--scope", str(scope_path),
+            "--public-key", str(pub),
+            "--owner-allowlist", "192.0.2.5",
+            "--evidence-ips", "198.51.100.44,203.0.113.10",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    rec_ok = ActionExecutionReceipt.model_validate_json(res_ok.stdout)
+    assert rec_ok.status == "executed"
+
+
+def test_local_reversible_adapter_rollback_cleans_active_marker_and_keeps_audit(tmp_path: Path) -> None:
+    scope_path, pub, scope = _signed_scope(tmp_path)
+    state_dir = tmp_path / "containment-state"
+    adapter = LocalReversibleAdapter(state_dir=state_dir)
+    engine = EscalationEngine()
+
+    proposed = engine.evaluate_proposal(
+        action_type="block_source_ip",
+        template_id="block_ip_nftables",
+        title="Block 198.51.100.44",
+        target_alias="lab-web-01",
+        parameters={"src_ip": "198.51.100.44", "port": 22, "protocol": "tcp", "ttl_seconds": 3600},
+        supporting_finding_ids=["f-1"],
+        rationale="Active SSH brute force.",
+        valid_finding_ids={"f-1"},
+        scope=scope,
+        evidence_ips=["198.51.100.44"],
+    )
+    now = datetime.now(UTC)
+    approval = ApprovalRecord(
+        approval_id="apr-rb-clean",
+        action_id=proposed.action_id,
+        alert_id="siem-rb-clean",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=now,
+        expires_at=now + timedelta(minutes=15),
+        password_confirmed=True,
+    )
+
+    receipt = execute_approved_action(
+        proposed,
+        approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        now=now,
+    )
+    assert receipt.status == "executed"
+    active_before = list(state_dir.glob("active-*.json"))
+    assert len(active_before) == 1
+
+    rb = rollback_action(
+        receipt,
+        scope_path=scope_path,
+        public_key_path=pub,
+        dry_run=False,
+        adapter=adapter,
+        now=now + timedelta(minutes=1),
+    )
+    assert rb.status == "rolled_back"
+    # Active containment marker MUST be cleaned up, while append-only rollback audit file remains
+    assert list(state_dir.glob("active-*.json")) == []
+    rollback_files = list(state_dir.glob("rollback-*.json"))
+    assert len(rollback_files) == 1
+    audit_data = rollback_files[0].read_text(encoding="utf-8")
+    assert active_before[0].name in audit_data
+
+
+def test_pick_observed_username_filters_all_protected_system_usernames(tmp_path: Path) -> None:
+    from harness.escalation.engine import _pick_observed_username
+    from harness.escalation.tiers import PROTECTED_USERNAMES
+
+    _, _, scope = _signed_scope(tmp_path)
+    findings, observations = _sample_ssh_findings()
+
+    # Every protected service/system account in PROTECTED_USERNAMES must be filtered out
+    for protected_user in sorted(PROTECTED_USERNAMES):
+        alert = _sample_alert(actor={"src_ip": "198.51.100.44", "user": protected_user})
+        obs_copy = {
+            "o-auth-01": observations["o-auth-01"].model_copy(
+                update={"value": {**observations["o-auth-01"].value, "user": protected_user}}
+            ),
+            "o-vuln-01": observations["o-vuln-01"],
+        }
+        assert _pick_observed_username(alert, findings, obs_copy) is None
+
+        # End-to-end EscalationEngine must NOT propose revoke_user_session for protected service accounts
+        _, section = EscalationEngine().escalate(
+            alert=alert,
+            disposition="confirmed_threat",
+            overall_severity="high",
+            findings=findings,
+            observations=obs_copy,
+            run_id="run-20261213T081524-7a9c",
+            scope=scope,
+        )
+        assert not any(a.action_type == "revoke_user_session" for a in section.proposed_actions)
+
+    # Non-protected user is still selected
+    alert_ok = _sample_alert(actor={"src_ip": "198.51.100.44", "user": "www-data"})
+    assert _pick_observed_username(alert_ok, findings, observations) == "deploy"
+

@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from harness.errors import ScopeError
 from harness.escalation.models import ProposedAction
 from harness.escalation.tiers import (
+    ACTION_TEMPLATES,
     ALLOWLISTED_ROLLBACK_ACTIONS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,
@@ -35,7 +36,7 @@ from harness.escalation.tiers import (
     _has_shell_metacharacters,
 )
 from harness.policy.scope import load_scope
-from harness.util import atomic_write_json, canonical_json, clamp_text, iso, new_id, sha256_text, utcnow
+from harness.util import atomic_write_json, canonical_json, clamp_text, iso, new_id, read_json, sha256_text, utcnow
 
 
 class _StrictModel(BaseModel):
@@ -288,6 +289,21 @@ class LocalReversibleAdapter:
             return ["docker", "start", str(rollback_params["service_name"])]
         raise ValueError(f"unsupported rollback action {rollback_action!r}")
 
+    @staticmethod
+    def _marker_key(
+        *,
+        rollback_action: str,
+        target_alias: str,
+        rollback_params: Mapping[str, Any],
+    ) -> str:
+        """Deterministic marker key shared by `apply()` and `rollback()`."""
+        payload = {
+            "rollback_action": rollback_action,
+            "target_alias": target_alias,
+            "rollback_params": dict(rollback_params),
+        }
+        return sha256_text(canonical_json(payload))[:16]
+
     def apply(
         self,
         *,
@@ -299,12 +315,25 @@ class LocalReversibleAdapter:
         argv = self.build_apply_argv(template_id, target_alias, params)
         mode_tag = "dry-run" if dry_run else "applied"
         if not dry_run and self.state_dir is not None:
+            from harness.escalation.engine import _build_rollback_params
+
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            marker_key = sha256_text(f"{template_id}:{target_alias}:{canonical_json(dict(params))}")[:16]
+            template = ACTION_TEMPLATES.get(template_id)
+            rb_action = template.rollback_action if template and template.rollback_action else template_id
+            rb_params = _build_rollback_params(template_id, target_alias, params)
+            marker_key = self._marker_key(
+                rollback_action=rb_action,
+                target_alias=target_alias,
+                rollback_params=rb_params,
+            )
             atomic_write_json(
                 self.state_dir / f"active-{marker_key}.json",
                 {
+                    "status": "active",
+                    "marker_key": marker_key,
                     "template_id": template_id,
+                    "rollback_action": rb_action,
+                    "rollback_params": rb_params,
                     "target_alias": target_alias,
                     "params": dict(params),
                     "argv": argv,
@@ -329,14 +358,44 @@ class LocalReversibleAdapter:
         mode_tag = "dry-run" if dry_run else "reversed"
         if not dry_run and self.state_dir is not None:
             self.state_dir.mkdir(parents=True, exist_ok=True)
+            when = utcnow()
+            marker_key = self._marker_key(
+                rollback_action=rollback_action,
+                target_alias=target_alias,
+                rollback_params=rollback_params,
+            )
+            removed_markers: list[str] = []
+            exact_marker = self.state_dir / f"active-{marker_key}.json"
+            if exact_marker.is_file():
+                exact_marker.unlink()
+                removed_markers.append(exact_marker.name)
+            else:
+                for candidate in sorted(self.state_dir.glob("active-*.json")):
+                    try:
+                        data = read_json(candidate)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if (
+                        isinstance(data, dict)
+                        and data.get("target_alias") == target_alias
+                        and data.get("rollback_action") == rollback_action
+                        and data.get("rollback_params") == dict(rollback_params)
+                    ):
+                        candidate.unlink()
+                        removed_markers.append(candidate.name)
+
+            ts_slug = when.strftime("%Y%m%dT%H%M%SZ")
             atomic_write_json(
-                self.state_dir / f"rollback-{new_id('', 4)[1:]}.json",
+                self.state_dir / f"rollback-{marker_key}-{ts_slug}-{new_id('', 3)[1:]}.json",
                 {
+                    "status": "rolled_back",
+                    "marker_key": marker_key,
                     "rollback_action": rollback_action,
                     "target_alias": target_alias,
                     "rollback_params": dict(rollback_params),
                     "argv": argv,
-                    "rolled_back_at": iso(utcnow()),
+                    "rolled_back_at": iso(when),
+                    "removed_active_markers": removed_markers,
                 },
             )
         summary = f"Tier 2 rollback {rollback_action} ({mode_tag}) completed for {target_alias}."
