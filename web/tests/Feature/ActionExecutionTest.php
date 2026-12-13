@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\ExecuteApprovedActionJob;
 use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
+use App\Models\Server;
 use App\Models\User;
 use App\Services\ActionExecutionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -360,5 +361,78 @@ class ActionExecutionTest extends TestCase
             'event_type' => 'action.execution.executed',
             'subject_id' => $alert->alert_id,
         ]);
+    }
+
+    public function test_action_execution_forwards_server_allowlist_and_evidence_ips_to_cli(): void
+    {
+        $alert = $this->createAlertWithTier2AndTier3Actions();
+        $server = Server::create([
+            'user_id' => $alert->user_id,
+            'name' => 'Lab Web 01',
+            'alias' => 'lab-web-01',
+            'address' => '10.77.0.11',
+            'kind' => 'docker_local',
+            'verification_status' => 'verified',
+            'metadata' => ['allowlist_ips' => ['192.0.2.5', '10.77.0.10']],
+        ]);
+        $payload = $alert->result_payload;
+        $payload['investigation']['findings'] = [
+            [
+                'id' => 'f-brute-01',
+                'claims' => [['statement' => 'Credential brute force from 198.51.100.44']],
+                'evidence_refs' => [['excerpt' => 'Failed password from 198.51.100.44']],
+            ],
+        ];
+        $alert->update(['server_id' => $server->id, 'result_payload' => $payload]);
+
+        $fakeExecOutput = json_encode([
+            'schema_version' => '1.0',
+            'receipt_id' => 'rcpt-flags-01',
+            'action_id' => 'act-blk-0001',
+            'alert_id' => $alert->alert_id,
+            'action_type' => 'block_source_ip',
+            'template_id' => 'block_ip_nftables',
+            'tier' => 2,
+            'target_alias' => 'lab-web-01',
+            'status' => 'executed',
+            'policy_verdict' => 'allow',
+            'policy_reasons' => ['tier2_approved_by_owner'],
+            'executed_at' => now()->utc()->toIso8601String(),
+            'ttl_seconds' => 3600,
+            'rollback_due_at' => now()->utc()->addHour()->toIso8601String(),
+            'rollback_action' => 'unblock_ip_nftables',
+            'rollback_params' => ['target_alias' => 'lab-web-01', 'src_ip' => '198.51.100.44', 'port' => 22],
+            'args_sha256' => 'sha256:'.str_repeat('a', 64),
+            'approval_id' => 'apr-flags-01',
+            'dry_run' => true,
+            'adapter' => 'local_reversible',
+            'command_preview' => ['nft', 'add', 'element'],
+            'output_summary' => 'Executed with allowlist and evidence IPs.',
+            'receipt_sha256' => 'sha256:'.str_repeat('f', 64),
+        ]);
+
+        Process::fake(['*execute-action*' => Process::result(output: $fakeExecOutput, exitCode: 0)]);
+
+        $approval = [
+            'approval_id' => 'apr-flags-01',
+            'action_id' => 'act-blk-0001',
+            'alert_id' => $alert->alert_id,
+            'approved_by' => 'owner@aegis.local',
+            'decision' => 'approved',
+            'args_sha256' => 'sha256:'.str_repeat('a', 64),
+            'decided_at' => now()->utc()->toIso8601String(),
+            'expires_at' => now()->utc()->addMinutes(10)->toIso8601String(),
+            'password_confirmed' => true,
+        ];
+
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert->fresh(), 'act-blk-0001', $approval, dryRun: true);
+        $this->assertSame('executed', $receipt['status']);
+
+        Process::assertRan(function ($process) {
+            $cmd = is_array($process->command) ? implode(' ', $process->command) : (string) $process->command;
+
+            return str_contains($cmd, '--owner-allowlist 192.0.2.5,10.77.0.10')
+                && str_contains($cmd, '--evidence-ips 198.51.100.44');
+        });
     }
 }
