@@ -97,15 +97,24 @@ jobs:
                   data += chunk
               return data
 
+          def read_all(sock, limit=131072):
+              data = b""
+              while len(data) < limit:
+                  chunk = sock.recv(4096)
+                  if not chunk:
+                      break
+                  data += chunk
+              return data
+
           def http_get_with_retry(host, port, path, host_header, retries=30, delay=2.0):
               last_err = None
               for _ in range(retries):
                   try:
                       with socket.create_connection((host, port), timeout=10) as s:
-                          s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host_header}\r\n\r\n".encode("ascii"))
-                          head = read_until(s, b"\r\n\r\n").decode("latin-1")
-                          if head:
-                              return head.splitlines()[0]
+                          s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                          resp = read_all(s).decode("latin-1")
+                          if resp:
+                              return resp.splitlines()[0]
                   except OSError as exc:
                       last_err = exc
                   time.sleep(delay)
@@ -161,9 +170,21 @@ jobs:
       - name: Check target log outputs
         run: |
           test -s runs/lab-logs/lab-web-02/access.log || { echo "::error::nginx access.log missing or empty"; exit 1; }
+          for _ in $(seq 1 10); do
+            if grep -q "GET /login.php" <(docker logs dvwa 2>&1) && grep -q "GET /" runs/lab-logs/juice-shop/access.log.* 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
           ls -la runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
-          compgen -G "runs/lab-logs/juice-shop/access.log.*" >/dev/null || { echo "::error::juice-shop access.log.* missing"; exit 1; }
-          docker logs dvwa | grep -q "GET /login.php" || { echo "::error::dvwa docker logs missing Apache access entry"; exit 1; }
+          grep -q "GET /" runs/lab-logs/juice-shop/access.log.* || { echo "::error::juice-shop access.log.* missing GET / entry"; exit 1; }
+          if ! docker logs dvwa 2>&1 | grep -q "GET /login.php"; then
+            echo "=== /var/log/apache2 inside dvwa ==="
+            docker exec dvwa ls -la /var/log/apache2 || true
+            docker exec dvwa tail -n 20 /var/log/apache2/access.log || true
+            echo "::error::dvwa docker logs missing Apache access entry"
+            exit 1
+          fi
 
       - name: Show target logs
         if: failure()
