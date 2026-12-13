@@ -1271,13 +1271,30 @@ class InvestigationLoop:
         discovered: list[str] = []
         if self.log_files:
             for name in self.log_files:
+                candidate_name = name
                 if root is not None:
                     try:
-                        safe_relpath(root, name)
+                        resolved = safe_relpath(root, name)
                     except ValueError:
                         continue
-                if name not in discovered:
-                    discovered.append(name)
+                    # Dated/rotated logs such as Juice Shop's `access.log.YYYY-MM-DD` are
+                    # reported by Layer 1 FileTailer under the stem `access.log`; resolve to
+                    # the newest matching sibling inside `root` when the bare stem is absent.
+                    if root.is_dir() and not resolved.exists() and "*" not in name:
+                        dated = sorted(
+                            p
+                            for p in resolved.parent.glob(f"{resolved.name}.*")
+                            if p.is_file() and not p.is_symlink()
+                        )
+                        if dated:
+                            rel = dated[-1].relative_to(root).as_posix()
+                            try:
+                                safe_relpath(root, rel)
+                                candidate_name = rel
+                            except ValueError:
+                                pass
+                if candidate_name not in discovered:
+                    discovered.append(candidate_name)
             if discovered:
                 return tuple(discovered)
 
@@ -1285,7 +1302,7 @@ class InvestigationLoop:
             for path in sorted(root.iterdir()):
                 if not path.is_file() or path.is_symlink():
                     continue
-                if path.suffix.lower() not in {".log", ".txt"}:
+                if path.suffix.lower() not in {".log", ".txt"} and ".log." not in path.name.lower():
                     continue
                 try:
                     safe_relpath(root, path.name)
