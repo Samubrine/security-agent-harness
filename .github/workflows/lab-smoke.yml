@@ -1,15 +1,15 @@
 name: Lab smoke
 
-# Builds the evaluation lab (lab/docker-compose.yml), starts the two targets and checks the
+# Builds the evaluation lab (lab/docker-compose.yml), starts the targets and checks the
 # properties lab/README.md promises (#19):
 #
-# * both targets come up and serve the banners the frozen fixtures record (OpenSSH 8.2p1 on
-#   10.77.0.11, nginx 1.18.0 on 10.77.0.12);
+# * the targets come up and serve the banners the frozen fixtures record (OpenSSH 8.2p1 on
+#   10.77.0.11, nginx 1.18.0 on 10.77.0.12), and DVWA and Juice Shop answer;
 # * labnet is `internal: true` and no service publishes a host port;
-# * a container on labnet has no route off the host.
-#
-# Replaying the Layer 1 SIEM fixtures against the lab is the next step. It waits for the Layer 1
-# collector (#18) and the lab/E2E work (#15).
+# * a container on labnet has no route off the host;
+# * Layer 1 SIEM replay: the attacker traffic in the Layer 1 fixtures is re-sent from 10.77.0.44
+#   inside labnet, the real collector reads the lab's logs, and every alert the fixtures raise
+#   for that attacker must be raised by the lab too (lab/siem-replay/).
 #
 # Not a required check. It needs Docker and takes a few minutes, so it runs nightly, on demand,
 # and on PRs that touch the lab or this workflow.
@@ -18,6 +18,8 @@ on:
   pull_request:
     paths:
       - lab/**
+      - harness/src/harness/siem/**
+      - harness/tests/fixtures/**
       - .github/workflows/lab-smoke.yml
   schedule:
     # 19:23 UTC (02:23 WIB).
@@ -38,7 +40,7 @@ jobs:
   smoke:
     name: Lab smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
@@ -185,6 +187,42 @@ jobs:
             echo "::error::dvwa docker logs missing Apache access entry"
             exit 1
           fi
+
+      # Layer 1 SIEM replay. The attacker runs on labnet as 10.77.0.44, the source the fixtures
+      # record; the collector runs on the host, as it does for a real deployment (#15).
+      - name: Set up Python for the collector
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: harness/pyproject.toml
+
+      - name: Install the harness
+        run: python -m pip install ./harness
+
+      - name: Replay the fixtures' HTTP attacks
+        run: |
+          docker run --rm --network sah-lab_labnet --ip 10.77.0.44 \
+            -v "$PWD/lab/siem-replay:/replay:ro" \
+            --entrypoint python sah-lab/harness:local /replay/attack_http.py
+
+      - name: Replay the fixtures' SSH attacks
+        run: |
+          docker run --rm --network sah-lab_labnet --ip 10.77.0.44 \
+            -v "$PWD/lab/siem-replay:/replay:ro" \
+            -v "$PWD/harness/tests/fixtures:/fixtures:ro" \
+            --entrypoint sh sah-lab/ssh:local /replay/attack_ssh.sh /fixtures
+
+      - name: Check the collector raises the fixtures' alerts
+        run: python lab/siem-replay/check.py --timeout 120
+
+      - name: Upload the collector store and lab logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lab-smoke-siem
+          path: runs/
+          retention-days: 7
 
       - name: Show target logs
         if: failure()
