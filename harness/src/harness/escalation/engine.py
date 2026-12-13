@@ -24,6 +24,7 @@ from harness.escalation.tiers import (
     APPROVAL_VALIDITY_SECONDS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,
+    PROTECTED_USERNAMES,
     canonical_action_hash,
     is_tier3_action,
     tier_for_action_type,
@@ -123,8 +124,9 @@ def _pick_observed_username(
                     val = obs.value.get(key)
                     if isinstance(val, str) and val.strip() and val.strip().lower() != "unknown":
                         candidates.append(val.strip())
+    excluded = PROTECTED_USERNAMES | {"unknown"}
     for cand in candidates:
-        if cand and cand.lower() not in {"root", "admin", "administrator", "unknown"}:
+        if cand and cand.lower() not in excluded:
             return cand
     return None
 
