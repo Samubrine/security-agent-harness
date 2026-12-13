@@ -34,8 +34,10 @@ final class ActionApprovalService
 
         $argsHash = ActionApproval::computeArgsHash($actionType, $targetAlias, $parameters);
 
-        // APR-04: at most one active approval request per action per server.
+        // APR-04: at most one active approval request per action on this alert/server.
         $existing = ActionApproval::where('user_id', $alert->user_id)
+            ->where('security_alert_id', $alert->id)
+            ->where('action_id', $actionId)
             ->where('action_type', $actionType)
             ->where('target_alias', $targetAlias)
             ->where('args_hash', $argsHash)

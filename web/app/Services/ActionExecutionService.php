@@ -79,27 +79,62 @@ class ActionExecutionService
         ?bool $passwordConfirmed = null,
     ): array {
         $approvalModel = $approvalRecord instanceof ActionApproval ? $approvalRecord : null;
+        // For persisted ActionApproval models, trust ONLY the DB password_confirmed_at stamp (never queue payload boolean).
         $effectivePasswordConfirmed = $approvalModel !== null
-            ? ($approvalModel->password_confirmed_at !== null || $passwordConfirmed === true)
+            ? $approvalModel->password_confirmed_at !== null
             : $passwordConfirmed;
         $approvalPayload = $approvalModel !== null
             ? $this->approvalModelToPayload($approvalModel, (bool) $effectivePasswordConfirmed)
             : $this->normalizeApprovalPayload($approvalRecord, $passwordConfirmed);
 
-        if ($approvalModel !== null && $approvalModel->execution_result !== null) {
-            return $this->recordLocalRefusal(
-                $alert,
-                actionId: $actionId,
-                actionType: (string) ($approvalModel->action_type ?? 'unknown'),
-                templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
-                tier: 2,
-                targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
-                status: 'denied',
-                reasons: ['approval_already_consumed'],
-                summary: "Approval {$approvalModel->id} has already been consumed.",
-                approvalId: (string) $approvalModel->id,
-                dryRun: $dryRun,
-            );
+        if ($approvalModel !== null) {
+            if (
+                $approvalModel->security_alert_id !== $alert->id
+                || $approvalModel->user_id !== $alert->user_id
+                || $approvalModel->alert_id !== $alert->alert_id
+                || $approvalModel->action_id !== $actionId
+                || $approvalModel->decision !== 'approved'
+            ) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                    templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                    tier: 2,
+                    targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                    status: 'denied',
+                    reasons: ['approval_ownership_or_decision_invalid'],
+                    summary: 'Approval model does not match this alert, owner, action ID, or approved state.',
+                    approvalId: (string) $approvalModel->id,
+                    dryRun: $dryRun,
+                );
+            }
+
+            // Atomically claim the approval row so two concurrent workers can never execute the same approval twice.
+            $claimed = ActionApproval::whereKey($approvalModel->id)
+                ->whereNull('execution_result')
+                ->update([
+                    'execution_result' => json_encode([
+                        'status' => 'executing',
+                        'claimed_at' => now()->utc()->toIso8601String(),
+                    ]),
+                ]);
+
+            if ($claimed !== 1) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                    templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                    tier: 2,
+                    targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                    status: 'denied',
+                    reasons: ['approval_already_consumed'],
+                    summary: "Approval {$approvalModel->id} has already been consumed.",
+                    approvalId: (string) $approvalModel->id,
+                    dryRun: $dryRun,
+                );
+            }
         }
 
         $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
@@ -133,47 +168,7 @@ class ActionExecutionService
         $targetAlias = (string) ($action['target_alias'] ?? $alert->host_alias);
         $approvalId = (string) ($approvalPayload['approval_id'] ?? '');
 
-        // Gate 0 (#49 C-02 & H-02): Verify persisted ActionApproval ownership/decision/single-use and prevent replay.
-        if ($approvalModel !== null) {
-            if (
-                $approvalModel->decision !== 'approved'
-                || $approvalModel->user_id !== $alert->user_id
-                || $approvalModel->alert_id !== $alert->alert_id
-                || $approvalModel->action_id !== $actionId
-            ) {
-                return $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId ?: 'unknown',
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['approval_ownership_or_decision_invalid'],
-                    summary: 'Approval model does not match alert owner, alert/action ID, or approved state (#49 C-02).',
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                    actionIndex: $actionIndex,
-                );
-            }
-
-            if ($approvalModel->execution_result !== null) {
-                return $this->recordLocalRefusal(
-                    $alert,
-                    actionId: $actionId,
-                    actionType: $actionType,
-                    templateId: $templateId ?: 'unknown',
-                    tier: 2,
-                    targetAlias: $targetAlias,
-                    status: 'denied',
-                    reasons: ['approval_already_consumed'],
-                    summary: "Approval {$approvalId} has already been consumed (#49 H-02).",
-                    approvalId: $approvalId,
-                    dryRun: $dryRun,
-                );
-            }
-        }
-
+        // Gate 0 (#49 H-02): prevent re-executing an already-executed action on this alert.
         if (($action['execution_result']['status'] ?? null) === 'executed') {
             return $this->recordLocalRefusal(
                 $alert,

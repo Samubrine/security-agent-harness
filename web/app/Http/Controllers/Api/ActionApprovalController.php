@@ -131,8 +131,9 @@ class ActionApprovalController extends Controller
             $storedParams = is_array($action['parameters'] ?? null) ? $action['parameters'] : [];
             $canonicalHash = ActionApproval::computeArgsHash($actionType, $targetAlias, $storedParams);
 
-            // Lock existing ActionApproval row under transaction to guarantee single-use resolution.
+            // Lock existing ActionApproval row scoped strictly to this security_alert_id under transaction.
             $approval = ActionApproval::where('user_id', $user->id)
+                ->where('security_alert_id', $alert->id)
                 ->where('alert_id', $alert->alert_id)
                 ->where('action_id', $actionId)
                 ->latest('created_at')
@@ -253,7 +254,7 @@ class ActionApprovalController extends Controller
                     }
                 }
                 ActionApproval::where('user_id', $user->id)
-                    ->where('alert_id', $alert->alert_id)
+                    ->where('security_alert_id', $alert->id)
                     ->where('decision', 'pending')
                     ->update(['decision' => 'declined', 'decided_at' => now()]);
             }

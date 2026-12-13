@@ -406,6 +406,7 @@ PY;
             'rollback_ttl_seconds' => 3600,
             'decision' => 'approved',
             'decided_at' => now(),
+            'password_confirmed_at' => now(),
             'expires_at' => now()->addMinutes(15),
         ]);
 
@@ -737,5 +738,61 @@ PY;
         ])->assertStatus(409)->assertJsonPath('error', 'action_not_pending');
 
         Queue::assertPushed(ExecuteApprovedActionJob::class, 1);
+    }
+
+    public function test_approvals_do_not_cross_alerts_and_unstamped_approval_model_is_refused(): void
+    {
+        Queue::fake();
+
+        $owner = User::factory()->create();
+        $alertA = $this->createAwaitingAlert($owner, alertId: 'siem-cross-a');
+        $alertB = $this->createAwaitingAlert($owner, alertId: 'siem-cross-b');
+
+        $service = app(ActionApprovalService::class);
+        $approvalA = $service->syncPendingForAlert($alertA)[0];
+        $approvalB = $service->syncPendingForAlert($alertB)[0];
+        $this->assertNotSame($approvalA->id, $approvalB->id);
+
+        // Resolving alert B MUST approve B's row and leave A's row pending.
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alertB->alert_id}/actions/act-blk-0042-02/resolve", [
+            'decision' => 'approve',
+            'current_password' => 'password',
+            'args_hash' => $approvalB->args_hash,
+        ])->assertOk()->assertJsonPath('approval_id', $approvalB->id);
+
+        $this->assertSame('pending', $approvalA->fresh()->decision);
+        $this->assertSame('approved', $approvalB->fresh()->decision);
+
+        // Unstamped approval model (password_confirmed_at === null) MUST be refused even if payload passes true.
+        Process::fake();
+        $unstamped = ActionApproval::create([
+            'user_id' => $owner->id,
+            'security_alert_id' => $alertA->id,
+            'alert_id' => $alertA->alert_id,
+            'action_id' => 'act-blk-0042-02',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => ['template_id' => 'block_ip_nftables', 'src_ip' => '198.51.100.44', 'port' => 22, 'ttl_seconds' => 3600],
+            'args_hash' => $approvalA->args_hash,
+            'prompt_shown' => 'Unstamped test',
+            'decision' => 'approved',
+            'decided_at' => now(),
+            'password_confirmed_at' => null,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+        $payload = $alertA->result_payload;
+        $payload['escalation']['proposed_actions'][0]['parameters']['template_id'] = 'block_ip_nftables';
+        $alertA->update(['result_payload' => $payload]);
+
+        $denied = app(ActionExecutionService::class)->executeApproved(
+            $alertA->fresh(),
+            'act-blk-0042-02',
+            $unstamped,
+            dryRun: true,
+            passwordConfirmed: true,
+        );
+        $this->assertSame('denied', $denied['status']);
+        $this->assertContains('password_reconfirmation_required', $denied['policy_reasons']);
+        Process::assertNothingRan();
     }
 }
