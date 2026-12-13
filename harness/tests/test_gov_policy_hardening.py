@@ -88,11 +88,18 @@ def _approval(**overrides: Any) -> ApprovalRecord:
     return ApprovalRecord(**fields)
 
 
+LIVE_HMAC_SECRET = "s" * 32
+
+
 def _run(tmp_path: Path, action: ProposedAction, approval: ApprovalRecord, **kw: Any):
     scope_path, pub, _ = _scope(tmp_path) if not (tmp_path / "scope.json").exists() else (
         tmp_path / "scope.json", tmp_path / "pub.pem", None)
     kw.setdefault("now", NOW + timedelta(minutes=2))
     kw.setdefault("evidence_ips", ["198.51.100.44"])
+    if kw.get("dry_run") is False and "approval_hmac_secret" not in kw:
+        # Live runs fail closed without an approval HMAC secret (#49), so sign the approval.
+        kw["approval_hmac_secret"] = LIVE_HMAC_SECRET
+        approval = approval.model_copy(update={"approval_hmac": compute_approval_hmac(approval, LIVE_HMAC_SECRET)})
     return execute_approved_action(action, approval, scope_path=scope_path, public_key_path=pub, **kw)
 
 
