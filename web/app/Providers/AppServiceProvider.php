@@ -116,12 +116,22 @@ class AppServiceProvider extends ServiceProvider
         Password::defaults(fn () => Password::min(15)->uncompromised());
 
         // ING-06: per token, plus a per-IP ceiling so rotating made-up tokens does not bypass it.
-        RateLimiter::for('ingest', fn (Request $request) => [
-            Limit::perMinute((int) config('agent.ingest.per_token_per_minute', 60))
-                ->by('ingest-token:'.hash('sha256', (string) $request->bearerToken())),
-            Limit::perMinute((int) config('agent.ingest.per_ip_per_minute', 120))
-                ->by('ingest-ip:'.$request->ip()),
-        ]);
+        // Requests without a Bearer token are only IP-limited so unauthenticated floods return 401
+        // instead of exhausting a shared empty-token bucket with 429.
+        RateLimiter::for('ingest', function (Request $request) {
+            $ipLimit = Limit::perMinute((int) config('agent.ingest.per_ip_per_minute', 120))
+                ->by('ingest-ip:'.$request->ip());
+            $bearer = (string) $request->bearerToken();
+            if ($bearer === '') {
+                return [$ipLimit];
+            }
+
+            return [
+                Limit::perMinute((int) config('agent.ingest.per_token_per_minute', 60))
+                    ->by('ingest-token:'.hash('sha256', $bearer)),
+                $ipLimit,
+            ];
+        });
 
         // AUD-01: authentication events. Credentials never reach the log (Audit scrubs secret-like keys).
         Event::listen(Login::class, fn (Login $e) => Audit::record('auth.login.succeeded', (int) $e->user->getAuthIdentifier()));

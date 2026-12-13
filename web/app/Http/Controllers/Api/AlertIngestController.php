@@ -11,6 +11,8 @@ use App\Support\Audit;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class AlertIngestController extends Controller
 {
@@ -44,34 +46,7 @@ class AlertIngestController extends Controller
 
         $token->forceFill(['last_used_at' => now()])->saveQuietly();
 
-        $validated = $request->validate([
-            'schema_version' => ['required', 'string', 'in:1.0'],
-            'alert_id' => ['required', 'string', 'regex:/^[A-Za-z0-9._:-]{4,128}$/'],
-            'detected_at' => ['required', 'date'],
-            'siem_source' => ['required', 'string', 'min:1', 'max:64'],
-            'rule' => ['required', 'array'],
-            'rule.id' => ['required', 'string', 'min:1', 'max:64'],
-            'rule.name' => ['required', 'string', 'min:1', 'max:200'],
-            'rule.category' => ['nullable', 'string', 'in:authentication,web_attack,port_scan,service_anomaly,vulnerability,policy_drift,other'],
-            'rule.severity' => ['required', 'string', 'in:info,low,medium,high,critical'],
-            'target' => ['required', 'array'],
-            'target.host_alias' => ['required', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
-            'target.ip' => ['nullable', 'string', 'max:64'],
-            'target.service_hint' => ['nullable', 'string', 'max:64'],
-            'target.port_hint' => ['nullable', 'integer', 'min:1', 'max:65535'],
-            'actor' => ['nullable', 'array'],
-            'actor.src_ip' => ['nullable', 'string', 'max:64'],
-            'actor.user' => ['nullable', 'string', 'max:128'],
-            'actor.user_agent' => ['nullable', 'string', 'max:512'],
-            'evidence_context' => ['required', 'array'],
-            'evidence_context.log_alias' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
-            'evidence_context.log_file' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._\/-]{1,128}$/'],
-            'evidence_context.event_count' => ['nullable', 'integer', 'min:1'],
-            'evidence_context.window_seconds' => ['nullable', 'integer', 'min:1'],
-            'evidence_context.raw_excerpt' => ['required', 'array', 'min:1', 'max:20'],
-            'evidence_context.raw_excerpt.*' => ['required', 'string', 'max:2048'],
-            'metadata' => ['nullable', 'array'],
-        ]);
+        $validated = $this->validateAlertPayload($request);
 
         // ING-02: a token speaks only for its own server.
         $server = $token->server;
@@ -107,9 +82,14 @@ class AlertIngestController extends Controller
                 'detected_at' => $validated['detected_at'],
                 'inbound_payload' => $validated,
             ]);
-        } catch (UniqueConstraintViolationException) {
+        } catch (UniqueConstraintViolationException $e) {
             // Two deliveries of the same alert raced past the check above.
-            return $this->duplicate($this->existing($token, $validated['alert_id']));
+            $raced = $this->existing($token, $validated['alert_id']);
+            if ($raced === null) {
+                throw $e;
+            }
+
+            return $this->duplicate($raced);
         }
 
         ProcessSecurityAlertJob::dispatch($alert->id);
@@ -161,5 +141,81 @@ class AlertIngestController extends Controller
             'duplicate' => true,
             'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
         ], 200);
+    }
+
+    /**
+     * Validate inbound payload strictly against docs/contracts/siem_alert_v1.schema.json.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws ValidationException
+     */
+    private function validateAlertPayload(Request $request): array
+    {
+        $payload = $request->all();
+
+        $allowedByPath = [
+            '' => ['schema_version', 'alert_id', 'detected_at', 'siem_source', 'rule', 'target', 'actor', 'evidence_context', 'metadata'],
+            'rule' => ['id', 'name', 'category', 'severity'],
+            'target' => ['host_alias', 'ip', 'service_hint', 'port_hint'],
+            'actor' => ['src_ip', 'user', 'user_agent'],
+            'evidence_context' => ['log_alias', 'log_file', 'event_count', 'window_seconds', 'raw_excerpt'],
+        ];
+
+        $unexpectedErrors = [];
+        foreach ($allowedByPath as $path => $allowed) {
+            $node = $path === '' ? $payload : ($payload[$path] ?? null);
+            if (! is_array($node) || ($path !== '' && array_is_list($node))) {
+                continue;
+            }
+            foreach (array_keys($node) as $key) {
+                if (! in_array($key, $allowed, true)) {
+                    $field = $path === '' ? (string) $key : "{$path}.{$key}";
+                    $unexpectedErrors[$field][] = "The {$field} field is not permitted by siem_alert_v1.";
+                }
+            }
+        }
+
+        if ($unexpectedErrors !== []) {
+            throw ValidationException::withMessages($unexpectedErrors);
+        }
+
+        return Validator::make($payload, [
+            'schema_version' => ['required', 'string', 'in:1.0'],
+            'alert_id' => ['required', 'string', 'regex:/^[A-Za-z0-9._:-]{4,128}$/'],
+            'detected_at' => [
+                'required',
+                'string',
+                'regex:/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/',
+                function (string $attribute, mixed $value, \Closure $fail): void {
+                    if (date_create_immutable((string) $value) === false) {
+                        $fail("The {$attribute} field must be a valid RFC 3339 date-time.");
+                    }
+                },
+            ],
+            'siem_source' => ['required', 'string', 'min:1', 'max:64'],
+            'rule' => ['required', 'array'],
+            'rule.id' => ['required', 'string', 'min:1', 'max:64'],
+            'rule.name' => ['required', 'string', 'min:1', 'max:200'],
+            'rule.category' => ['nullable', 'string', 'in:authentication,web_attack,port_scan,service_anomaly,vulnerability,policy_drift,other'],
+            'rule.severity' => ['required', 'string', 'in:info,low,medium,high,critical'],
+            'target' => ['required', 'array'],
+            'target.host_alias' => ['required', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
+            'target.ip' => ['nullable', 'string', 'max:64'],
+            'target.service_hint' => ['nullable', 'string', 'max:64'],
+            'target.port_hint' => ['nullable', 'integer', 'min:1', 'max:65535'],
+            'actor' => ['nullable', 'array'],
+            'actor.src_ip' => ['nullable', 'string', 'max:64'],
+            'actor.user' => ['nullable', 'string', 'max:128'],
+            'actor.user_agent' => ['nullable', 'string', 'max:512'],
+            'evidence_context' => ['required', 'array'],
+            'evidence_context.log_alias' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._-]{1,64}$/'],
+            'evidence_context.log_file' => ['nullable', 'string', 'regex:/^[A-Za-z0-9._\/-]{1,128}$/'],
+            'evidence_context.event_count' => ['nullable', 'integer', 'min:1'],
+            'evidence_context.window_seconds' => ['nullable', 'integer', 'min:1'],
+            'evidence_context.raw_excerpt' => ['required', 'array', 'min:1', 'max:20'],
+            'evidence_context.raw_excerpt.*' => ['required', 'string', 'max:2048'],
+            'metadata' => ['nullable', 'array'],
+        ])->validate();
     }
 }

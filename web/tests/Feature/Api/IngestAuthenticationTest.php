@@ -207,6 +207,23 @@ class IngestAuthenticationTest extends TestCase
         $this->send($payload, $token, $secret)->assertStatus(422);
     }
 
+    public function test_unknown_fields_and_non_rfc3339_timestamps_are_rejected_with_422(): void
+    {
+        [, $token, $secret] = IngestToken::issue($this->server());
+
+        $withExtraRoot = $this->alert();
+        $withExtraRoot['unexpected'] = 'nope';
+        $this->send($withExtraRoot, $token, $secret)->assertStatus(422)->assertJsonValidationErrors('unexpected');
+
+        $withExtraNested = $this->alert();
+        $withExtraNested['target']['extra'] = 'nope';
+        $this->send($withExtraNested, $token, $secret)->assertStatus(422)->assertJsonValidationErrors('target.extra');
+
+        $withLooseDate = $this->alert();
+        $withLooseDate['detected_at'] = '2026-12-13 08:15:22';
+        $this->send($withLooseDate, $token, $secret)->assertStatus(422)->assertJsonValidationErrors('detected_at');
+    }
+
     public function test_ingest_is_rate_limited_per_token(): void
     {
         config(['agent.ingest.per_token_per_minute' => 2]);
@@ -215,6 +232,22 @@ class IngestAuthenticationTest extends TestCase
         $this->send($this->alert(alertId: 'siem-rate-0001'), $token, $secret)->assertStatus(202);
         $this->send($this->alert(alertId: 'siem-rate-0002'), $token, $secret)->assertStatus(202);
         $this->send($this->alert(alertId: 'siem-rate-0003'), $token, $secret)->assertStatus(429);
+    }
+
+    public function test_unauthenticated_requests_return_401_past_the_per_token_limit(): void
+    {
+        config([
+            'agent.ingest.per_token_per_minute' => 2,
+            'agent.ingest.per_ip_per_minute' => 10,
+        ]);
+        $rawBody = json_encode($this->alert());
+
+        for ($i = 0; $i < 4; $i++) {
+            $this->call('POST', self::URI, [], [], [], [
+                'CONTENT_TYPE' => 'application/json',
+                'HTTP_ACCEPT' => 'application/json',
+            ], $rawBody)->assertStatus(401);
+        }
     }
 
     public function test_rejections_are_audited_without_secrets(): void
