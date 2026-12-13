@@ -13,6 +13,7 @@ final readonly class InvestigationResultV1
         'queued',
         'investigating',
         'filtered_noise',
+        'awaiting_review',
         'out_of_scope',
         'awaiting_approval',
         'handled',

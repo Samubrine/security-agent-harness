@@ -44,9 +44,10 @@ from harness.escalation.models import (
     ProposedAction,
     SiemAlertPayload,
 )
+from harness.escalation.engine import EscalationEngine
 from harness.escalation.router import AlertTriageQueue, RouteDecision, route_alert
 from harness.findings.validate import validate_all
-from harness.models import Finding, Observation
+from harness.models import Finding, Observation, ScopeFile
 from harness.policy.scope import load_scope
 from harness.runtime.replay import Replayer
 from harness.runtime.runner import RunRequest, execute_run
@@ -130,10 +131,10 @@ def _overall_severity(findings: list[Finding]) -> OverallSeverity:
 
 def _excerpt_from_store(store: ArtifactStore, digest: str, start: int, end: int) -> str | None:
     try:
-        raw = store.get_bytes(digest)
+        raw = store.get(digest)
         chunk = raw[start:end].decode("utf-8", errors="replace").strip()
         cleaned = " ".join(strip_control_chars(chunk).split())
-        return clamp_text(cleaned, 480) if cleaned else None
+        return clamp_text(cleaned, 440)[:500] if cleaned else None
     except Exception:  # noqa: BLE001
         return None
 
@@ -481,6 +482,7 @@ def filter_alert_run(
     planner: str,
     planner_fallback_reason: str | None = None,
     duration_ms: int | None = None,
+    scope: ScopeFile | None = None,
 ) -> InvestigationResultV1:
     """Stage C: Validate findings against SHA-256 artifacts, classify disposition, and enforce D31."""
     run_dir = Path(run_dir)
@@ -634,13 +636,15 @@ def filter_alert_run(
                 proposed_actions=[],
             )
     else:
-        pipeline_status, escalation = _build_escalation_for_threat(
+        pipeline_status, escalation = EscalationEngine().escalate(
             alert=alert,
             disposition=disposition,
             overall_severity=overall_severity,
             findings=accepted,
             observations=observations,
             run_id=run_id,
+            scope=scope,
+            store=store,
         )
 
     return InvestigationResultV1(
@@ -770,6 +774,7 @@ def investigate_alert(
             planner=used_planner,
             planner_fallback_reason=fallback_reason,
             duration_ms=elapsed_ms,
+            scope=scope,
         )
         if acquired and triage_queue is not None:
             triage_queue.complete(

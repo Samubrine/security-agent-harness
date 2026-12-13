@@ -3,6 +3,8 @@
 namespace App\Jobs;
 
 use App\Agent\Harness\RunOwnership;
+use App\Contracts\InvestigationResultV1;
+use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use App\Security\ActionApprovalService;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
@@ -151,6 +153,12 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                 $payload['pipeline_status'] = 'awaiting_review';
             }
 
+            // Validate against shared M0 InvestigationResultV1 DTO when full alert_summary is present.
+            if (isset($payload['alert_summary']) && is_array($payload['alert_summary'])) {
+                $dto = InvestigationResultV1::fromArray($payload);
+                $payload = $dto->toArray();
+            }
+
             $alert->update([
                 'pipeline_status' => $pipelineStatus,
                 'disposition' => $payload['investigation']['disposition'] ?? null,
@@ -163,6 +171,21 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             if ($pipelineStatus === 'awaiting_approval') {
                 app(ActionApprovalService::class)->syncPendingForAlert($alert->fresh());
             }
+
+            // AUD-01 / AUD-03: record immutable alert processing decision without secrets.
+            AuditLog::create([
+                'user_id' => $alert->user_id,
+                'event_type' => $pipelineStatus === 'filtered_noise' ? 'alert.filtered' : 'alert.processed',
+                'actor_type' => 'system',
+                'subject_type' => SecurityAlert::class,
+                'subject_id' => $alert->alert_id,
+                'context' => [
+                    'pipeline_status' => $pipelineStatus,
+                    'disposition' => $payload['investigation']['disposition'] ?? null,
+                    'governance_mode' => $payload['escalation']['governance_mode'] ?? null,
+                    'run_id' => $payload['investigation']['run_id'] ?? null,
+                ],
+            ]);
         } catch (Throwable $e) {
             report($e);
             $alert->update([
