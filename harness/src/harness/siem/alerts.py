@@ -1,8 +1,8 @@
 """Turn an engine detection into a ``siem_alert_v1`` document (``docs/contracts``).
 
-``SiemAlertV1`` mirrors the frozen JSON schema with ``extra="forbid"`` so a payload that would be
-refused with ``422`` by Laravel is refused here first, before it is queued for sending. The
-contract tests additionally validate built payloads against the schema file itself.
+The payload is validated through ``harness.contracts.SiemAlertPayload`` (``extra="forbid"``) so a
+payload that Laravel would refuse with ``422`` is refused here first, before it is queued for
+sending. The contract tests additionally validate built payloads against the schema file itself.
 
 Everything copied out of a log line (excerpt, user, user agent) is T3 and is bounded and stripped
 of control characters here; Layer 2 spotlights it again before any model sees it.
@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
-
+from harness.contracts import SiemAlertPayload
+from harness.escalation.models import (
+    AlertActor,
+    AlertEvidenceContext,
+    AlertRule,
+    AlertTarget,
+)
 from harness.siem.events import iso
 from harness.siem.rules import AlertChange
 from harness.util import strip_control_chars
@@ -26,55 +31,14 @@ MAX_EXCERPT_CHARS = 2048
 
 _ALIAS = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _LOG_FILE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-_ALERT_ID = r"^[A-Za-z0-9._:-]{4,128}$"
 
 
-class _Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+#: One definition of the wire contract: the canonical model in ``harness.contracts``.
+SiemAlertV1 = SiemAlertPayload
 
 
-class AlertRule(_Strict):
-    id: str = Field(min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=200)
-    category: Literal["authentication", "web_attack", "port_scan", "service_anomaly",
-                      "vulnerability", "policy_drift", "other"] | None = None
-    severity: Literal["info", "low", "medium", "high", "critical"]
-
-
-class AlertTarget(_Strict):
-    host_alias: str = Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")
-    ip: str | None = Field(default=None, max_length=64)
-    service_hint: str | None = Field(default=None, max_length=64)
-    port_hint: int | None = Field(default=None, ge=1, le=65535)
-
-
-class AlertActor(_Strict):
-    src_ip: str | None = Field(default=None, max_length=64)
-    user: str | None = Field(default=None, max_length=128)
-    user_agent: str | None = Field(default=None, max_length=512)
-
-
-class AlertEvidence(_Strict):
-    log_alias: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{1,64}$")
-    log_file: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._/-]{1,128}$")
-    event_count: int | None = Field(default=None, ge=1)
-    window_seconds: int | None = Field(default=None, ge=1)
-    raw_excerpt: list[str] = Field(min_length=1, max_length=MAX_EXCERPT_LINES)
-
-
-class SiemAlertV1(_Strict):
-    schema_version: Literal["1.0"] = SCHEMA_VERSION
-    alert_id: str = Field(pattern=_ALERT_ID)
-    detected_at: str
-    siem_source: str = Field(min_length=1, max_length=64)
-    rule: AlertRule
-    target: AlertTarget
-    actor: AlertActor | None = None
-    evidence_context: AlertEvidence
-    metadata: dict[str, Any] | None = None
-
-    def to_payload(self) -> dict[str, Any]:
-        return self.model_dump(mode="json", exclude_none=True)
+def to_payload(model: SiemAlertPayload) -> dict[str, Any]:
+    return model.model_dump(mode="json", exclude_none=True)
 
 
 def build_payload(
@@ -112,9 +76,9 @@ def build_payload(
     span = max(1, int(round(alert.last_seen - alert.first_seen)))
     window = rule.window_seconds if rule.type in {"window", "sequence"} else span
 
-    model = SiemAlertV1(
+    model = SiemAlertPayload(
         alert_id=alert.alert_id,
-        detected_at=iso(detected_at or datetime.now(UTC)),
+        detected_at=detected_at or datetime.now(UTC),
         siem_source=siem_source[:64],
         rule=AlertRule(id=rule.id, name=rule.name, category=rule.category,
                        severity=rule.severity),  # type: ignore[arg-type]
@@ -125,7 +89,7 @@ def build_payload(
             port_hint=int(port) if isinstance(port, int) and 1 <= port <= 65535 else None,
         ),
         actor=actor if actor.model_dump(exclude_none=True) else None,
-        evidence_context=AlertEvidence(
+        evidence_context=AlertEvidenceContext(
             log_alias=log_alias if log_alias and _ALIAS.match(log_alias) else None,
             log_file=log_file if log_file and _LOG_FILE.match(log_file) and ".." not in log_file
             else None,
@@ -144,7 +108,7 @@ def build_payload(
             "trust": "T3",
         },
     )
-    return model.to_payload()
+    return to_payload(model)
 
 
 def safe_alias(value: str) -> str:

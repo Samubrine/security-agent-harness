@@ -282,7 +282,8 @@ class IngestAuthenticationTest extends TestCase
         $this->send($this->alert(alertId: 'siem-after-revoke'), $t[1], $s[1])->assertStatus(401);
 
         $this->assertSame(
-            ['server.registered', 'ingest_token.issued', 'ingest_token.revoked', 'ingest.rejected'],
+            // The revoked-token 401 is an anonymous caller: logged, never written to audit_logs.
+            ['server.registered', 'ingest_token.issued', 'ingest_token.revoked'],
             AuditLog::orderBy('id')->pluck('event_type')->all(),
         );
     }

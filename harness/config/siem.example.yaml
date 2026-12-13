@@ -38,12 +38,15 @@ ingest:
     lab-web-02: {}
     dvwa: {}
     juice-shop: {}
-    docker-lab: {}     # docker_ps / listen_ports drift alerts for the lab host itself
+    docker-lab: {}     # drift alerts for the lab host itself; not a scope alias (see `sources`)
   flush_seconds: 2
 
 # The collector runs on the host (labnet is `internal: true`). Lab logs it tails as files are
 # bind-mounted by lab/docker-compose.yml under the repo-root `runs/lab-logs/<host>/` (gitignored),
-# which is ../../runs/lab-logs from this file. The rest are read with `docker logs`.
+# which is ../../runs/lab-logs from this file. `log_alias: lab-logs` and the host aliases here
+# are the same names as in tests/fixtures/scope/lab_scope.json -- except `docker-lab`: the lab
+# host is deliberately NOT a scope alias (it would make the host a scan target), so its drift
+# alerts are ingested and triaged `out_of_scope` instead of being investigated. The rest are read with `docker logs`.
 sources:
   # sshd on lab-web-01 runs as `sshd -D -e`: it logs to stderr with no syslog header and writes
   # no auth.log, so it is read from the container. Bare sshd lines take Docker's timestamp.
@@ -72,6 +75,7 @@ sources:
     container: dvwa
     format: access
     host_alias: dvwa
+    log_alias: lab-logs
     poll_seconds: 1
 
   # Juice Shop writes its morgan `combined` log to logs/access.log.<YYYY-MM-DD>, not stdout, so
@@ -82,6 +86,7 @@ sources:
     path: ../../runs/lab-logs/juice-shop/access.log.*
     format: access
     host_alias: juice-shop
+    log_alias: lab-logs
 
   # Baseline drift: new containers and new listening ports.
   - id: docker-ps

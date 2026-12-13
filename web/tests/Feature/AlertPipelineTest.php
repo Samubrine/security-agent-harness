@@ -166,7 +166,14 @@ class AlertPipelineTest extends TestCase
                 'governance_mode' => 'awaiting_user_approval',
                 'priority' => 'high',
                 'summary' => 'Paused Tier 2 block_source_ip for Owner approval.',
-                'proposed_actions' => [],
+                'proposed_actions' => [[
+                    'action_id' => 'act-block0001',
+                    'action_type' => 'block_source_ip',
+                    'risk_level' => 'MEDIUM',
+                    'policy_verdict' => 'ask',
+                    'approval_status' => 'pending',
+                    'execution_result' => ['status' => 'not_executed'],
+                ]],
             ],
             'error' => null,
         ]);

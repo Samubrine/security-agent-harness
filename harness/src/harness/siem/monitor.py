@@ -21,6 +21,7 @@ from harness.siem.collectors import (
     DockerPsSnapshotter,
     FileTailer,
     ListenPortSnapshotter,
+    _Snapshotter,
 )
 from harness.siem.config import SiemConfig, SourceConfig
 from harness.siem.ingest import IngestClient, IngestRouter, IngestSender
@@ -47,9 +48,18 @@ def build_collector(source: SourceConfig, config: SiemConfig, store: EventStore)
                                   log_file=source.log_file, cursor=cursor,
                                   initial_tail=source.initial_tail)
     if source.type == "docker_ps":
-        return DockerPsSnapshotter(source.id, source.host_alias)
+        return DockerPsSnapshotter(source.id, source.host_alias, previous=_previous(cursor))
     root = Path(source.proc_root) if source.proc_root else Path("/proc")
-    return ListenPortSnapshotter(source.id, source.host_alias, proc_root=root)
+    return ListenPortSnapshotter(source.id, source.host_alias, previous=_previous(cursor),
+                                 proc_root=root)
+
+
+def _previous(cursor: dict[str, object] | None) -> dict[str, dict[str, object]] | None:
+    """The persisted inventory of a snapshotter, so a restart diffs against it."""
+    value = cursor.get("previous") if cursor else None
+    if not isinstance(value, dict):
+        return None
+    return {str(k): dict(v) for k, v in value.items() if isinstance(v, dict)}
 
 
 class Monitor:
@@ -89,10 +99,26 @@ class Monitor:
         if self.sender is not None:
             self._spawn("ingest", self._send_loop)
 
-    def stop(self, timeout_s: float = 10.0) -> None:
+    def stop(self, timeout_s: float = 30.0) -> None:
+        """Stop in dependency order and close the store only once nothing can still use it.
+
+        Collectors go first (a ``docker logs`` call can run for its own 15 s timeout), then the
+        pipeline thread drains the queue and commits, then the HTTP sender finishes its request.
+        Closing the store or the HTTP client under a live thread is what used to raise.
+        """
         self.stop_event.set()
-        for thread in self._threads:
-            thread.join(timeout=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        stragglers: list[str] = []
+        for prefix in ("siem-collect:", "siem-pipeline", "siem-ingest"):
+            for thread in self._threads:
+                if thread.name.startswith(prefix):
+                    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if thread.is_alive():
+                        stragglers.append(thread.name)
+        if stragglers:
+            log.warning("threads still running after %.0fs, leaving the store open: %s",
+                        timeout_s, ", ".join(stragglers))
+            return
         if self.sender is not None:
             self.sender.close()
         self.store.close()
@@ -115,8 +141,19 @@ class Monitor:
     def _collect_loop(self, source: SourceConfig, collector: Collector) -> None:
         while not self.stop_event.is_set():
             try:
-                for record in collector.poll():
-                    self.queue.put(record)
+                before = collector.position()
+                records = collector.poll()
+                for index, record in enumerate(records):
+                    if not self.queue.try_put(record):
+                        # Full: rewind to just after the last record that was queued, so the
+                        # next poll reads this one and the rest again instead of skipping them.
+                        queued = records[index - 1].cursor if index else before
+                        if isinstance(collector, _Snapshotter):
+                            queued = before  # a diff is all-or-nothing
+                        collector.rewind(queued)
+                        log.warning("%s: queue full, will re-read from the saved cursor",
+                                    source.id)
+                        break
                 notes = getattr(collector, "notes", None)
                 while notes:
                     log.warning("%s: %s", source.id, notes.pop(0))

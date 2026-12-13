@@ -29,10 +29,20 @@ jobs:
       contents: write
     steps:
       - name: Download the verified distribution
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-distribution
           path: dist
+
+      - name: Verify checksums before publishing
+        run: |
+          cd dist
+          test -s SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          # Nothing may ship that the checksum file does not cover.
+          for f in *; do
+            [ "$f" = SHA256SUMS.txt ] || grep -q " \*\?${f}\$" SHA256SUMS.txt || { echo "::error::$f is not covered by SHA256SUMS.txt"; exit 1; }
+          done
 
       - name: Create or update the GitHub release
         env:

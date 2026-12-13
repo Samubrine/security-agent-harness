@@ -168,7 +168,7 @@ rules:
     type: baseline
     selection: {event.action: port_opened}
     learn: {event.action: port_listening}
-    key: [destination.port, network.transport]
+    key: [destination.ip, destination.port, network.transport]
     learning_seconds: 600
 
   - id: SIEM-DRIFT-002

@@ -41,9 +41,13 @@ jobs:
     name: Lab smoke
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        # Explicit bash gives `-e -o pipefail`: a failing left side of a pipe no longer passes.
+        shell: bash
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The harness service bind-mounts this directory read-only; it has to exist for compose to
       # create the container, even though this job never runs the harness itself.
@@ -60,6 +64,19 @@ jobs:
       - name: Validate the compose file
         run: $COMPOSE config --quiet
 
+      # A floating tag lets an upstream re-push change what the lab runs. Every image the lab
+      # pulls (not builds from ./targets) must carry a version tag, and DVWA, which only has
+      # `latest`, must also be pinned by digest.
+      - name: Check third-party images are pinned
+        run: |
+          images=$($COMPOSE config --images | sort -u)
+          echo "$images"
+          if grep -E ':latest$|^[^:@]+$' <<<"$images" | grep -v '^sah-lab/'; then
+            echo "::error::unpinned third-party image above"; exit 1
+          fi
+          grep -Eq '^\s+image: vulnerables/web-dvwa:[^@[:space:]]+@sha256:[0-9a-f]{64}$' lab/docker-compose.yml \
+            || { echo "::error::dvwa image is not pinned by digest"; exit 1; }
+
       - name: Build the lab images
         run: $COMPOSE build
 
@@ -72,6 +89,16 @@ jobs:
           internal=$(docker network inspect sah-lab_labnet --format '{{.Internal}}')
           echo "labnet internal: $internal"
           [ "$internal" = "true" ] || { echo "::error::labnet is not internal"; exit 1; }
+
+          # Nothing but the harness profile may be attached beyond the five lab containers.
+          attached=$(docker network inspect sah-lab_labnet --format '{{range .Containers}}{{.Name}} {{end}}')
+          echo "attached: $attached"
+          for c in $attached; do
+            case "$c" in
+              lab-web-01-sshd|lab-web-02-httpd|dvwa|juice-shop|lab-harness) ;;
+              *) echo "::error::unexpected container on labnet: $c"; exit 1 ;;
+            esac
+          done
 
           for c in lab-web-01-sshd lab-web-02-httpd dvwa juice-shop; do
             ports=$(docker inspect "$c" --format '{{json .NetworkSettings.Ports}}')
@@ -191,7 +218,7 @@ jobs:
       # Layer 1 SIEM replay. The attacker runs on labnet as 10.77.0.44, the source the fixtures
       # record; the collector runs on the host, as it does for a real deployment (#15).
       - name: Set up Python for the collector
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -218,7 +245,7 @@ jobs:
 
       - name: Upload the collector store and lab logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: lab-smoke-siem
           path: runs/

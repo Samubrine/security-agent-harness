@@ -33,10 +33,10 @@ jobs:
         working-directory: harness
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -61,10 +61,10 @@ jobs:
         working-directory: harness
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.13"
           cache: pip
@@ -81,10 +81,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
 
@@ -102,10 +102,10 @@ jobs:
         working-directory: web
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
           php-version: "8.4"
           extensions: pdo_sqlite, sqlite3, mbstring
@@ -118,7 +118,7 @@ jobs:
         run: vendor/bin/pint --test
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
@@ -145,10 +145,10 @@ jobs:
         working-directory: harness
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -183,10 +183,14 @@ jobs:
         run: python -m twine check dist/*
 
       - name: Create checksums
-        run: sha256sum dist/* > dist/SHA256SUMS.txt
+        # Names are relative to dist/ and the sums file is written last, so it never lists itself.
+        run: |
+          cd dist
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
 
       - name: Upload distribution artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-distribution
           path: harness/dist/
@@ -208,15 +212,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python }}
 
       - name: Download the built distribution
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-distribution
           path: dist
+
+      - name: Verify the distribution against SHA256SUMS.txt
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+
+          dist = pathlib.Path("dist")
+          listed = {}
+          for line in (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              digest, _, name = line.strip().partition("  ")
+              listed[name.lstrip("*")] = digest
+          files = sorted(p.name for p in dist.iterdir() if p.name != "SHA256SUMS.txt")
+          if not files or sorted(listed) != files:
+              raise SystemExit(f"SHA256SUMS.txt lists {sorted(listed)} but dist/ holds {files}")
+          for name in files:
+              actual = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+              if actual != listed[name]:
+                  raise SystemExit(f"checksum mismatch for {name}")
+          print("verified", ", ".join(files))
 
       - name: Install the wheel
         shell: python

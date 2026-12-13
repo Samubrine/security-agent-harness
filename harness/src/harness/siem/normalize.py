@@ -298,7 +298,7 @@ def _from_preset(record: RawRecord) -> SiemEvent:
 def _tag_injection(event: SiemEvent) -> None:
     """Instruction-shaped text in attacker-authored fields is recorded as a tag, never obeyed."""
     texts = [event.message]
-    for key in ("user.name", "url.original", "user_agent.original"):
+    for key in ("user.name", "url.original", "user_agent.original", "http.request.referrer"):
         value = event.fields.get(key)
         if isinstance(value, str):
             texts.append(value)

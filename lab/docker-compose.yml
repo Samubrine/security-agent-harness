@@ -94,7 +94,9 @@ services:
   dvwa:
     x-role: target
     # Upstream only publishes `latest` (2018-10) and `1.9` (2017-01); `latest` is the current image.
-    image: vulnerables/web-dvwa:latest
+    # Pinned by digest (resolved from the registry for `latest` on the date of this change) so a
+    # re-pushed tag cannot silently change what the lab runs. Bump tag and digest together.
+    image: vulnerables/web-dvwa:latest@sha256:dae203fe11646a86937bf04db0079adef295f426da68a92b40e3b181f337daa7
     container_name: dvwa
     hostname: dvwa
     networks:

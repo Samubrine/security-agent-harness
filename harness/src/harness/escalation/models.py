@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _StrictModel(BaseModel):
@@ -67,6 +67,13 @@ class SiemAlertPayload(_StrictModel):
     actor: AlertActor | None = None
     evidence_context: AlertEvidenceContext
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("detected_at")
+    @classmethod
+    def _detected_at_is_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("detected_at must be timezone-aware (RFC 3339 with offset)")
+        return value
 
 
 PipelineStatus = Literal[
@@ -232,6 +239,21 @@ class ProposedAction(_StrictModel):
     approval_status: ApprovalStatus
     execution_result: ActionExecutionResult
 
+    @model_validator(mode="after")
+    def _tier3_is_advisory_only(self) -> ProposedAction:
+        """GOV-01: HIGH-risk (Tier 3) actions are never allowed and never executed."""
+        if self.risk_level != "HIGH":
+            return self
+        if self.policy_verdict != "deny":
+            raise ValueError("HIGH-risk actions require policy_verdict='deny'")
+        if self.approval_status not in {"advisory", "denied_by_policy", "declined"}:
+            raise ValueError(
+                "HIGH-risk actions require approval_status advisory, denied_by_policy or declined"
+            )
+        if self.execution_result.status != "not_executed":
+            raise ValueError("HIGH-risk actions require execution_result.status='not_executed'")
+        return self
+
 
 class EscalationSection(_StrictModel):
     triggered: bool
@@ -253,3 +275,68 @@ class InvestigationResultV1(_StrictModel):
     investigation: InvestigationSection | None
     escalation: EscalationSection | None
     error: str | None = None
+
+    @model_validator(mode="after")
+    def _pipeline_status_invariants(self) -> InvestigationResultV1:
+        """Mirror the ``allOf`` if/then blocks of ``investigation_result_v1.schema.json``."""
+        status = self.pipeline_status
+        esc = self.escalation
+        actions = esc.proposed_actions if esc is not None else []
+
+        if status == "out_of_scope":
+            if self.investigation is not None:
+                raise ValueError("pipeline_status='out_of_scope' requires investigation=None")
+        elif status in {"filtered_noise", "awaiting_review", "awaiting_approval", "handled"}:
+            if self.investigation is None:
+                raise ValueError(f"pipeline_status={status!r} requires an investigation object")
+
+        if status in {"filtered_noise", "awaiting_review", "out_of_scope"}:
+            if esc is None:
+                raise ValueError(f"pipeline_status={status!r} requires an escalation object")
+            if esc.triggered or esc.governance_mode != "not_triggered" or actions:
+                raise ValueError(
+                    f"pipeline_status={status!r} requires triggered=false, "
+                    "governance_mode='not_triggered' and no proposed_actions"
+                )
+        elif status == "awaiting_approval":
+            if esc is None or not esc.triggered or esc.governance_mode != "awaiting_user_approval":
+                raise ValueError(
+                    "pipeline_status='awaiting_approval' requires triggered=true and "
+                    "governance_mode='awaiting_user_approval'"
+                )
+        elif status == "handled":
+            if (esc is None or not esc.triggered
+                    or esc.governance_mode not in {"auto_executed", "advisory", "denied"}
+                    or not actions):
+                raise ValueError(
+                    "pipeline_status='handled' requires triggered=true, a governance_mode of "
+                    "auto_executed/advisory/denied and at least one proposed action"
+                )
+
+        if esc is not None:
+            mode = esc.governance_mode
+            if mode == "awaiting_user_approval":
+                if not esc.triggered or not any(
+                    a.approval_status in {"pending", "approved"} for a in actions
+                ):
+                    raise ValueError(
+                        "governance_mode='awaiting_user_approval' requires an action whose "
+                        "approval_status is pending or approved"
+                    )
+            elif mode == "advisory":
+                if not esc.triggered or not any(
+                    a.approval_status == "advisory"
+                    and a.execution_result.status == "not_executed" for a in actions
+                ):
+                    raise ValueError(
+                        "governance_mode='advisory' requires an advisory, not_executed action"
+                    )
+            elif mode == "denied":
+                if not esc.triggered or not any(
+                    a.policy_verdict == "deny" and a.approval_status == "denied_by_policy"
+                    and a.execution_result.status == "not_executed" for a in actions
+                ):
+                    raise ValueError(
+                        "governance_mode='denied' requires a denied_by_policy, not_executed action"
+                    )
+        return self

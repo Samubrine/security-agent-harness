@@ -259,6 +259,8 @@ class EventStore:
                         (alert.last_seen, alert.event_count, json.dumps(alert.event_ids),
                          alert.alert_id),
                     )
+                    if alert.payload:
+                        _refresh_outbox_payload(conn, alert)
                 for source_id, cursor in (cursors or {}).items():
                     _put_state(conn, f"cursor:{source_id}", cursor, now)
                 for key, value in (state or {}).items():
@@ -513,6 +515,38 @@ def fts_quote(text: str) -> str:
     """
     terms = [t.replace('"', "") for t in _FTS_TOKEN.findall(text)][:16]
     return " ".join(f'"{t}"' for t in terms if t)
+
+
+def _refresh_outbox_payload(conn: sqlite3.Connection, alert: AlertRow) -> None:
+    """Fold an update into the not-yet-delivered ``siem_alert_v1`` payload of the same alert.
+
+    Once an alert is accepted (``sent_at`` set) its payload is what the receiver holds and is
+    left alone; before that the outbox copy would otherwise go out with a stale count and window.
+    """
+    row = conn.execute("SELECT payload FROM alerts WHERE alert_id = ? AND sent_at IS NULL",
+                       (alert.alert_id,)).fetchone()
+    if row is None:
+        return
+    try:
+        old = json.loads(row["payload"] or "{}")
+    except ValueError:
+        return
+    new = alert.payload
+    if not old:
+        return
+    old_ctx, new_ctx = old.get("evidence_context", {}), new.get("evidence_context", {})
+    excerpt = [*old_ctx.get("raw_excerpt", []), *new_ctx.get("raw_excerpt", [])]
+    old_ctx["raw_excerpt"] = (excerpt[-20:] or old_ctx.get("raw_excerpt", []))
+    for key in ("event_count", "window_seconds"):
+        if key in new_ctx:
+            old_ctx[key] = new_ctx[key]
+    old["evidence_context"] = old_ctx
+    meta = old.setdefault("metadata", {})
+    for key in ("last_seen", "event_ids"):
+        if key in (new.get("metadata") or {}):
+            meta[key] = new["metadata"][key]
+    conn.execute("UPDATE alerts SET payload = ? WHERE alert_id = ?",
+                 (json.dumps(old, ensure_ascii=False), alert.alert_id))
 
 
 def _put_state(conn: sqlite3.Connection, key: str, value: Any, now: str) -> None:

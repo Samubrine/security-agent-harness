@@ -12,8 +12,10 @@ use App\Support\Audit;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 class AlertIngestController extends Controller
 {
@@ -28,27 +30,43 @@ class AlertIngestController extends Controller
      *   200 alert_id already received for this server (ING-05)
      *   202 accepted; ProcessSecurityAlertJob runs asynchronously
      * 429 comes from the `ingest` rate limiter before this method runs (ING-06).
+     *
+     * Nothing is written to the database for an anonymous caller: an oversize body or an unknown
+     * bearer token is logged to the application log, not `audit_logs`, so it cannot be grown
+     * without a valid token.
      */
     public function ingest(Request $request, IngestRequestVerifier $verifier): JsonResponse
     {
         $maxBytes = (int) config('agent.ingest.max_body_bytes', 1_048_576);
-        if (strlen($request->getContent()) > $maxBytes) {
-            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => 'body_too_large']);
+        $rawBody = $request->getContent();
+        if (strlen($rawBody) > $maxBytes) {
+            Log::notice('ingest rejected before authentication', ['reason' => 'body_too_large']);
 
             return response()->json(['message' => 'Payload too large.'], 413);
         }
 
         [$token, $failure] = $verifier->verify($request);
         if ($token === null) {
-            Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => $failure]);
+            // A bearer that matches no live token is an anonymous caller: log it, never write it to
+            // the database. A real token that fails timestamp/signature checks is already a known
+            // principal (and bound by the per-token rate limit), so that rejection stays audited.
+            if ($failure === 'invalid_token') {
+                Log::notice('ingest rejected before authentication', ['reason' => $failure]);
+            } else {
+                Audit::record('ingest.rejected', null, 'anonymous', null, ['reason' => $failure]);
+            }
 
             return response()->json(['message' => 'Unauthorized ingest request.'], 401);
         }
 
         $token->forceFill(['last_used_at' => now()])->saveQuietly();
 
-        $validated = $this->validateAlertPayload($request);
-        $dto = SiemAlertV1::fromArray($validated);
+        $validated = $this->validateAlertPayload($rawBody);
+        try {
+            $dto = SiemAlertV1::fromArray($validated);
+        } catch (InvalidArgumentException $e) {
+            throw ValidationException::withMessages(['payload' => [$e->getMessage()]]);
+        }
 
         // ING-02: a token speaks only for its own server.
         $server = $token->server;
@@ -123,9 +141,28 @@ class AlertIngestController extends Controller
      */
     public function show(Request $request, string $alertId): JsonResponse
     {
-        $alert = SecurityAlert::whereBelongsTo($request->user())
-            ->where('alert_id', $alertId)
-            ->firstOrFail();
+        // `alert_id` is unique per server, not globally (ING-05), so two of the Owner's servers can
+        // each hold the same id. `?server_id=` selects one; without it an ambiguous id is refused
+        // rather than answered with whichever row happens to sort first (#47).
+        $query = SecurityAlert::whereBelongsTo($request->user())->where('alert_id', $alertId);
+        $serverId = $request->query('server_id');
+        if ($serverId !== null) {
+            if (! is_scalar($serverId) || ! ctype_digit((string) $serverId)) {
+                throw ValidationException::withMessages(['server_id' => ['The server_id must be an integer.']]);
+            }
+            $query->where('server_id', (int) $serverId);
+        }
+
+        $matches = $query->limit(2)->get();
+        if ($matches->count() > 1) {
+            return response()->json([
+                'message' => 'alert_id exists on more than one of your servers; pass ?server_id=.',
+            ], 409);
+        }
+        $alert = $matches->first();
+        if ($alert === null) {
+            abort(404);
+        }
 
         return response()->json($alert->toContractArray());
     }
@@ -152,9 +189,19 @@ class AlertIngestController extends Controller
      *
      * @throws ValidationException
      */
-    private function validateAlertPayload(Request $request): array
+    private function validateAlertPayload(string $rawBody): array
     {
-        $payload = $request->all();
+        // The signed bytes are parsed directly, not `$request->all()`: that merges the query string
+        // and form input, and turns `null`, lists and scalars into something that looks valid.
+        try {
+            $object = json_decode($rawBody, false, 64, JSON_THROW_ON_ERROR);
+            $payload = json_decode($rawBody, true, 64, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw ValidationException::withMessages(['payload' => ['The request body must be valid JSON.']]);
+        }
+        if (! $object instanceof \stdClass || ! is_array($payload)) {
+            throw ValidationException::withMessages(['payload' => ['The request body must be a JSON object.']]);
+        }
 
         $allowedByPath = [
             '' => ['schema_version', 'alert_id', 'detected_at', 'siem_source', 'rule', 'target', 'actor', 'evidence_context', 'metadata'],

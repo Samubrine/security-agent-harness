@@ -438,11 +438,13 @@ def test_log_query_provider_reads_a_real_layer1_event_store(tmp_path: Path) -> N
 
     ok = query("2026-09-15T07:00:00Z", "2026-09-15T09:00:00Z")
     assert ok.exit_status == "completed", ok
-    assert len(ok.structured["events"]) == 15
+    # 17, not 15: the two ``Failed password for user deploy`` lines now parse (a user name may
+    # contain spaces, so the whole ``user deploy`` is the name).
+    assert len(ok.structured["events"]) == 17
     # A naive timestamp is read as UTC rather than failing inside EventStore.
     naive = query("2026-09-15T07:00:00", "2026-09-15T09:00:00")
     assert naive.exit_status == "completed", naive
-    assert len(naive.structured["events"]) == 15
+    assert len(naive.structured["events"]) == 17
 
 
 def test_triage_queue_deduplicates_alerts_and_enforces_hourly_budget(tmp_path: Path) -> None:

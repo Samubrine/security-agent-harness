@@ -72,16 +72,40 @@ final readonly class InvestigationResultV1
         }
 
         $alertSummary = $payload['alert_summary'] ?? null;
-        if (! is_array($alertSummary)) {
+        if (! is_array($alertSummary) || ($alertSummary !== [] && array_is_list($alertSummary))) {
             throw new InvalidArgumentException('alert_summary must be an object.');
         }
 
-        $investigation = isset($payload['investigation']) && is_array($payload['investigation'])
-            ? $payload['investigation']
-            : null;
-        $escalation = isset($payload['escalation']) && is_array($payload['escalation'])
-            ? $payload['escalation']
-            : null;
+        // Both timestamps are timezone-aware RFC 3339 date-times, as in siem_alert_v1.
+        foreach (['detected_at', 'processed_at'] as $field) {
+            $value = $payload[$field] ?? null;
+            if (! is_string($value)
+                || ! preg_match('/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/', $value)
+                || date_create_immutable($value) === false) {
+                throw new InvalidArgumentException("{$field} must be a timezone-aware RFC 3339 date-time.");
+            }
+        }
+
+        $investigation = self::objectOrNull($payload, 'investigation');
+        $escalation = self::objectOrNull($payload, 'escalation');
+
+        if ($escalation !== null) {
+            $mode = $escalation['governance_mode'] ?? null;
+            if (! is_string($mode) || ! in_array($mode, self::GOVERNANCE_MODES, true)) {
+                throw new InvalidArgumentException('escalation.governance_mode is invalid.');
+            }
+            if (! is_bool($escalation['triggered'] ?? null)) {
+                throw new InvalidArgumentException('escalation.triggered must be a boolean.');
+            }
+        }
+        if ($investigation !== null) {
+            $disposition = $investigation['disposition'] ?? null;
+            if (! is_string($disposition) || ! in_array($disposition, self::DISPOSITIONS, true)) {
+                throw new InvalidArgumentException('investigation.disposition is invalid.');
+            }
+        }
+
+        self::assertPipelineInvariants($pipelineStatus, $investigation, $escalation);
 
         return new self(
             schemaVersion: '1.0',
@@ -94,6 +118,97 @@ final readonly class InvestigationResultV1
             escalation: $escalation,
             error: isset($payload['error']) ? (string) $payload['error'] : null,
         );
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>|null
+     */
+    private static function objectOrNull(array $payload, string $key): ?array
+    {
+        $value = $payload[$key] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (! is_array($value) || ($value !== [] && array_is_list($value))) {
+            throw new InvalidArgumentException("{$key} must be an object or null.");
+        }
+
+        return $value;
+    }
+
+    /**
+     * The `allOf` if/then blocks of investigation_result_v1.schema.json, per pipeline_status.
+     *
+     * @param  array<string, mixed>|null  $investigation
+     * @param  array<string, mixed>|null  $escalation
+     */
+    private static function assertPipelineInvariants(string $status, ?array $investigation, ?array $escalation): void
+    {
+        if ($status === 'out_of_scope' && $investigation !== null) {
+            throw new InvalidArgumentException('pipeline_status out_of_scope requires investigation=null.');
+        }
+        if (in_array($status, ['filtered_noise', 'awaiting_review', 'awaiting_approval', 'handled'], true) && $investigation === null) {
+            throw new InvalidArgumentException("pipeline_status {$status} requires an investigation object.");
+        }
+
+        $actions = is_array($escalation['proposed_actions'] ?? null) ? $escalation['proposed_actions'] : [];
+        $triggered = $escalation['triggered'] ?? null;
+        $mode = $escalation['governance_mode'] ?? null;
+
+        if (in_array($status, ['filtered_noise', 'awaiting_review', 'out_of_scope'], true)) {
+            if ($escalation === null || $triggered !== false || $mode !== 'not_triggered' || $actions !== []) {
+                throw new InvalidArgumentException("pipeline_status {$status} requires triggered=false, governance_mode=not_triggered and no proposed_actions.");
+            }
+        } elseif ($status === 'awaiting_approval') {
+            if ($escalation === null || $triggered !== true || $mode !== 'awaiting_user_approval') {
+                throw new InvalidArgumentException('pipeline_status awaiting_approval requires triggered=true and governance_mode=awaiting_user_approval.');
+            }
+        } elseif ($status === 'handled') {
+            if ($escalation === null || $triggered !== true || ! in_array($mode, ['auto_executed', 'advisory', 'denied'], true) || $actions === []) {
+                throw new InvalidArgumentException('pipeline_status handled requires triggered=true, an auto_executed/advisory/denied governance_mode and proposed_actions.');
+            }
+        }
+
+        if ($mode === 'awaiting_user_approval'
+            && ! self::anyAction($actions, fn (array $a) => in_array($a['approval_status'] ?? null, ['pending', 'approved'], true))) {
+            throw new InvalidArgumentException('governance_mode awaiting_user_approval requires a pending or approved action.');
+        }
+        if ($mode === 'advisory'
+            && ! self::anyAction($actions, fn (array $a) => ($a['approval_status'] ?? null) === 'advisory'
+                && ($a['execution_result']['status'] ?? null) === 'not_executed')) {
+            throw new InvalidArgumentException('governance_mode advisory requires an advisory, not_executed action.');
+        }
+        if ($mode === 'denied'
+            && ! self::anyAction($actions, fn (array $a) => ($a['policy_verdict'] ?? null) === 'deny'
+                && ($a['approval_status'] ?? null) === 'denied_by_policy'
+                && ($a['execution_result']['status'] ?? null) === 'not_executed')) {
+            throw new InvalidArgumentException('governance_mode denied requires a denied_by_policy, not_executed action.');
+        }
+
+        // GOV-01: HIGH-risk (Tier 3) actions are never allowed and never executed.
+        foreach ($actions as $action) {
+            if (is_array($action) && ($action['risk_level'] ?? null) === 'HIGH'
+                && (($action['policy_verdict'] ?? null) !== 'deny'
+                    || ! in_array($action['approval_status'] ?? null, ['advisory', 'denied_by_policy', 'declined'], true)
+                    || ($action['execution_result']['status'] ?? null) !== 'not_executed')) {
+                throw new InvalidArgumentException("HIGH-risk actions require policy_verdict='deny' and execution_result.status='not_executed'.");
+            }
+        }
+    }
+
+    /**
+     * @param  array<int, mixed>  $actions
+     */
+    private static function anyAction(array $actions, \Closure $test): bool
+    {
+        foreach ($actions as $action) {
+            if (is_array($action) && $test($action)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

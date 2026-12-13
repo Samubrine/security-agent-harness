@@ -137,14 +137,14 @@ class Pipeline:
 
     def _row(self, change: AlertChange) -> AlertRow:
         alert = change.alert
-        payload: dict[str, Any] = {}
-        if change.kind == "new":
-            payload = build_payload(
-                change,
-                siem_source=self.siem_source,
-                sensor=self.sensor,
-                target_ip=self.target_ips.get(alert.host),
-            )
+        # A folded update carries a payload too: the store merges it into the outbox copy while
+        # the alert has not been delivered, so what is sent reflects the final count and window.
+        payload = build_payload(
+            change,
+            siem_source=self.siem_source,
+            sensor=self.sensor,
+            target_ip=self.target_ips.get(alert.host),
+        )
         return AlertRow(
             alert_id=alert.alert_id,
             rule_id=change.rule.id,

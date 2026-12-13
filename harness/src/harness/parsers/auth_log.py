@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Callable
 
 from harness.models import EvidenceGap, EvidenceRef, Observation, ProviderExecution, TrustClass
@@ -35,13 +35,15 @@ _SYSDLOG = re.compile(
     r"^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
     r"(?P<host>\S+)\s+(?P<proc>[^:\s\[]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$"
 )
+#: An IPv4 or IPv6 address as sshd prints it (``::1``, ``2001:db8::5``, ``::ffff:10.0.0.1``).
+_ADDR = r"\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9A-Fa-f.]*:)[0-9A-Fa-f:.]+"
+#: A user name may contain spaces, so it is matched lazily up to `` from <address> port <n>``.
 _FAILED = re.compile(
-    r"Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})"
-    r" port (\d+)"
+    rf"Failed password for (?:invalid user )?(?P<user>.+?) from (?P<ip>{_ADDR}) port (\d+)"
 )
 _ACCEPTED = re.compile(
-    r"Accepted (?P<method>password|publickey|keyboard-interactive) for (?P<user>\S+) from "
-    r"(?P<ip>\d{1,3}(?:\.\d{1,3}){3}) port (\d+)"
+    rf"Accepted (?P<method>password|publickey|keyboard-interactive) for (?P<user>.+?) from "
+    rf"(?P<ip>{_ADDR}) port (\d+)"
 )
 
 _MONTHS = {
@@ -245,16 +247,23 @@ def _primary_host(events: list[_Event], fallback: str) -> str:
     return max(sorted(counts), key=lambda name: counts[name])
 
 
-def _timestamp(match: re.Match[str]) -> datetime | None:
+def _timestamp(match: re.Match[str], now: datetime | None = None) -> datetime | None:
     month = _MONTHS.get(match.group("mon"))
     if month is None:
         return None
     hour, minute, second = (int(part) for part in match.group("time").split(":"))
-    # auth.log has no year. The current UTC year is used and the assumption is stated here rather
-    # than hidden: a log from a different year will be timestamped wrongly, but consistently, and
-    # the observation still quotes the exact artifact line it came from.
-    year = datetime.now(UTC).year
-    try:
-        return datetime(year, month, int(match.group("day")), hour, minute, second, tzinfo=UTC)
-    except ValueError:
-        return None
+    # auth.log has no year, so the most recent year in which the date is not in the future is
+    # used. That keeps a Dec 31 line read on Jan 1 in the previous year, and lets Feb 29 resolve
+    # to the latest leap year instead of being dropped in a non-leap one. The assumption is stated
+    # here rather than hidden; the observation still quotes the exact artifact line.
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    limit = current + timedelta(days=1)  # tolerate clock skew between the log host and us
+    for year in range(current.year, current.year - 9, -1):
+        try:
+            stamp = datetime(year, month, int(match.group("day")), hour, minute, second,
+                             tzinfo=UTC)
+        except ValueError:
+            continue
+        if stamp <= limit:
+            return stamp
+    return None

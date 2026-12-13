@@ -46,6 +46,8 @@ CATEGORIES = frozenset(
 #: Excerpt lines kept per open window/alert. ``siem_alert_v1`` allows at most 20.
 MAX_HITS = 64
 MAX_ALERT_EVENT_IDS = 200
+#: Event-time seconds between sweeps that evict expired windows and open alerts.
+GC_INTERVAL_S = 60.0
 
 DEFAULT_RULES_FILE = Path(__file__).with_name("rules.yaml")
 
@@ -236,14 +238,19 @@ class DetectionEngine:
         self.suppressions = list(suppressions)
         self._windows: dict[tuple[str, str, str], deque[Hit]] = {}
         self._open: dict[tuple[str, str, str], OpenAlert] = {}
-        self._baseline: dict[str, set[str]] = {}
-        self._learn_start: dict[str, float] = {}
+        #: Baselines are per (rule, host): one host's ports must not teach another host's.
+        self._baseline: dict[tuple[str, str], set[str]] = {}
+        self._learn_start: dict[tuple[str, str], float] = {}
+        self._rules_by_id = {r.id: r for r in self.rules}
+        self._last_gc = 0.0
         self.watermark = 0.0
         self.suppressed = 0
 
     # ---------------------------------------------------------------- evaluation
     def evaluate(self, event: SiemEvent) -> list[AlertChange]:
         self.watermark = max(self.watermark, event.epoch)
+        if self.watermark - self._last_gc >= GC_INTERVAL_S:
+            self._evict_expired()
         changes: list[AlertChange] = []
         for rule in self.rules:
             if rule.filter and matches(rule.filter, event):
@@ -288,10 +295,16 @@ class DetectionEngine:
         if not is_selected and not matches(rule.learn, event):
             return None
         entity, fields = _entity(rule.key, event)
-        known = self._baseline.setdefault(rule.id, set())
-        start = self._learn_start.setdefault(rule.id, event.epoch)
+        scope = (rule.id, event.host)
+        known = self._baseline.setdefault(scope, set())
+        start = self._learn_start.setdefault(scope, event.epoch)
+        if matches(rule.learn, event):
+            # Only observations of the *learn* shape teach the baseline. A selected (alerting)
+            # event never does, so an alerted or suppressed value stays "new" until it is seen
+            # as a normal member of the inventory.
+            known.add(entity)
+            return None
         fire = is_selected and entity not in known and event.epoch >= start + rule.learning_seconds
-        known.add(entity)
         if not fire:
             return None
         return self._raise(rule, event, entity, fields, [Hit.of(event)])
@@ -348,6 +361,22 @@ class DetectionEngine:
             hits.popleft()
         return hits
 
+    def _evict_expired(self) -> None:
+        """Drop windows and open alerts that can no longer influence a decision."""
+        self._last_gc = self.watermark
+        for key in [k for k, hits in self._windows.items()
+                    if not hits or self._expired(k[0], hits[-1].epoch, "window_seconds")]:
+            del self._windows[key]
+        for key in [k for k, a in self._open.items()
+                    if self._expired(a.rule_id, a.last_seen, "dedup_seconds")]:
+            del self._open[key]
+
+    def _expired(self, rule_id: str, last_epoch: float, attr: str) -> bool:
+        rule = self._rules_by_id.get(rule_id)
+        if rule is None:
+            return True
+        return self.watermark - last_epoch > getattr(rule, attr)
+
     # ---------------------------------------------------------------- checkpoint
     def snapshot(self) -> dict[str, Any]:
         """Bounded engine state for the ``state`` table (stale windows/alerts are dropped)."""
@@ -367,8 +396,10 @@ class DetectionEngine:
             "watermark": self.watermark,
             "windows": windows,
             "open": open_alerts,
-            "baseline": {rid: sorted(keys) for rid, keys in self._baseline.items()},
-            "learn_start": dict(self._learn_start),
+            "baseline": [[rid, host, sorted(keys)]
+                         for (rid, host), keys in sorted(self._baseline.items())],
+            "learn_start": [[rid, host, start]
+                            for (rid, host), start in sorted(self._learn_start.items())],
             "suppressed": self.suppressed,
         }
 
@@ -384,8 +415,13 @@ class DetectionEngine:
         for aid, rid, host, entity, first, last, count, ids in data.get("open", []):
             self._open[(rid, host, entity)] = OpenAlert(aid, rid, host, entity, float(first),
                                                        float(last), int(count), list(ids))
-        self._baseline = {rid: set(keys) for rid, keys in data.get("baseline", {}).items()}
-        self._learn_start = {rid: float(v) for rid, v in data.get("learn_start", {}).items()}
+        # Older checkpoints keyed baselines by rule only; they cannot be attributed to a host and
+        # are relearned (a dict here, a list of [rule, host, ...] rows from this version on).
+        baseline, learn_start = data.get("baseline", []), data.get("learn_start", [])
+        if isinstance(baseline, list):
+            self._baseline = {(str(r), str(h)): set(keys) for r, h, keys in baseline}
+        if isinstance(learn_start, list):
+            self._learn_start = {(str(r), str(h)): float(v) for r, h, v in learn_start}
 
 
 def _entity(fields: tuple[str, ...], event: SiemEvent) -> tuple[str, dict[str, Any]]:
