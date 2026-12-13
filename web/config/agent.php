@@ -108,6 +108,11 @@ return [
         ))),
     ],
 
+    // Layer 3 Tier 2 escalation execution controls (D30, GOV-01..06).
+    'escalation' => [
+        'dry_run' => (bool) env('AEGIS_ESCALATION_DRY_RUN', true),
+    ],
+
     // Public vulnerability information: NIST National Vulnerability Database, CVE API 2.0.
     'nvd' => [
         'base_url' => env('NVD_BASE_URL', 'https://services.nvd.nist.gov/rest/json/cves/2.0'),

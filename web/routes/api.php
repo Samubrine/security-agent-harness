@@ -27,6 +27,7 @@ Route::prefix('v1/alerts')->name('api.v1.alerts.')->group(function () {
         Route::get('/', [AlertIngestController::class, 'index'])->name('index');
         Route::get('{alert_id}', [AlertIngestController::class, 'show'])->name('show');
         Route::post('{alert_id}/actions/{action_id}/resolve', [ActionApprovalController::class, 'resolve'])
+            ->middleware('throttle:20,1')
             ->name('actions.resolve');
     });
 });
