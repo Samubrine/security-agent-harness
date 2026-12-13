@@ -100,13 +100,9 @@ class ChatSessionController extends Controller
         // else happens. A double-submit or a stale tab cannot grant an approval twice (M-8).
         $claimed = DB::transaction(function () use ($session, $message): array {
             $assistant = $session->chatMessages()->where('role', 'assistant')->lockForUpdate()->findOrFail($message);
-            $action = $assistant->pending_action;
-            if (! is_array($action) || isset($action['resolved'])) {
-                return [null, null, 'That question has already been answered.'];
-            }
-            $latestId = $session->chatMessages()->orderByDesc('sequence_number')->orderByDesc('id')->value('id');
-            if ((int) $latestId !== (int) $assistant->id) {
-                return [null, null, 'That question is out of date: the conversation has moved on.'];
+            [$action, $refusal] = $this->checkActionClaimable($session, $assistant);
+            if ($refusal !== null) {
+                return [null, null, $refusal];
             }
 
             return [$assistant, $action, null];
@@ -134,18 +130,18 @@ class ChatSessionController extends Controller
             $resolution = $value;
         }
 
-        $won = DB::transaction(function () use ($assistant, $resolution): bool {
+        $claimError = DB::transaction(function () use ($session, $assistant, $resolution): ?string {
             $fresh = ChatMessage::whereKey($assistant->id)->lockForUpdate()->first();
-            $current = $fresh?->pending_action;
-            if (! is_array($current) || isset($current['resolved'])) {
-                return false;
+            [$current, $refusal] = $this->checkActionClaimable($session, $fresh);
+            if ($refusal !== null) {
+                return $refusal;
             }
             $fresh->update(['pending_action' => $current + ['resolved' => $resolution, 'resolved_at' => now()->toIso8601String()]]);
 
-            return true;
+            return null;
         });
-        if (! $won) {
-            return redirect()->to(route('chat.show', $session->id).'#latest')->with('error', 'That question has already been answered.');
+        if ($claimError !== null) {
+            return redirect()->to(route('chat.show', $session->id).'#latest')->with('error', $claimError);
         }
         if ($action['type'] === 'approval' && $resolution === 'approve') {
             // Granted only after this request won the claim, and keyed to the signed-in operator.
@@ -154,6 +150,26 @@ class ChatSessionController extends Controller
         $this->addUserMessage($session, $text);
 
         return $this->answer($request, $session, $agent);
+    }
+
+    /**
+     * Re-verify under lock that the assistant message still holds an unanswered pending_action
+     * and remains the latest message in the conversation.
+     *
+     * @return array{0: ?array<string, mixed>, 1: ?string}
+     */
+    private function checkActionClaimable(ChatSession $session, ?ChatMessage $assistant): array
+    {
+        $action = $assistant?->pending_action;
+        if (! is_array($action) || isset($action['resolved'])) {
+            return [null, 'That question has already been answered.'];
+        }
+        $latestId = $session->chatMessages()->orderByDesc('sequence_number')->orderByDesc('id')->lockForUpdate()->value('id');
+        if ((int) $latestId !== (int) $assistant->id) {
+            return [null, 'That question is out of date: the conversation has moved on.'];
+        }
+
+        return [$action, null];
     }
 
     /** The signed-in user's chats for the sidebar, most recently used first. */

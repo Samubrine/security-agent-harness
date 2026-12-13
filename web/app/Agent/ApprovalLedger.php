@@ -27,7 +27,12 @@ class ApprovalLedger
      */
     public function grant(string $skill, ?string $target, array $answers, ?int $userId = null): void
     {
-        Cache::put($this->key($skill, $target, $userId), array_values($answers), self::TTL_SECONDS);
+        $key = $this->key($skill, $target, $userId);
+        if ($key === null) {
+            return;
+        }
+
+        Cache::put($key, array_values($answers), self::TTL_SECONDS);
     }
 
     /**
@@ -35,15 +40,23 @@ class ApprovalLedger
      */
     public function take(string $skill, ?string $target, ?int $userId = null): array
     {
-        $answers = Cache::pull($this->key($skill, $target, $userId));
+        $key = $this->key($skill, $target, $userId);
+        if ($key === null) {
+            return [];
+        }
+
+        $answers = Cache::pull($key);
 
         return is_array($answers) ? array_values(array_map('boolval', $answers)) : [];
     }
 
-    private function key(string $skill, ?string $target, ?int $userId): string
+    private function key(string $skill, ?string $target, ?int $userId): ?string
     {
         $user = $userId ?? auth()->id();
+        if ($user === null) {
+            return null;
+        }
 
-        return 'approval-ledger:'.($user === null ? 'anon' : (string) $user).':'.hash('sha256', $skill.'|'.($target ?? '*'));
+        return 'approval-ledger:'.(string) $user.':'.hash('sha256', $skill.'|'.($target ?? '*'));
     }
 }

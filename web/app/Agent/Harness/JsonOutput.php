@@ -49,16 +49,27 @@ final class JsonOutput
         return null;
     }
 
+    private const IPV6_PATTERN = '~'
+        .'\[(?=[^\]]*:[^\]]*:)[0-9a-fA-F:.]+(?:%[0-9a-zA-Z._-]+)?\](?::\d+)?'
+        .'|(?<![\w:.])(?:'
+        .'(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}'
+        .'|(?:[0-9a-fA-F]{1,4}:){6}\d{1,3}(?:\.\d{1,3}){3}'
+        .'|(?:[0-9a-fA-F]{1,4}:){1,7}:(?:(?:[0-9a-fA-F]{1,4}:){0,5}(?:[0-9a-fA-F]{1,4}|\d{1,3}(?:\.\d{1,3}){3}))?'
+        .'|::(?:[0-9a-fA-F]{1,4}:){0,5}(?:[0-9a-fA-F]{1,4}|\d{1,3}(?:\.\d{1,3}){3})'
+        .')(?:%[0-9a-zA-Z._-]+)?(?![\w.])(?!(?::[0-9a-fA-F:.]))'
+        .'~';
+
     /**
      * Strip internal URLs, addresses, filesystem paths and tracebacks from text that will be stored
      * or shown to an operator (M-9).
      */
-    public static function sanitize(string $text, int $limit = 500): string
+    public static function sanitize(string $text, int $limit = 500, string $urlReplacement = '[url]'): string
     {
         $text = preg_replace('/Traceback \(most recent call last\):.*/s', '[traceback removed]', $text) ?? $text;
-        $text = preg_replace('#https?://\S+#i', '[url]', $text) ?? $text;
+        $text = preg_replace('#https?://\S+#i', $urlReplacement, $text) ?? $text;
+        $text = preg_replace(self::IPV6_PATTERN, '[address]', $text) ?? $text;
         $text = preg_replace('/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/', '[address]', $text) ?? $text;
-        $text = preg_replace('#(?:[A-Za-z]:)?[\\\\/](?:[\w.\- ]+[\\\\/])+[\w.\-]+#', '[path]', $text) ?? $text;
+        $text = preg_replace('#(?:[A-Za-z]:[\\\\/](?:[\w.\-]+(?: [\w.\-]+)*[\\\\/])*[\w.\-]+|[\\\\/](?:[\w.\-]+(?: [\w.\-]+)*[\\\\/])+[\w.\-]+)#', '[path]', $text) ?? $text;
         $text = trim(preg_replace('/\s+/', ' ', $text) ?? $text);
 
         return mb_substr($text, 0, $limit);
