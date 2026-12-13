@@ -42,6 +42,8 @@ DURABLE_SECTIONS: tuple[str, ...] = (
     "tool quirks",
     "tool behaviour",
     "tool behavior",
+    "recent lessons",
+    "investigation patterns",
     "environment facts",
     "environment notes",
     "conventions",
@@ -155,13 +157,38 @@ def is_durable_section(title: str) -> bool:
     return normalise_key(title) in DURABLE_SECTIONS
 
 
+def strip_provenance(text: str) -> str:
+    """The statement of a bullet body, without its trailing "(runs: ...)" trailer."""
+    return parse_provenance(text)[0]
+
+
+def merge_runs(line: str, extra: Sequence[str]) -> str:
+    """Add run ids to a bullet's "(runs: ...)" trailer, keeping order and dropping repeats."""
+    match = BULLET_RE.match(line)
+    if match is None:
+        return line
+    text, runs = parse_provenance(match.group("body"))
+    merged = list(runs)
+    for run in extra:
+        if run and run not in merged:
+            merged.append(run)
+    if merged == list(runs):
+        return line
+    head = line[: match.start("body")]
+    return f"{head}{text} (runs: {', '.join(merged)})"
+
+
 def dedupe_repeated_bullets(lines: Sequence[str]) -> tuple[list[str], int]:
-    """Drop repeated bullet lines, keeping the first occurrence.
+    """Drop repeated bullets, keeping the first occurrence and merging the runs of the others.
+
+    Two bullets are the same statement when they match once their provenance trailers are removed:
+    comparing whole lines made "X (runs: a)" and "X (runs: b)" distinct, which is how one lesson
+    came to fill the file. The surviving line carries every run that reported it.
 
     Only bullets are de-duplicated: headings and prose are structural, and collapsing two
     equal-looking headings would change the document's meaning rather than its size.
     """
-    seen: set[str] = set()
+    first_at: dict[str, int] = {}
     kept: list[str] = []
     removed = 0
     for line in lines:
@@ -169,13 +196,41 @@ def dedupe_repeated_bullets(lines: Sequence[str]) -> tuple[list[str], int]:
         if body is None:
             kept.append(line)
             continue
-        key = normalise_key(body)
-        if key in seen:
+        key = normalise_key(strip_provenance(body))
+        if key in first_at:
             removed += 1
+            index = first_at[key]
+            kept[index] = merge_runs(kept[index], parse_provenance(body)[1])
             continue
-        seen.add(key)
+        first_at[key] = len(kept)
         kept.append(line)
     return kept, removed
+
+
+def evict_learned_bullets(lines: Sequence[str], fits) -> tuple[list[str], int]:  # type: ignore[no-untyped-def]
+    """Drop whole bullets from learned sections, oldest (first) first, until `fits(lines)` holds.
+
+    Human-written sections are never touched: eviction is for what the harness appended. Removing a
+    whole line keeps every remaining statement intact, unlike a character clamp.
+    """
+    out = list(lines)
+    evicted = 0
+    while not fits(out):
+        victim = None
+        section = ""
+        for index, line in enumerate(out):
+            title = heading_title(line)
+            if title is not None:
+                section = title
+                continue
+            if bullet_body(line) is not None and heading_kind(section) is not None:
+                victim = index
+                break
+        if victim is None:
+            break
+        del out[victim]
+        evicted += 1
+    return out, evicted
 
 
 def collect_durable_candidates(lines: Sequence[str]) -> list[DurableCandidate]:
@@ -247,6 +302,10 @@ def hard_clamp(text: str, limit: int) -> str:
     if len(marker_bytes) >= limit:
         return data[:limit].decode("utf-8", errors="ignore")
     head = data[: limit - len(marker_bytes)].decode("utf-8", errors="ignore")
+    # Cut at a line boundary: a half-written bullet is worse than a missing one, because it reads as
+    # a complete (and false) statement on the next run.
+    if "\n" in head:
+        head = head[: head.rindex("\n") + 1]
     out = head + marker
     if len(out.encode("utf-8")) > limit:
         out = out.encode("utf-8")[:limit].decode("utf-8", errors="ignore")

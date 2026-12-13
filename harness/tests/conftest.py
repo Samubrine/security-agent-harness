@@ -164,3 +164,21 @@ class LabEnvironment:
 @pytest.fixture
 def lab_environment(tmp_path: Path) -> LabEnvironment:
     return LabEnvironment(tmp_path, FIXTURES)
+
+
+# ---------------------------------------------------------------------------------------------
+# Memory isolation. A test that runs without an explicit workspace uses the working directory, which
+# is the repository's own `MEMORY.md`. This guard restores the tracked memory files afterwards, so
+# `git status` is clean after the suite no matter which test forgot a tmp_path root.
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _repository_memory_untouched():
+    repo = Path(__file__).resolve().parents[1]
+    watched = [repo / "MEMORY.md", repo / "memory" / "BASELINE.md", repo / "memory" / "LONG_TERM.md"]
+    before = {path: path.read_bytes() for path in watched if path.is_file()}
+    yield
+    for path, data in before.items():
+        if not path.is_file() or path.read_bytes() != data:
+            path.write_bytes(data)
