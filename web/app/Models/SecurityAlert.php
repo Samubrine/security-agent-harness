@@ -30,6 +30,7 @@ class SecurityAlert extends Model
         'processed_at',
         'inbound_payload',
         'result_payload',
+        'action_receipts',
         'error_message',
     ];
 
@@ -43,6 +44,7 @@ class SecurityAlert extends Model
             'processed_at' => 'datetime',
             'inbound_payload' => 'array',
             'result_payload' => 'array',
+            'action_receipts' => 'array',
         ];
     }
 

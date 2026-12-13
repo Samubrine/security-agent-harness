@@ -269,6 +269,157 @@ def investigate_alert_cmd(
         raise typer.Exit(code=2)
 
 
+@app.command("execute-action")
+def execute_action_cmd(
+    action_file: Annotated[Path, typer.Option("--action-file", help="Path to ProposedAction JSON file.")],
+    approval_file: Annotated[Path, typer.Option("--approval-file", help="Path to ApprovalRecord JSON file.")],
+    scope: Annotated[Path, typer.Option("--scope", help="Signed Ed25519 scope record.")] = DEFAULT_SCOPE,
+    public_key: Annotated[
+        Path | None, typer.Option("--public-key", help="Ed25519 public key trust anchor.")
+    ] = None,
+    dev_embedded_key: Annotated[
+        bool,
+        typer.Option("--dev-embedded-key", help="Development only: verify scope against its embedded key."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run/--no-dry-run", help="Preview reversible execution without applying local state."),
+    ] = True,
+    state_dir: Annotated[
+        Path | None,
+        typer.Option("--state-dir", help="Optional local state directory for reversible containment markers."),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Optional path to write the ActionExecutionReceipt JSON."),
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print the immutable ActionExecutionReceipt JSON.")
+    ] = False,
+) -> None:
+    """Execute an Owner-approved Tier 2 reversible containment action (hard-refuses Tier 3 / T-09)."""
+    from harness.escalation.executors import (
+        ApprovalRecord,
+        LocalReversibleAdapter,
+        execute_approved_action,
+    )
+    from harness.escalation.models import ProposedAction
+    from harness.util import atomic_write_json, read_json
+
+    try:
+        action = ProposedAction.model_validate(read_json(action_file))
+        approval = ApprovalRecord.model_validate(read_json(approval_file))
+    except Exception as exc:  # noqa: BLE001
+        err_payload = {"error": f"invalid action or approval JSON: {exc}", "status": "denied"}
+        if json_output:
+            sys.stdout.write(json.dumps(err_payload, indent=2) + "\n")
+            sys.stdout.flush()
+        else:
+            console.print(f"[red]error:[/red] {err_payload['error']}")
+        raise typer.Exit(code=2)
+
+    adapter = LocalReversibleAdapter(state_dir=state_dir)
+    receipt = execute_approved_action(
+        action,
+        approval,
+        scope_path=scope,
+        public_key_path=public_key,
+        dev_embedded_key=dev_embedded_key,
+        dry_run=dry_run,
+        adapter=adapter,
+    )
+    if out is not None:
+        atomic_write_json(out, receipt.model_dump(mode="json"))
+
+    if json_output:
+        sys.stdout.write(receipt.model_dump_json(indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        table = Table(title=f"execute-action {receipt.action_id}", show_header=False)
+        table.add_row("receipt_id", receipt.receipt_id)
+        table.add_row("status", receipt.status)
+        table.add_row("policy_verdict", receipt.policy_verdict)
+        table.add_row("template_id", receipt.template_id)
+        table.add_row("output_summary", receipt.output_summary)
+        console.print(table)
+
+    if receipt.status != "executed":
+        raise typer.Exit(code=2)
+
+
+@app.command("rollback-action")
+def rollback_action_cmd(
+    receipt_file: Annotated[Path, typer.Option("--receipt-file", help="Path to ActionExecutionReceipt JSON file.")],
+    scope: Annotated[Path, typer.Option("--scope", help="Signed Ed25519 scope record.")] = DEFAULT_SCOPE,
+    public_key: Annotated[
+        Path | None, typer.Option("--public-key", help="Ed25519 public key trust anchor.")
+    ] = None,
+    dev_embedded_key: Annotated[
+        bool,
+        typer.Option("--dev-embedded-key", help="Development only: verify scope against its embedded key."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run/--no-dry-run", help="Preview rollback without modifying local state."),
+    ] = True,
+    state_dir: Annotated[
+        Path | None,
+        typer.Option("--state-dir", help="Optional local state directory for rollback markers."),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Optional path to write the RollbackReceipt JSON."),
+    ] = None,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Print the immutable RollbackReceipt JSON.")
+    ] = False,
+) -> None:
+    """Reverse a previously executed Tier 2 action using its immutable receipt."""
+    from harness.escalation.executors import (
+        ActionExecutionReceipt,
+        LocalReversibleAdapter,
+        rollback_action,
+    )
+    from harness.util import atomic_write_json, read_json
+
+    try:
+        receipt = ActionExecutionReceipt.model_validate(read_json(receipt_file))
+    except Exception as exc:  # noqa: BLE001
+        err_payload = {"error": f"invalid receipt JSON: {exc}", "status": "denied"}
+        if json_output:
+            sys.stdout.write(json.dumps(err_payload, indent=2) + "\n")
+            sys.stdout.flush()
+        else:
+            console.print(f"[red]error:[/red] {err_payload['error']}")
+        raise typer.Exit(code=2)
+
+    adapter = LocalReversibleAdapter(state_dir=state_dir)
+    rb_receipt = rollback_action(
+        receipt,
+        scope_path=scope,
+        public_key_path=public_key,
+        dev_embedded_key=dev_embedded_key,
+        dry_run=dry_run,
+        adapter=adapter,
+    )
+    if out is not None:
+        atomic_write_json(out, rb_receipt.model_dump(mode="json"))
+
+    if json_output:
+        sys.stdout.write(rb_receipt.model_dump_json(indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        table = Table(title=f"rollback-action {rb_receipt.action_id}", show_header=False)
+        table.add_row("rollback_id", rb_receipt.rollback_id)
+        table.add_row("status", rb_receipt.status)
+        table.add_row("rollback_action", rb_receipt.rollback_action)
+        table.add_row("output_summary", rb_receipt.output_summary)
+        console.print(table)
+
+    if rb_receipt.status != "rolled_back":
+        raise typer.Exit(code=2)
+
+
 @app.command()
 def skills(
     json_output: Annotated[bool, typer.Option("--json", help="Print the skills as JSON.")] = False,

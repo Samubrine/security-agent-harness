@@ -1,0 +1,637 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\SecurityAlert;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Str;
+
+/**
+ * Layer 3 Laravel Execution Bridge (Issue #13).
+ *
+ * Invoked after Owner approval resolution (Issue #14 handles auth/RBAC/password confirmation)
+ * to execute allowlisted Tier 2 reversible containment actions via `harness execute-action`
+ * and reverse them via `harness rollback-action`.
+ *
+ * Defense-in-depth invariants enforced here before spawning Python:
+ *   - Tier 3 actions (`HIGH`, `harden_service_config`, `isolate_host`) are HARD-REFUSED (`T-09`).
+ *   - Expired approvals (`expires_at` in the past) are rejected (`APR-03`).
+ *   - Non-allowlisted templates or raw shell parameter keys are refused (`T-12`).
+ *   - Execution and rollback receipts are persisted immutably in `security_alerts.action_receipts`
+ *     while keeping `result_payload` strictly compliant with `investigation_result_v1.schema.json`.
+ */
+class ActionExecutionService
+{
+    /** @var list<string> */
+    private const TIER3_ACTION_TYPES = [
+        'harden_service_config',
+        'isolate_host',
+    ];
+
+    /** @var list<string> */
+    private const TIER2_ACTION_TYPES = [
+        'block_source_ip',
+        'revoke_user_session',
+        'isolate_container',
+        'stop_lab_service',
+    ];
+
+    /** @var list<string> */
+    private const ALLOWLISTED_TIER2_TEMPLATES = [
+        'block_ip_nftables',
+        'block_ip_waf',
+        'rate_limit_route',
+        'revoke_session',
+        'disable_compromised_account',
+        'isolate_container',
+        'stop_lab_service',
+    ];
+
+    /** @var list<string> */
+    private const FORBIDDEN_SHELL_KEYS = [
+        'cmd',
+        'command',
+        'shell',
+        'script',
+        'exec',
+        'argv',
+        'raw_command',
+        'bash',
+        'sh',
+    ];
+
+    /**
+     * Execute an Owner-approved Tier 2 action and persist its immutable audit receipt.
+     *
+     * @param  array<string, mixed>  $approvalRecord
+     * @return array<string, mixed>
+     */
+    public function executeApproved(
+        SecurityAlert $alert,
+        string $actionId,
+        array $approvalRecord,
+        bool $dryRun = true,
+    ): array {
+        $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
+        $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
+        $actionIndex = $this->findActionIndex($proposedActions, $actionId);
+
+        if ($actionIndex === null) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: 'unknown',
+                templateId: 'unknown',
+                tier: 3,
+                targetAlias: $alert->host_alias,
+                status: 'denied',
+                reasons: ['action_not_found'],
+                summary: "Proposed action {$actionId} was not found on alert {$alert->alert_id}.",
+                approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
+                dryRun: $dryRun,
+            );
+        }
+
+        $action = $proposedActions[$actionIndex];
+        $actionType = (string) ($action['action_type'] ?? '');
+        $riskLevel = (string) ($action['risk_level'] ?? 'HIGH');
+        $params = is_array($action['parameters'] ?? null) ? $action['parameters'] : [];
+        $templateId = (string) ($params['template_id'] ?? '');
+        $targetAlias = (string) ($action['target_alias'] ?? $alert->host_alias);
+        $approvalId = (string) ($approvalRecord['approval_id'] ?? '');
+
+        // Gate 1 (T-09): Hard-refuse Tier 3 actions — zero execution path.
+        if (
+            $riskLevel === 'HIGH'
+            || in_array($actionType, self::TIER3_ACTION_TYPES, true)
+            || ((int) ($params['tier'] ?? 0)) === 3
+        ) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId ?: 'advisory',
+                tier: 3,
+                targetAlias: $targetAlias,
+                status: 'denied',
+                reasons: ['tier3_no_execution_path', 'tier3_execution_refused'],
+                summary: 'Hard-refused (T-09): Tier 3 host-wide OS mutations have no system execution path.',
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+                actionIndex: $actionIndex,
+            );
+        }
+
+        if (! in_array($actionType, self::TIER2_ACTION_TYPES, true)) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId ?: 'unknown',
+                tier: (int) ($params['tier'] ?? 0),
+                targetAlias: $targetAlias,
+                status: 'denied',
+                reasons: ['not_tier2_action'],
+                summary: "Only Tier 2 reversible containment actions can be executed via execute-action (got {$actionType}).",
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+                actionIndex: $actionIndex,
+            );
+        }
+
+        // Gate 2 (T-12): Template allowlist & raw-shell guard.
+        if (! in_array($templateId, self::ALLOWLISTED_TIER2_TEMPLATES, true)) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId ?: 'unknown',
+                tier: 2,
+                targetAlias: $targetAlias,
+                status: 'denied',
+                reasons: ['template_validation_failed', 'unknown_template_id'],
+                summary: "Denied (T-12): template_id '{$templateId}' is not on the Tier 2 allowlist.",
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+                actionIndex: $actionIndex,
+            );
+        }
+
+        foreach (array_keys($params) as $key) {
+            if (in_array(strtolower((string) $key), self::FORBIDDEN_SHELL_KEYS, true)) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId,
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['template_validation_failed', 'forbidden_raw_shell_parameter'],
+                    summary: "Denied (T-12): forbidden raw shell parameter '{$key}' rejected.",
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                );
+            }
+        }
+
+        // Gate 3 (APR-03): Enforce approval & proposal TTL expiry before invoking Python.
+        $now = CarbonImmutable::now('UTC');
+        $approvalExpires = $this->parseTimestamp($approvalRecord['expires_at'] ?? null);
+        if ($approvalExpires === null || $now->greaterThan($approvalExpires)) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId,
+                tier: 2,
+                targetAlias: $targetAlias,
+                status: 'expired',
+                reasons: ['approval_expired'],
+                summary: 'Approval record TTL has elapsed (APR-03); request a fresh Owner approval.',
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+                actionIndex: $actionIndex,
+            );
+        }
+
+        $actionExpires = $this->parseTimestamp($params['expires_at'] ?? null);
+        if ($actionExpires !== null && $now->greaterThan($actionExpires)) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId,
+                tier: 2,
+                targetAlias: $targetAlias,
+                status: 'expired',
+                reasons: ['action_proposal_expired'],
+                summary: 'Proposed action TTL has elapsed; re-run Layer 2/3 before executing.',
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+                actionIndex: $actionIndex,
+            );
+        }
+
+        // Delegate verified execution to `python -m harness.cli execute-action --json`.
+        $receipt = $this->invokeHarnessExecute($alert, $action, $approvalRecord, $dryRun);
+        $this->persistExecutionReceipt($alert, $actionIndex, $receipt);
+
+        return $receipt;
+    }
+
+    /**
+     * Roll back a previously executed Tier 2 action via `python -m harness.cli rollback-action --json`.
+     *
+     * @return array<string, mixed>
+     */
+    public function rollbackExecuted(
+        SecurityAlert $alert,
+        string $receiptId,
+        bool $dryRun = true,
+    ): array {
+        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
+        $targetReceipt = null;
+        foreach ($receipts as $entry) {
+            if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'executed') {
+                $targetReceipt = $entry;
+                break;
+            }
+        }
+
+        if ($targetReceipt === null) {
+            $denied = $this->makeLocalRollbackReceipt(
+                receiptId: $receiptId,
+                actionId: 'unknown',
+                targetAlias: $alert->host_alias,
+                rollbackAction: 'none',
+                status: 'denied',
+                reasons: ['receipt_not_found_or_not_executed'],
+                summary: "Executed Tier 2 receipt {$receiptId} was not found on alert {$alert->alert_id}.",
+                dryRun: $dryRun,
+            );
+            $this->appendReceipt($alert, $denied);
+
+            return $denied;
+        }
+
+        $rbReceipt = $this->invokeHarnessRollback($alert, $targetReceipt, $dryRun);
+        $this->appendReceipt($alert, $rbReceipt);
+
+        return $rbReceipt;
+    }
+
+    /**
+     * @param  array<string, mixed>  $action
+     * @param  array<string, mixed>  $approvalRecord
+     * @return array<string, mixed>
+     */
+    private function invokeHarnessExecute(
+        SecurityAlert $alert,
+        array $action,
+        array $approvalRecord,
+        bool $dryRun,
+    ): array {
+        $harness = config('agent.harness');
+        $harnessRoot = (string) ($harness['root'] ?? base_path('../harness'));
+        $workDir = storage_path('app/harness-actions');
+        if (! is_dir($workDir)) {
+            mkdir($workDir, 0775, true);
+        }
+
+        $suffix = Str::lower(Str::random(8));
+        $actionFile = $workDir.DIRECTORY_SEPARATOR.'action-'.$suffix.'.json';
+        $approvalFile = $workDir.DIRECTORY_SEPARATOR.'approval-'.$suffix.'.json';
+
+        file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
+        file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
+
+        try {
+            $command = [
+                (string) ($harness['python'] ?? 'python'),
+                '-m', 'harness.cli', 'execute-action',
+                '--action-file', $actionFile,
+                '--approval-file', $approvalFile,
+                '--scope', (string) ($harness['scope'] ?? ''),
+                '--public-key', (string) ($harness['public_key'] ?? ''),
+                $dryRun ? '--dry-run' : '--no-dry-run',
+                '--json',
+            ];
+
+            $result = Process::path($harnessRoot)
+                ->env([
+                    'PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src',
+                    'PYTHONIOENCODING' => 'utf-8',
+                    'COLUMNS' => '400',
+                ])
+                ->timeout((int) ($harness['timeout'] ?? 120))
+                ->run($command);
+
+            $parsed = $this->parseJsonObject($result->output());
+            if (is_array($parsed) && isset($parsed['receipt_id'], $parsed['status'])) {
+                return $parsed;
+            }
+
+            $err = trim($result->errorOutput()) ?: trim($result->output()) ?: 'Harness execute-action failed.';
+
+            return $this->makeLocalReceipt(
+                actionId: (string) ($action['action_id'] ?? 'unknown'),
+                alertId: $alert->alert_id,
+                actionType: (string) ($action['action_type'] ?? 'unknown'),
+                templateId: (string) ($action['parameters']['template_id'] ?? 'unknown'),
+                tier: 2,
+                targetAlias: (string) ($action['target_alias'] ?? $alert->host_alias),
+                status: 'failed',
+                reasons: ['harness_process_failed'],
+                summary: Str::limit(preg_replace('/\s+/', ' ', $err) ?: 'Harness execute-action failed.', 500),
+                approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
+                dryRun: $dryRun,
+            );
+        } finally {
+            @unlink($actionFile);
+            @unlink($approvalFile);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $receipt
+     * @return array<string, mixed>
+     */
+    private function invokeHarnessRollback(
+        SecurityAlert $alert,
+        array $receipt,
+        bool $dryRun,
+    ): array {
+        $harness = config('agent.harness');
+        $harnessRoot = (string) ($harness['root'] ?? base_path('../harness'));
+        $workDir = storage_path('app/harness-actions');
+        if (! is_dir($workDir)) {
+            mkdir($workDir, 0775, true);
+        }
+
+        $receiptFile = $workDir.DIRECTORY_SEPARATOR.'receipt-'.Str::lower(Str::random(8)).'.json';
+        file_put_contents($receiptFile, json_encode($receipt, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
+
+        try {
+            $command = [
+                (string) ($harness['python'] ?? 'python'),
+                '-m', 'harness.cli', 'rollback-action',
+                '--receipt-file', $receiptFile,
+                '--scope', (string) ($harness['scope'] ?? ''),
+                '--public-key', (string) ($harness['public_key'] ?? ''),
+                $dryRun ? '--dry-run' : '--no-dry-run',
+                '--json',
+            ];
+
+            $result = Process::path($harnessRoot)
+                ->env([
+                    'PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src',
+                    'PYTHONIOENCODING' => 'utf-8',
+                    'COLUMNS' => '400',
+                ])
+                ->timeout((int) ($harness['timeout'] ?? 120))
+                ->run($command);
+
+            $parsed = $this->parseJsonObject($result->output());
+            if (is_array($parsed) && isset($parsed['rollback_id'], $parsed['status'])) {
+                return $parsed;
+            }
+
+            $err = trim($result->errorOutput()) ?: trim($result->output()) ?: 'Harness rollback-action failed.';
+
+            return $this->makeLocalRollbackReceipt(
+                receiptId: (string) ($receipt['receipt_id'] ?? 'unknown'),
+                actionId: (string) ($receipt['action_id'] ?? 'unknown'),
+                targetAlias: (string) ($receipt['target_alias'] ?? $alert->host_alias),
+                rollbackAction: (string) ($receipt['rollback_action'] ?? 'none'),
+                status: 'failed',
+                reasons: ['harness_rollback_failed'],
+                summary: Str::limit(preg_replace('/\s+/', ' ', $err) ?: 'Harness rollback-action failed.', 500),
+                dryRun: $dryRun,
+            );
+        } finally {
+            @unlink($receiptFile);
+        }
+    }
+
+    /**
+     * @param  list<string>  $reasons
+     * @return array<string, mixed>
+     */
+    private function recordLocalRefusal(
+        SecurityAlert $alert,
+        string $actionId,
+        string $actionType,
+        string $templateId,
+        int $tier,
+        string $targetAlias,
+        string $status,
+        array $reasons,
+        string $summary,
+        string $approvalId,
+        bool $dryRun,
+        ?int $actionIndex = null,
+    ): array {
+        $receipt = $this->makeLocalReceipt(
+            actionId: $actionId,
+            alertId: $alert->alert_id,
+            actionType: $actionType,
+            templateId: $templateId,
+            tier: $tier,
+            targetAlias: $targetAlias,
+            status: $status,
+            reasons: $reasons,
+            summary: $summary,
+            approvalId: $approvalId,
+            dryRun: $dryRun,
+        );
+
+        if ($actionIndex !== null) {
+            $this->persistExecutionReceipt($alert, $actionIndex, $receipt);
+        } else {
+            $this->appendReceipt($alert, $receipt);
+        }
+
+        return $receipt;
+    }
+
+    /**
+     * @param  array<string, mixed>  $receipt
+     */
+    private function persistExecutionReceipt(SecurityAlert $alert, int $actionIndex, array $receipt): void
+    {
+        $payload = is_array($alert->result_payload) ? $alert->result_payload : [];
+        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
+        $receipts[] = $receipt;
+
+        if (isset($payload['escalation']['proposed_actions'][$actionIndex])) {
+            $action = &$payload['escalation']['proposed_actions'][$actionIndex];
+            $status = (string) ($receipt['status'] ?? 'failed');
+
+            if ($status === 'executed') {
+                $action['approval_status'] = 'approved';
+                $action['execution_result'] = [
+                    'status' => 'executed',
+                    'executed_at' => $receipt['executed_at'] ?? now()->utc()->toIso8601String(),
+                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Executed.'), 600),
+                    'artifact_sha256' => $receipt['receipt_sha256'] ?? null,
+                ];
+            } elseif ($status === 'denied' && (($action['risk_level'] ?? '') !== 'HIGH')) {
+                $action['approval_status'] = 'denied_by_policy';
+                $action['execution_result'] = [
+                    'status' => 'not_executed',
+                    'executed_at' => null,
+                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Denied by policy.'), 600),
+                    'artifact_sha256' => null,
+                ];
+            } else {
+                // Keep HIGH/Tier 3 actions at advisory/not_executed and expired Tier 2 actions at not_executed.
+                $action['execution_result']['status'] = 'not_executed';
+                $action['execution_result']['executed_at'] = null;
+                $action['execution_result']['output_summary'] = Str::limit(
+                    (string) ($receipt['output_summary'] ?? $action['execution_result']['output_summary'] ?? ''),
+                    600,
+                );
+            }
+            unset($action);
+
+            $actions = $payload['escalation']['proposed_actions'];
+            $hasPending = false;
+            $hasAdvisory = false;
+            foreach ($actions as $item) {
+                if (($item['approval_status'] ?? null) === 'pending') {
+                    $hasPending = true;
+                }
+                if (($item['approval_status'] ?? null) === 'advisory') {
+                    $hasAdvisory = true;
+                }
+            }
+
+            if (! $hasPending && ($payload['pipeline_status'] ?? null) === 'awaiting_approval') {
+                $payload['pipeline_status'] = 'handled';
+                $payload['escalation']['governance_mode'] = $hasAdvisory ? 'advisory' : 'auto_executed';
+            }
+        }
+
+        $alert->update([
+            'pipeline_status' => $payload['pipeline_status'] ?? $alert->pipeline_status,
+            'result_payload' => $payload,
+            'action_receipts' => $receipts,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $entry
+     */
+    private function appendReceipt(SecurityAlert $alert, array $entry): void
+    {
+        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
+        $receipts[] = $entry;
+        $alert->update(['action_receipts' => $receipts]);
+    }
+
+    /**
+     * @param  list<array<string, mixed>>  $actions
+     */
+    private function findActionIndex(array $actions, string $actionId): ?int
+    {
+        foreach ($actions as $idx => $action) {
+            if (($action['action_id'] ?? null) === $actionId) {
+                return (int) $idx;
+            }
+        }
+
+        return null;
+    }
+
+    private function parseTimestamp(mixed $value): ?CarbonImmutable
+    {
+        if (! is_string($value) || trim($value) === '') {
+            return null;
+        }
+        try {
+            return CarbonImmutable::parse($value)->utc();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function parseJsonObject(string $output): ?array
+    {
+        $start = strpos($output, '{');
+        $end = strrpos($output, '}');
+        if ($start === false || $end === false) {
+            return null;
+        }
+        $decoded = json_decode(substr($output, $start, $end - $start + 1), true);
+
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * @param  list<string>  $reasons
+     * @return array<string, mixed>
+     */
+    private function makeLocalReceipt(
+        string $actionId,
+        string $alertId,
+        string $actionType,
+        string $templateId,
+        int $tier,
+        string $targetAlias,
+        string $status,
+        array $reasons,
+        string $summary,
+        string $approvalId,
+        bool $dryRun,
+    ): array {
+        $body = [
+            'schema_version' => '1.0',
+            'receipt_id' => 'rcpt-'.Str::lower(Str::random(10)),
+            'action_id' => $actionId,
+            'alert_id' => $alertId,
+            'action_type' => $actionType,
+            'template_id' => $templateId,
+            'tier' => $tier,
+            'target_alias' => $targetAlias,
+            'status' => $status,
+            'policy_verdict' => 'deny',
+            'policy_reasons' => $reasons,
+            'executed_at' => null,
+            'ttl_seconds' => null,
+            'rollback_due_at' => null,
+            'rollback_action' => null,
+            'rollback_params' => [],
+            'args_sha256' => null,
+            'approval_id' => $approvalId ?: null,
+            'dry_run' => $dryRun,
+            'adapter' => 'laravel_policy_guard',
+            'command_preview' => [],
+            'output_summary' => Str::limit($summary, 600),
+        ];
+        $body['receipt_sha256'] = 'sha256:'.hash('sha256', (string) json_encode($body, JSON_UNESCAPED_SLASHES));
+
+        return $body;
+    }
+
+    /**
+     * @param  list<string>  $reasons
+     * @return array<string, mixed>
+     */
+    private function makeLocalRollbackReceipt(
+        string $receiptId,
+        string $actionId,
+        string $targetAlias,
+        string $rollbackAction,
+        string $status,
+        array $reasons,
+        string $summary,
+        bool $dryRun,
+    ): array {
+        $body = [
+            'schema_version' => '1.0',
+            'rollback_id' => 'rbk-'.Str::lower(Str::random(10)),
+            'receipt_id' => $receiptId,
+            'action_id' => $actionId,
+            'target_alias' => $targetAlias,
+            'rollback_action' => $rollbackAction,
+            'rollback_params' => [],
+            'status' => $status,
+            'policy_verdict' => 'deny',
+            'policy_reasons' => $reasons,
+            'rolled_back_at' => null,
+            'dry_run' => $dryRun,
+            'adapter' => 'laravel_policy_guard',
+            'command_preview' => [],
+            'output_summary' => Str::limit($summary, 600),
+        ];
+        $body['receipt_sha256'] = 'sha256:'.hash('sha256', (string) json_encode($body, JSON_UNESCAPED_SLASHES));
+
+        return $body;
+    }
+}
