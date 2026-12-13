@@ -322,6 +322,7 @@ class ActionExecutionTest extends TestCase
             'rollback_ttl_seconds' => 3600,
             'decision' => 'approved',
             'decided_at' => now()->utc(),
+            'password_confirmed_at' => now()->utc(),
             'expires_at' => now()->utc()->addMinutes(10),
         ]);
 
