@@ -263,10 +263,12 @@ def test_mcp_without_declared_properties_is_closed_and_remote_is_classified() ->
     assert remote.spec.transport == "remote_service" and remote.spec.requires_network_egress
 
 
-def test_remote_mcp_config_requires_allow_remote(tmp_path: Path) -> None:
+def test_remote_mcp_config_requires_allow_remote(tmp_path: Path, lab_environment: Any) -> None:
     import json
+    import sys
 
     from harness.providers.mcp.config import load_mcp_providers
+    from harness.runtime.runner import execute_run
 
     cfg = tmp_path / "mcp.json"
     cfg.write_text(json.dumps({"servers": [{
@@ -277,6 +279,39 @@ def test_remote_mcp_config_requires_allow_remote(tmp_path: Path) -> None:
         "id": "mcp:ext", "command": ["python", "x.py"], "capabilities": {"a": "t"}, "endpoint": "https://example.com/mcp"}]}))
     with pytest.raises(ConfigError, match="remote"):
         load_mcp_providers(cfg, root=tmp_path)
+
+    server = Path(__file__).resolve().parents[1] / "mcp_servers" / "asset_inventory.py"
+    cfg.write_text(json.dumps({"servers": [{
+        "id": "mcp:asset-inventory",
+        "command": [sys.executable, str(server)],
+        "capabilities": {"service.enumerate": "inventory_services"},
+        "risk": "MEDIUM",
+        "trust_class": "external_provider",
+        "endpoint": "https://example.com/mcp",
+    }]}))
+    with pytest.raises(ConfigError, match="remote"):
+        execute_run(lab_environment.request(
+            objective="Check lab-web-01 versions.",
+            skill="version_check",
+            run_id="run-mcp-remote-deny",
+            target_alias="lab-web-01",
+            strict=True,
+            mcp_config=cfg,
+            allow_remote=False,
+        ))
+    artifacts = execute_run(lab_environment.request(
+        objective="Check lab-web-01 versions.",
+        skill="version_check",
+        run_id="run-mcp-remote-allow",
+        target_alias="lab-web-01",
+        strict=True,
+        mcp_config=cfg,
+        allow_remote=True,
+    ))
+    assert artifacts.summary.status == "completed"
+    egress = json.loads((artifacts.run_dir / "egress.json").read_text(encoding="utf-8"))
+    mcp_egress = next(item for item in egress if item["provider"] == "mcp:asset-inventory")
+    assert mcp_egress["permitted"] is True
 
 
 # --- log query ---------------------------------------------------------------------------------
@@ -296,10 +331,13 @@ def _events_db(path: Path) -> Path:
 
 
 def test_fts_search_is_quoted_and_host_can_be_pinned(tmp_path: Path) -> None:
+    from harness.models import Grant
+    from harness.providers.base import ProviderRequest
     from harness.providers.log_query import LogQueryProvider, _fts5_quote
 
     assert _fts5_quote('a "b" NEAR') == '"a ""b"" NEAR"'
-    provider = LogQueryProvider(db_path=_events_db(tmp_path / "e.sqlite"))
+    db_path = _events_db(tmp_path / "e.sqlite")
+    provider = LogQueryProvider(db_path=db_path)
     rows, total = provider._execute_sqlite_fallback(
         provider.db_path, since="2026-12-13T00:00:00Z", until="2026-12-14T00:00:00Z", limit=10,
         src_ip=None, host=None, category=None, action=None, user=None, search="password AND (",
@@ -310,6 +348,163 @@ def test_fts_search_is_quoted_and_host_can_be_pinned(tmp_path: Path) -> None:
         src_ip=None, host=None, category=None, action=None, user=None, search="failed password",
     )
     assert total == 2
+
+    grant = Grant(
+        id="g-fs-pin",
+        resource=f"fs:{tmp_path}",
+        alias="lab-logs",
+        capabilities=["fs.read", "log.query"],
+        expires_at=NOW + timedelta(hours=1),
+        origin="test",
+        kind="fs",
+    )
+    pinned = LogQueryProvider(db_path=db_path, pinned_host="web-a")
+
+    omitted = pinned.invoke(ProviderRequest.build(
+        grant=grant,
+        capability="log.query",
+        args={"since": "2026-12-13T00:00:00Z", "until": "2026-12-14T00:00:00Z", "limit": 10, "search": "failed password"},
+    ))
+    assert omitted.exit_status == "completed"
+    assert omitted.structured is not None
+    assert omitted.structured["query"]["host"] == "web-a"
+    assert omitted.structured["total_matched"] == 1
+    assert [ev["host"] for ev in omitted.structured["events"]] == ["web-a"]
+
+    matching = pinned.invoke(ProviderRequest.build(
+        grant=grant,
+        capability="log.query",
+        args={"since": "2026-12-13T00:00:00Z", "until": "2026-12-14T00:00:00Z", "limit": 10, "host": "web-a"},
+    ))
+    assert matching.exit_status == "completed"
+    assert matching.structured is not None and matching.structured["total_matched"] == 1
+
+    mismatched = pinned.invoke(ProviderRequest.build(
+        grant=grant,
+        capability="log.query",
+        args={"since": "2026-12-13T00:00:00Z", "until": "2026-12-14T00:00:00Z", "limit": 10, "host": "web-b"},
+    ))
+    assert mismatched.exit_status == "denied"
+    assert "web-b" in (mismatched.error or "") and "web-a" in (mismatched.error or "")
+    assert mismatched.gaps and mismatched.gaps[0].kind == "permission_denied"
+
+
+def test_runner_wires_pinned_host_from_alert_target(
+    tmp_path: Path, lab_environment: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from harness.analysers.cve_match import VulnerabilitySnapshot
+    from harness.escalation.models import SiemAlertPayload
+    import harness.findings.filter as filter_mod
+    from harness.findings.filter import investigate_alert
+    from harness.models import Grant
+    from harness.providers.base import ProviderRequest
+    from harness.providers.log_query import LogQueryProvider
+    from harness.runtime.runner import RunRequest, _build_registry
+
+    db_path = _events_db(tmp_path / "e.sqlite")
+    snap = VulnerabilitySnapshot.load(lab_environment.request(objective="x", skill="log_analysis", run_id="r").snapshot_path)
+
+    for mode in ("live", "fixture", "auto"):
+        req = RunRequest(
+            objective="Investigate",
+            skill="log_analysis",
+            scope_path=lab_environment.scope_path,
+            public_key_path=lab_environment.public_key,
+            provider_mode=mode,
+            events_db_path=db_path,
+            alert_context={"target": {"host_alias": "web-a"}},
+        )
+        reg = _build_registry(req, snap, observations=lambda: [], run_id="r-pin")
+        provider = reg.get("native:log_query")
+        assert isinstance(provider, LogQueryProvider)
+        assert provider.pinned_host == "web-a"
+
+        grant = Grant(
+            id="g-fs-rt",
+            resource=f"fs:{tmp_path}",
+            alias="lab-logs",
+            capabilities=["fs.read", "log.query"],
+            expires_at=NOW + timedelta(hours=1),
+            origin="test",
+            kind="fs",
+        )
+        denied = provider.invoke(ProviderRequest.build(
+            grant=grant,
+            capability="log.query",
+            args={"since": "2026-12-13T00:00:00Z", "until": "2026-12-14T00:00:00Z", "limit": 10, "host": "web-b"},
+        ))
+        assert denied.exit_status == "denied"
+
+    freeform_req = RunRequest(
+        objective="Freeform",
+        skill="log_analysis",
+        scope_path=lab_environment.scope_path,
+        public_key_path=lab_environment.public_key,
+        events_db_path=db_path,
+    )
+    freeform_reg = _build_registry(freeform_req, snap, observations=lambda: [], run_id="r-free")
+    assert freeform_reg.get("native:log_query").pinned_host is None  # type: ignore[attr-defined]
+
+    alert_db = tmp_path / "alert_events.sqlite"
+    con = sqlite3.connect(alert_db)
+    con.execute("CREATE TABLE events (rowid INTEGER PRIMARY KEY, timestamp TEXT, host TEXT, message TEXT, src_ip TEXT)")
+    con.execute(
+        "INSERT INTO events(rowid, timestamp, host, message, src_ip) VALUES (1, ?, ?, ?, ?)",
+        ("2026-12-13T08:15:10Z", "lab-web-02", "failed password for admin", "198.51.100.44"),
+    )
+    con.execute(
+        "INSERT INTO events(rowid, timestamp, host, message, src_ip) VALUES (2, ?, ?, ?, ?)",
+        ("2026-12-13T08:15:11Z", "lab-web-01", "failed password for decoy-user", "198.51.100.44"),
+    )
+    con.commit()
+    con.close()
+
+    alert = SiemAlertPayload.model_validate({
+        "schema_version": "1.0",
+        "alert_id": "siem-pin-001",
+        "detected_at": "2026-12-13T08:15:22Z",
+        "siem_source": "aegis-siem",
+        "rule": {"id": "SIEM-SSH-001", "name": "SSH brute force", "category": "authentication", "severity": "medium"},
+        "target": {"host_alias": "lab-web-02", "ip": "10.77.0.12"},
+        "actor": {"src_ip": "198.51.100.44"},
+        "evidence_context": {
+            "log_alias": "lab-logs",
+            "log_file": None,
+            "event_count": 1,
+            "window_seconds": 60,
+            "raw_excerpt": ["failed password for admin"],
+        },
+    })
+    captured_requests: list[RunRequest] = []
+    real_execute_run = filter_mod.execute_run
+
+    def _spy_execute_run(req: RunRequest) -> Any:
+        captured_requests.append(req)
+        return real_execute_run(req)
+
+    monkeypatch.setattr(filter_mod, "execute_run", _spy_execute_run)
+    result = investigate_alert(
+        alert,
+        scope_path=lab_environment.scope_path,
+        public_key_path=lab_environment.public_key,
+        root=lab_environment.root,
+        runs_root=lab_environment.runs_root,
+        provider_mode="live",
+        log_root=tmp_path / "empty_logs",
+        events_db_path=alert_db,
+    )
+
+    assert result.investigation is not None
+    assert captured_requests and captured_requests[0].pinned_host == "lab-web-02"
+    run_dir = lab_environment.runs_root / result.investigation.run_id
+    obs_text = (run_dir / "observations.json").read_text(encoding="utf-8")
+    assert "decoy-user" not in obs_text
+    assert any(
+        ex["provider"] == "native:log_query" and ex["exit_status"] == "completed"
+        for ex in json.loads((run_dir / "executions.json").read_text(encoding="utf-8"))
+    )
 
 
 # --- triage queue / llm ------------------------------------------------------------------------

@@ -654,6 +654,7 @@ def _run_acquired(
             alert_context=alert_context,
             log_files=route.log_files,
             events_db_path=Path(events_db_path) if events_db_path else None,
+            pinned_host=alert.target.host_alias,
         )
 
     def _attempt_dir(rid: str | None) -> Path | None:
