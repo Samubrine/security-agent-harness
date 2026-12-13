@@ -2,10 +2,12 @@
 
 namespace App\Services;
 
+use App\Jobs\RollbackExecutedActionJob;
 use App\Models\ActionApproval;
 use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
 
@@ -77,8 +79,11 @@ class ActionExecutionService
         ?bool $passwordConfirmed = null,
     ): array {
         $approvalModel = $approvalRecord instanceof ActionApproval ? $approvalRecord : null;
+        $effectivePasswordConfirmed = $approvalModel !== null
+            ? ($approvalModel->password_confirmed_at !== null || $passwordConfirmed === true)
+            : $passwordConfirmed;
         $approvalPayload = $approvalModel !== null
-            ? $this->approvalModelToPayload($approvalModel, (bool) ($passwordConfirmed ?? false))
+            ? $this->approvalModelToPayload($approvalModel, (bool) $effectivePasswordConfirmed)
             : $this->normalizeApprovalPayload($approvalRecord, $passwordConfirmed);
 
         $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
@@ -111,6 +116,63 @@ class ActionExecutionService
         $templateId = (string) ($params['template_id'] ?? '');
         $targetAlias = (string) ($action['target_alias'] ?? $alert->host_alias);
         $approvalId = (string) ($approvalPayload['approval_id'] ?? '');
+
+        // Gate 0 (#49 C-02 & H-02): Verify persisted ActionApproval ownership/decision/single-use and prevent replay.
+        if ($approvalModel !== null) {
+            if (
+                $approvalModel->decision !== 'approved'
+                || $approvalModel->user_id !== $alert->user_id
+                || $approvalModel->alert_id !== $alert->alert_id
+                || $approvalModel->action_id !== $actionId
+            ) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId ?: 'unknown',
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['approval_ownership_or_decision_invalid'],
+                    summary: 'Approval model does not match alert owner, alert/action ID, or approved state (#49 C-02).',
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                    actionIndex: $actionIndex,
+                );
+            }
+
+            if ($approvalModel->execution_result !== null) {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: $actionType,
+                    templateId: $templateId ?: 'unknown',
+                    tier: 2,
+                    targetAlias: $targetAlias,
+                    status: 'denied',
+                    reasons: ['approval_already_consumed'],
+                    summary: "Approval {$approvalId} has already been consumed (#49 H-02).",
+                    approvalId: $approvalId,
+                    dryRun: $dryRun,
+                );
+            }
+        }
+
+        if (($action['execution_result']['status'] ?? null) === 'executed') {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: $actionType,
+                templateId: $templateId ?: 'unknown',
+                tier: 2,
+                targetAlias: $targetAlias,
+                status: 'denied',
+                reasons: ['action_already_executed'],
+                summary: "Proposed action {$actionId} has already been executed (#49 H-02).",
+                approvalId: $approvalId,
+                dryRun: $dryRun,
+            );
+        }
 
         // Gate 1 (T-09): Hard-refuse Tier 3 actions — zero execution path.
         if (
@@ -293,6 +355,17 @@ class ActionExecutionService
         $receipt = $this->invokeHarnessExecute($alert, $action, $approvalPayload, $dryRun);
         $this->persistExecutionReceipt($alert, $actionIndex, $receipt);
 
+        // #49 H-05: schedule automatic rollback at ttl_seconds on async queue drivers (avoid immediate sync reversal).
+        if (
+            config('queue.default') !== 'sync'
+            && ($receipt['status'] ?? null) === 'executed'
+            && is_string($receipt['receipt_id'] ?? null)
+            && ($ttl = (int) ($receipt['ttl_seconds'] ?? 0)) > 0
+        ) {
+            RollbackExecutedActionJob::dispatch($alert->id, $receipt['receipt_id'], $dryRun)
+                ->delay(now()->addSeconds($ttl));
+        }
+
         return $this->finalizeWithApprovalModel($approvalModel, $receipt);
     }
 
@@ -308,11 +381,30 @@ class ActionExecutionService
     ): array {
         $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
         $targetReceipt = null;
+        $alreadyRolledBack = false;
         foreach ($receipts as $entry) {
             if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'executed') {
                 $targetReceipt = $entry;
-                break;
             }
+            if (($entry['receipt_id'] ?? null) === $receiptId && ($entry['status'] ?? null) === 'rolled_back') {
+                $alreadyRolledBack = true;
+            }
+        }
+
+        if ($alreadyRolledBack) {
+            $denied = $this->makeLocalRollbackReceipt(
+                receiptId: $receiptId,
+                actionId: (string) ($targetReceipt['action_id'] ?? 'unknown'),
+                targetAlias: (string) ($targetReceipt['target_alias'] ?? $alert->host_alias),
+                rollbackAction: (string) ($targetReceipt['rollback_action'] ?? 'none'),
+                status: 'denied',
+                reasons: ['receipt_already_rolled_back'],
+                summary: "Receipt {$receiptId} has already been rolled back (#49 H-02).",
+                dryRun: $dryRun,
+            );
+            $this->appendReceipt($alert, $denied);
+
+            return $denied;
         }
 
         if ($targetReceipt === null) {
@@ -359,6 +451,16 @@ class ActionExecutionService
         $actionFile = $workDir.DIRECTORY_SEPARATOR.'action-'.$suffix.'.json';
         $approvalFile = $workDir.DIRECTORY_SEPARATOR.'approval-'.$suffix.'.json';
 
+        $hmacSecret = (string) (config('agent.harness.approval_hmac_secret') ?: config('app.key', ''));
+        if ($hmacSecret !== '') {
+            $approvalRecord['approval_hmac'] = $this->computeApprovalHmac($approvalRecord, $hmacSecret);
+        }
+
+        $stateDir = (string) ($harness['actions_state_dir'] ?? storage_path('app/harness-actions-state'));
+        if (! is_dir($stateDir)) {
+            mkdir($stateDir, 0775, true);
+        }
+
         file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
         file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
 
@@ -387,6 +489,7 @@ class ActionExecutionService
                 '--approval-file', $approvalFile,
                 '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
+                '--state-dir', $stateDir,
                 $dryRun ? '--dry-run' : '--no-dry-run',
             ];
 
@@ -402,12 +505,17 @@ class ActionExecutionService
 
             $command[] = '--json';
 
+            $env = [
+                'PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src',
+                'PYTHONIOENCODING' => 'utf-8',
+                'COLUMNS' => '400',
+            ];
+            if ($hmacSecret !== '') {
+                $env['HARNESS_APPROVAL_HMAC_SECRET'] = $hmacSecret;
+            }
+
             $result = Process::path($harnessRoot)
-                ->env([
-                    'PYTHONPATH' => $harnessRoot.DIRECTORY_SEPARATOR.'src',
-                    'PYTHONIOENCODING' => 'utf-8',
-                    'COLUMNS' => '400',
-                ])
+                ->env($env)
                 ->timeout((int) ($harness['timeout'] ?? 120))
                 ->run($command);
 
@@ -470,6 +578,11 @@ class ActionExecutionService
             );
         }
 
+        $stateDir = (string) ($harness['actions_state_dir'] ?? storage_path('app/harness-actions-state'));
+        if (! is_dir($stateDir)) {
+            mkdir($stateDir, 0775, true);
+        }
+
         try {
             $command = [
                 (string) ($harness['python'] ?? 'python'),
@@ -477,6 +590,7 @@ class ActionExecutionService
                 '--receipt-file', $receiptFile,
                 '--scope', $scopePath,
                 '--public-key', (string) ($harness['public_key'] ?? ''),
+                '--state-dir', $stateDir,
                 $dryRun ? '--dry-run' : '--no-dry-run',
                 '--json',
             ];
@@ -558,66 +672,89 @@ class ActionExecutionService
      */
     private function persistExecutionReceipt(SecurityAlert $alert, int $actionIndex, array $receipt): void
     {
-        $payload = is_array($alert->result_payload) ? $alert->result_payload : [];
-        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
-        $receipts[] = $receipt;
-
-        if (isset($payload['escalation']['proposed_actions'][$actionIndex])) {
-            $action = &$payload['escalation']['proposed_actions'][$actionIndex];
-            $status = (string) ($receipt['status'] ?? 'failed');
-
-            if ($status === 'executed') {
-                $action['approval_status'] = 'approved';
-                $action['execution_result'] = [
-                    'status' => 'executed',
-                    'executed_at' => $receipt['executed_at'] ?? now()->utc()->toIso8601String(),
-                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Executed.'), 600),
-                    'artifact_sha256' => $receipt['receipt_sha256'] ?? null,
-                ];
-            } elseif ($status === 'denied' && (($action['risk_level'] ?? '') !== 'HIGH')) {
-                $action['approval_status'] = 'denied_by_policy';
-                $action['execution_result'] = [
-                    'status' => 'not_executed',
-                    'executed_at' => null,
-                    'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Denied by policy.'), 600),
-                    'artifact_sha256' => null,
-                ];
-            } else {
-                // Keep HIGH/Tier 3 actions at advisory/not_executed and expired Tier 2 actions at not_executed.
-                $action['execution_result']['status'] = 'not_executed';
-                $action['execution_result']['executed_at'] = null;
-                $action['execution_result']['output_summary'] = Str::limit(
-                    (string) ($receipt['output_summary'] ?? $action['execution_result']['output_summary'] ?? ''),
-                    600,
-                );
+        DB::transaction(function () use ($alert, $actionIndex, $receipt): void {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
             }
-            unset($action);
 
-            $actions = $payload['escalation']['proposed_actions'];
-            $hasPending = false;
-            $hasAdvisory = false;
-            foreach ($actions as $item) {
-                if (($item['approval_status'] ?? null) === 'pending') {
-                    $hasPending = true;
+            $payload = is_array($locked->result_payload) ? $locked->result_payload : [];
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
+            $receipts[] = $receipt;
+
+            if (isset($payload['escalation']['proposed_actions'][$actionIndex])) {
+                $action = &$payload['escalation']['proposed_actions'][$actionIndex];
+                $status = (string) ($receipt['status'] ?? 'failed');
+
+                if ($status === 'executed') {
+                    $action['approval_status'] = 'approved';
+                    $action['execution_result'] = [
+                        'status' => 'executed',
+                        'executed_at' => $receipt['executed_at'] ?? now()->utc()->toIso8601String(),
+                        'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Executed.'), 600),
+                        'artifact_sha256' => $receipt['receipt_sha256'] ?? null,
+                    ];
+                } elseif ($status === 'denied' && (($action['risk_level'] ?? '') !== 'HIGH')) {
+                    $action['approval_status'] = 'denied_by_policy';
+                    $action['execution_result'] = [
+                        'status' => 'not_executed',
+                        'executed_at' => null,
+                        'output_summary' => Str::limit((string) ($receipt['output_summary'] ?? 'Denied by policy.'), 600),
+                        'artifact_sha256' => null,
+                    ];
+                } else {
+                    // Keep HIGH/Tier 3 actions at advisory/not_executed and expired Tier 2 actions at not_executed.
+                    $action['execution_result']['status'] = 'not_executed';
+                    $action['execution_result']['executed_at'] = null;
+                    $action['execution_result']['output_summary'] = Str::limit(
+                        (string) ($receipt['output_summary'] ?? $action['execution_result']['output_summary'] ?? ''),
+                        600,
+                    );
                 }
-                if (($item['approval_status'] ?? null) === 'advisory') {
-                    $hasAdvisory = true;
+                unset($action);
+
+                $actions = $payload['escalation']['proposed_actions'];
+                $hasPending = false;
+                $hasAdvisory = false;
+                foreach ($actions as $item) {
+                    if (($item['approval_status'] ?? null) === 'pending') {
+                        $hasPending = true;
+                    }
+                    if (($item['approval_status'] ?? null) === 'advisory') {
+                        $hasAdvisory = true;
+                    }
+                }
+
+                if (! $hasPending && ($payload['pipeline_status'] ?? null) === 'awaiting_approval') {
+                    $payload['pipeline_status'] = 'handled';
+                    $payload['escalation']['governance_mode'] = $hasAdvisory ? 'advisory' : 'auto_executed';
                 }
             }
 
-            if (! $hasPending && ($payload['pipeline_status'] ?? null) === 'awaiting_approval') {
-                $payload['pipeline_status'] = 'handled';
-                $payload['escalation']['governance_mode'] = $hasAdvisory ? 'advisory' : 'auto_executed';
-            }
-        }
+            $locked->update([
+                'pipeline_status' => $payload['pipeline_status'] ?? $locked->pipeline_status,
+                'result_payload' => $payload,
+                'action_receipts' => $receipts,
+            ]);
 
-        $alert->update([
-            'pipeline_status' => $payload['pipeline_status'] ?? $alert->pipeline_status,
-            'result_payload' => $payload,
-            'action_receipts' => $receipts,
-        ]);
+            $this->recordAuditEvent($locked, $receipt);
+        });
 
-        $this->recordAuditEvent($alert, $receipt);
+        $alert->refresh();
+    }
+
+    /**
+     * Compute canonical HMAC-SHA256 matching Python `compute_approval_hmac()` (#49 H-01).
+     *
+     * @param  array<string, mixed>  $record
+     */
+    private function computeApprovalHmac(array $record, string $secret): string
+    {
+        unset($record['approval_hmac']);
+        ksort($record, SORT_STRING);
+        $canonical = (string) json_encode($record, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+        return 'hmac-sha256:'.hash_hmac('sha256', $canonical, $secret);
     }
 
     /**
@@ -646,10 +783,18 @@ class ActionExecutionService
      */
     private function appendReceipt(SecurityAlert $alert, array $entry): void
     {
-        $receipts = is_array($alert->action_receipts) ? $alert->action_receipts : [];
-        $receipts[] = $entry;
-        $alert->update(['action_receipts' => $receipts]);
-        $this->recordAuditEvent($alert, $entry);
+        DB::transaction(function () use ($alert, $entry): void {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
+            }
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
+            $receipts[] = $entry;
+            $locked->update(['action_receipts' => $receipts]);
+            $this->recordAuditEvent($locked, $entry);
+        });
+
+        $alert->refresh();
     }
 
     /**

@@ -966,3 +966,130 @@ def test_forged_long_lived_approval_and_omitted_password_confirmed_are_rejected(
     assert "approval_ttl_exceeds_maximum" in receipt.policy_reasons
 
 
+def test_issue49_hmac_naive_dt_proposal_expiry_state_dir_and_replay_protection(tmp_path: Path) -> None:
+    """Issue #49 (H-01, H-02, H-05): HMAC signing, naive datetime refusal, proposal expiry, state_dir, replay ledger."""
+    from harness.escalation.executors import compute_approval_hmac
+
+    scope_path, pub, scope = _signed_scope(tmp_path)
+    now = datetime.now(UTC)
+    proposed = EscalationEngine().evaluate_proposal(
+        action_type="block_source_ip",
+        template_id="block_ip_nftables",
+        title="Block 198.51.100.44",
+        target_alias="lab-web-01",
+        parameters={"src_ip": "198.51.100.44", "port": 22, "ttl_seconds": 3600},
+        supporting_finding_ids=["f-1"],
+        rationale="Verified SSH brute force.",
+        valid_finding_ids={"f-1"},
+        scope=scope,
+        evidence_ips=["198.51.100.44"],
+        now=now,
+    )
+
+    # 1. Naive datetime returns fail-closed receipt (no TypeError crash).
+    naive_approval = ApprovalRecord(
+        approval_id="apr-naive-dt",
+        action_id=proposed.action_id,
+        alert_id="siem-49",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=datetime(2026, 12, 13, 12, 0, 0),
+        expires_at=datetime(2026, 12, 13, 12, 10, 0),
+        password_confirmed=True,
+    )
+    r_naive = execute_approved_action(
+        proposed, naive_approval, scope_path=scope_path, public_key_path=pub, evidence_ips=["198.51.100.44"], now=now
+    )
+    assert r_naive.status == "denied" and "approval_naive_timestamp" in r_naive.policy_reasons
+
+    # 2. Missing action.parameters['expires_at'] is denied.
+    no_exp = proposed.model_copy(deep=True)
+    no_exp.parameters.pop("expires_at", None)
+    base_approval = ApprovalRecord(
+        approval_id="apr-hmac-ok",
+        action_id=proposed.action_id,
+        alert_id="siem-49",
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256=proposed.parameters["args_sha256"],
+        decided_at=now,
+        expires_at=now + timedelta(minutes=10),
+        password_confirmed=True,
+    )
+    r_no_exp = execute_approved_action(
+        no_exp, base_approval, scope_path=scope_path, public_key_path=pub, evidence_ips=["198.51.100.44"], now=now
+    )
+    assert r_no_exp.status == "denied" and "action_proposal_expiry_missing" in r_no_exp.policy_reasons
+
+    # 3. HMAC enforcement when secret is configured.
+    secret = "test-hmac-secret-49"
+    r_bad_hmac = execute_approved_action(
+        proposed,
+        base_approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_bad_hmac.status == "denied" and "approval_hmac_invalid" in r_bad_hmac.policy_reasons
+
+    signed_approval = base_approval.model_copy(update={"approval_hmac": compute_approval_hmac(base_approval, secret)})
+
+    # 4. --no-dry-run without state_dir is refused (H-05).
+    r_no_state = execute_approved_action(
+        proposed,
+        signed_approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=LocalReversibleAdapter(state_dir=None),
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_no_state.status == "denied" and "state_dir_required_for_live_execution" in r_no_state.policy_reasons
+
+    # 5. Valid live execution with state_dir succeeds once, then replay is rejected (H-02).
+    state_dir = tmp_path / "state49"
+    adapter = LocalReversibleAdapter(state_dir=state_dir)
+    r_ok = execute_approved_action(
+        proposed,
+        signed_approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_ok.status == "executed"
+
+    r_replay = execute_approved_action(
+        proposed,
+        signed_approval,
+        scope_path=scope_path,
+        public_key_path=pub,
+        evidence_ips=["198.51.100.44"],
+        dry_run=False,
+        adapter=adapter,
+        approval_hmac_secret=secret,
+        now=now,
+    )
+    assert r_replay.status == "denied" and "approval_already_consumed" in r_replay.policy_reasons
+
+    # 6. Tampered receipt_sha256 fails rollback; valid rollback succeeds once, then replay is rejected.
+    tampered_rcpt = r_ok.model_copy(update={"rollback_params": {"src_ip": "1.2.3.4"}})
+    rb_tampered = rollback_action(tampered_rcpt, scope_path=scope_path, public_key_path=pub, dry_run=False, adapter=adapter)
+    assert rb_tampered.status == "denied" and "receipt_integrity_mismatch" in rb_tampered.policy_reasons
+
+    rb_ok = rollback_action(r_ok, scope_path=scope_path, public_key_path=pub, dry_run=False, adapter=adapter)
+    assert rb_ok.status == "rolled_back"
+
+    rb_replay = rollback_action(r_ok, scope_path=scope_path, public_key_path=pub, dry_run=False, adapter=adapter)
+    assert rb_replay.status == "denied" and "receipt_already_rolled_back" in rb_replay.policy_reasons
+
+
+

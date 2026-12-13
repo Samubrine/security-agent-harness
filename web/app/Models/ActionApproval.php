@@ -31,6 +31,7 @@ class ActionApproval extends Model
         'rollback_ttl_seconds',
         'decision',
         'decided_at',
+        'password_confirmed_at',
         'expires_at',
         'execution_result',
     ];
@@ -41,6 +42,7 @@ class ActionApproval extends Model
             'parameters' => 'array',
             'rollback_ttl_seconds' => 'integer',
             'decided_at' => 'datetime',
+            'password_confirmed_at' => 'datetime',
             'expires_at' => 'datetime',
             'execution_result' => 'array',
         ];

@@ -179,6 +179,7 @@ class ActionApprovalController extends Controller
             $approval->forceFill([
                 'decision' => 'approved',
                 'decided_at' => now(),
+                'password_confirmed_at' => $passwordConfirmed ? now() : null,
             ])->save();
 
             $proposedActions[$actionIndex]['approval_status'] = 'approved';

@@ -15,7 +15,9 @@ Enforced execution invariants:
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Collection, Literal, Mapping, Protocol
@@ -36,6 +38,7 @@ from harness.escalation.tiers import (
     validate_template_parameters,
     _has_shell_metacharacters,
 )
+from harness.memory.lock import file_lock
 from harness.policy.scope import load_scope
 from harness.util import atomic_write_json, canonical_json, clamp_text, iso, new_id, read_json, sha256_text, utcnow
 
@@ -56,6 +59,42 @@ class ApprovalRecord(_StrictModel):
     decided_at: datetime
     expires_at: datetime
     password_confirmed: bool
+    approval_hmac: str | None = Field(default=None, pattern=r"^hmac-sha256:[a-f0-9]{64}$")
+
+
+def compute_approval_hmac(approval: ApprovalRecord | Mapping[str, Any], secret: str) -> str:
+    """Compute canonical HMAC-SHA256 over ApprovalRecord fields excluding `approval_hmac` (#49 H-01)."""
+    if isinstance(approval, ApprovalRecord):
+        raw = approval.model_dump(mode="json", exclude={"approval_hmac"})
+    else:
+        raw = {k: v for k, v in approval.items() if k != "approval_hmac"}
+    digest = hmac.new(secret.encode("utf-8"), canonical_json(raw).encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"hmac-sha256:{digest}"
+
+
+def _verify_receipt_sha256(receipt: ActionExecutionReceipt) -> bool:
+    """Verify immutable SHA-256 integrity of an ActionExecutionReceipt before rollback (#49 H-01)."""
+    fields = receipt.model_dump(mode="json", exclude={"receipt_sha256"})
+    expected = f"sha256:{sha256_text(canonical_json(fields))}"
+    return hmac.compare_digest(expected, receipt.receipt_sha256)
+
+
+def _consume_ledger_id(state_dir: Path, filename: str, item_id: str) -> bool:
+    """Atomically record a single-use approval_id or receipt_id in `state_dir`; return False on replay (#49 H-02)."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = state_dir / filename
+    lock_path = state_dir / f".{filename}.lock"
+    with file_lock(lock_path):
+        entries: dict[str, str] = {}
+        if ledger_path.is_file():
+            loaded = read_json(ledger_path)
+            if isinstance(loaded, dict):
+                entries = {str(k): str(v) for k, v in loaded.items()}
+        if item_id in entries:
+            return False
+        entries[item_id] = iso(utcnow())
+        atomic_write_json(ledger_path, entries)
+        return True
 
 
 class ActionExecutionReceipt(_StrictModel):
@@ -438,6 +477,7 @@ def execute_approved_action(
     owner_allowlist: Collection[str] | None = None,
     dry_run: bool = True,
     adapter: ContainmentAdapter | None = None,
+    approval_hmac_secret: str | None = None,
     now: datetime | None = None,
 ) -> ActionExecutionReceipt:
     """Verify scope, tier, approval binding, TTL, and template allowlist before executing Tier 2."""
@@ -519,7 +559,7 @@ def execute_approved_action(
             f"Target alias {action.target_alias!r} is outside signed scope {scope.scope_id!r}.",
         )
 
-    # Gate 3 — Owner approval decision, password confirmation, and TTL expiry (APR-01..03).
+    # Gate 3 — Owner approval decision, password confirmation, HMAC, and TTL expiry (APR-01..03, #49).
     if approval.action_id != action.action_id:
         return _reject("denied", ["approval_action_id_mismatch"], "Approval record action_id does not match action.")
     if approval.decision != "approved":
@@ -527,6 +567,29 @@ def execute_approved_action(
     if not approval.password_confirmed:
         return _reject("denied", ["password_reconfirmation_required"], "Owner password re-confirmation is required (AUTHN-07).")
 
+    if approval.decided_at.tzinfo is None or approval.expires_at.tzinfo is None:
+        return _reject(
+            "denied",
+            ["approval_naive_timestamp"],
+            "Approval decided_at and expires_at must be timezone-aware timestamps (#49 H-01).",
+        )
+
+    hmac_secret = approval_hmac_secret if approval_hmac_secret is not None else (os.environ.get("HARNESS_APPROVAL_HMAC_SECRET") or None)
+    if hmac_secret is not None:
+        expected_hmac = compute_approval_hmac(approval, hmac_secret)
+        if not approval.approval_hmac or not hmac.compare_digest(expected_hmac, approval.approval_hmac):
+            return _reject(
+                "denied",
+                ["approval_hmac_invalid"],
+                "Approval record HMAC signature is missing or invalid (#49 H-01).",
+            )
+
+    if approval.decided_at > when + timedelta(seconds=5):
+        return _reject(
+            "denied",
+            ["approval_decided_in_future"],
+            "Approval decided_at cannot be in the future (#49 H-01).",
+        )
     if approval.expires_at <= approval.decided_at:
         return _reject(
             "denied",
@@ -546,7 +609,13 @@ def execute_approved_action(
             f"Approval {approval.approval_id} expired at {iso(approval.expires_at)} (APR-03).",
         )
     action_expires = _parse_iso_dt(action.parameters.get("expires_at"))
-    if action_expires is not None and when > action_expires:
+    if action_expires is None or action_expires.tzinfo is None:
+        return _reject(
+            "denied",
+            ["action_proposal_expiry_missing"],
+            f"Proposed action {action.action_id} is missing a timezone-aware expires_at timestamp (#49 H-01).",
+        )
+    if when > action_expires:
         return _reject(
             "expired",
             ["action_proposal_expired"],
@@ -586,13 +655,27 @@ def execute_approved_action(
 
     ttl_seconds = int(validation.canonical_params.get("ttl_seconds") or DEFAULT_ROLLBACK_TTL_SECONDS)
     rollback_act = validation.template.rollback_action
-    rollback_params = dict(action.parameters.get("rollback_params") or {})
-    if not rollback_params:
-        from harness.escalation.engine import _build_rollback_params
+    # Always recompute rollback_params from validated template params rather than trusting caller payload (#49 H-01).
+    from harness.escalation.engine import _build_rollback_params
 
-        rollback_params = _build_rollback_params(
-            validation.template.template_id, action.target_alias, validation.canonical_params
+    rollback_params = _build_rollback_params(
+        validation.template.template_id, action.target_alias, validation.canonical_params
+    )
+
+    if not dry_run and isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is None:
+        return _reject(
+            "denied",
+            ["state_dir_required_for_live_execution"],
+            "Refusing --no-dry-run execution without --state-dir (#49 H-05).",
         )
+
+    if isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
+        if not _consume_ledger_id(exec_adapter.state_dir, "consumed_approvals.json", approval.approval_id):
+            return _reject(
+                "denied",
+                ["approval_already_consumed"],
+                f"Approval {approval.approval_id} has already been consumed (#49 H-02).",
+            )
 
     try:
         argv, output_summary = exec_adapter.apply(
@@ -675,6 +758,12 @@ def rollback_action(
             ["receipt_not_reversible"],
             f"Only executed Tier 2 receipts can be rolled back (tier={receipt.tier}, status={receipt.status}).",
         )
+    if not _verify_receipt_sha256(receipt):
+        return _reject(
+            "denied",
+            ["receipt_integrity_mismatch"],
+            "ActionExecutionReceipt SHA-256 verification failed; refusing tampered receipt (#49 H-01).",
+        )
     if rb_action not in ALLOWLISTED_ROLLBACK_ACTIONS:
         return _reject(
             "denied",
@@ -710,6 +799,21 @@ def rollback_action(
             ["target_out_of_scope"],
             f"Rollback target {receipt.target_alias!r} is outside signed scope {scope.scope_id!r}.",
         )
+
+    if not dry_run and isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is None:
+        return _reject(
+            "denied",
+            ["state_dir_required_for_live_execution"],
+            "Refusing --no-dry-run rollback without --state-dir (#49 H-05).",
+        )
+
+    if isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is not None:
+        if not _consume_ledger_id(exec_adapter.state_dir, "rolled_back_receipts.json", receipt.receipt_id):
+            return _reject(
+                "denied",
+                ["receipt_already_rolled_back"],
+                f"Receipt {receipt.receipt_id} has already been rolled back (#49 H-02).",
+            )
 
     try:
         argv, output_summary = exec_adapter.rollback(

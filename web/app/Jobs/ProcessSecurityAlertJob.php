@@ -159,8 +159,10 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             $baseUrl = (string) ($llm['base_url'] ?? '');
             $apiKey = (string) ($llm['api_key'] ?? '');
             if ($planner === 'llm' && $baseUrl !== '') {
-                $isLocal = str_contains($baseUrl, '127.0.0.1') || str_contains($baseUrl, 'localhost');
-                $backend = str_contains($baseUrl, ':11434') && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
+                $parsedHost = strtolower((string) parse_url($baseUrl, PHP_URL_HOST));
+                $isLocal = in_array($parsedHost, ['127.0.0.1', 'localhost', '::1'], true);
+                $parsedPort = parse_url($baseUrl, PHP_URL_PORT);
+                $backend = $parsedPort === 11434 && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
                 array_push(
                     $command,
                     '--model-backend', $backend,

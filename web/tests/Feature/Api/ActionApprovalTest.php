@@ -3,6 +3,7 @@
 namespace Tests\Feature\Api;
 
 use App\Jobs\ExecuteApprovedActionJob;
+use App\Jobs\RollbackExecutedActionJob;
 use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Models\Server;
@@ -586,5 +587,113 @@ PY;
         $this->assertContains('approval_ttl_exceeds_maximum', $forged['policy_reasons']);
 
         Process::assertNothingRan();
+    }
+
+    public function test_issue49_persisted_password_confirmed_at_ownership_replay_and_delayed_rollback(): void
+    {
+        config(['queue.default' => 'database']);
+        Queue::fake();
+
+        $owner = User::factory()->create();
+        $other = User::factory()->create();
+        $alert = $this->createAwaitingAlert($owner, actions: [
+            [
+                'action_id' => 'act-blk-49',
+                'action_type' => 'block_source_ip',
+                'title' => 'Block 198.51.100.44',
+                'target_alias' => 'lab-web-01',
+                'parameters' => [
+                    'template_id' => 'block_ip_nftables',
+                    'tier' => 2,
+                    'src_ip' => '198.51.100.44',
+                    'port' => 22,
+                    'ttl_seconds' => 3600,
+                ],
+                'supporting_finding_ids' => ['f-9c2a1b40e112'],
+                'rationale' => 'Verified brute force.',
+                'risk_level' => 'MEDIUM',
+                'policy_verdict' => 'ask',
+                'policy_reasons' => ['tier2_reversible_ask'],
+                'approval_status' => 'pending',
+                'execution_result' => [
+                    'status' => 'not_executed',
+                    'executed_at' => null,
+                    'output_summary' => 'Paused.',
+                    'artifact_sha256' => null,
+                ],
+            ],
+        ]);
+
+        $argsHash = ActionApproval::computeArgsHash(
+            'block_source_ip',
+            'lab-web-01',
+            $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+        );
+
+        // Approve persists password_confirmed_at (#49 C-02).
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-49/resolve", [
+            'decision' => 'approve',
+            'current_password' => 'password',
+            'args_hash' => $argsHash,
+        ])->assertOk();
+
+        $approval = ActionApproval::sole();
+        $this->assertNotNull($approval->password_confirmed_at);
+
+        // Wrong-owner approval model is refused without spawning harness (#49 C-02).
+        Process::fake();
+        $wrongOwnerApproval = ActionApproval::create([
+            'user_id' => $other->id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'action_id' => 'act-blk-49',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $approval->parameters,
+            'args_hash' => $argsHash,
+            'prompt_shown' => 'Test',
+            'decision' => 'approved',
+            'decided_at' => now(),
+            'password_confirmed_at' => now(),
+            'expires_at' => now()->addMinutes(10),
+        ]);
+        $denied = app(ActionExecutionService::class)->executeApproved($alert->fresh(), 'act-blk-49', $wrongOwnerApproval);
+        $this->assertSame('denied', $denied['status']);
+        $this->assertContains('approval_ownership_or_decision_invalid', $denied['policy_reasons']);
+        Process::assertNothingRan();
+
+        // Valid execution dispatches delayed RollbackExecutedActionJob (#49 H-05) and blocks replay (#49 H-02).
+        $fakeReceipt = [
+            'schema_version' => '1.0',
+            'receipt_id' => 'rcpt-490001',
+            'action_id' => 'act-blk-49',
+            'alert_id' => $alert->alert_id,
+            'action_type' => 'block_source_ip',
+            'template_id' => 'block_ip_nftables',
+            'tier' => 2,
+            'target_alias' => 'lab-web-01',
+            'status' => 'executed',
+            'policy_verdict' => 'allow',
+            'policy_reasons' => ['tier2_approved_by_owner'],
+            'executed_at' => now()->utc()->toIso8601String(),
+            'ttl_seconds' => 3600,
+            'rollback_action' => 'unblock_ip_nftables',
+            'rollback_params' => ['src_ip' => '198.51.100.44'],
+            'args_sha256' => 'sha256:'.$argsHash,
+            'approval_id' => (string) $approval->id,
+            'dry_run' => true,
+            'output_summary' => 'Executed.',
+            'receipt_sha256' => 'sha256:'.str_repeat('b', 64),
+        ];
+        Process::fake(['*' => Process::result(output: json_encode($fakeReceipt, JSON_UNESCAPED_SLASHES))]);
+
+        $executed = app(ActionExecutionService::class)->executeApproved($alert->fresh(), 'act-blk-49', $approval);
+        $this->assertSame('executed', $executed['status']);
+        Queue::assertPushed(RollbackExecutedActionJob::class, fn (RollbackExecutedActionJob $j) => $j->receiptId === 'rcpt-490001');
+
+        // Replaying the consumed approval model is refused (#49 H-02).
+        $replay = app(ActionExecutionService::class)->executeApproved($alert->fresh(), 'act-blk-49', $approval->fresh());
+        $this->assertSame('denied', $replay['status']);
+        $this->assertContains('approval_already_consumed', $replay['policy_reasons']);
     }
 }
