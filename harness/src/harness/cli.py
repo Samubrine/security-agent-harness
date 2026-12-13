@@ -271,6 +271,19 @@ def investigate_alert_cmd(
         raise typer.Exit(code=2)
 
 
+def _parse_csv_option(values: list[str] | None) -> list[str] | None:
+    """Parse repeatable and/or comma-separated CLI string values, returning None when omitted."""
+    if values is None:
+        return None
+    parsed: list[str] = []
+    for raw in values:
+        for part in raw.split(","):
+            item = part.strip()
+            if item and item not in parsed:
+                parsed.append(item)
+    return parsed
+
+
 @app.command("execute-action")
 def execute_action_cmd(
     action_file: Annotated[Path, typer.Option("--action-file", help="Path to ProposedAction JSON file.")],
@@ -290,6 +303,20 @@ def execute_action_cmd(
     state_dir: Annotated[
         Path | None,
         typer.Option("--state-dir", help="Optional local state directory for reversible containment markers."),
+    ] = None,
+    owner_allowlist: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--owner-allowlist",
+            help="Repeatable or comma-separated Owner allowlist IPs that must never be blocked.",
+        ),
+    ] = None,
+    evidence_ips: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--evidence-ips",
+            help="Repeatable or comma-separated verified current-run evidence IPs (GOV-04 / T-12).",
+        ),
     ] = None,
     out: Annotated[
         Path | None,
@@ -327,6 +354,8 @@ def execute_action_cmd(
         scope_path=scope,
         public_key_path=public_key,
         dev_embedded_key=dev_embedded_key,
+        evidence_ips=_parse_csv_option(evidence_ips),
+        owner_allowlist=_parse_csv_option(owner_allowlist),
         dry_run=dry_run,
         adapter=adapter,
     )
