@@ -13,7 +13,7 @@ import importlib
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -93,6 +93,25 @@ def _has_fts(con: sqlite3.Connection) -> bool:
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events_fts'"
     ).fetchone()
     return row is not None
+
+
+def _has_foreign_events_table(db_path: Path) -> bool:
+    """True when ``db_path`` has an ``events`` table that is not Layer 1's own layout.
+
+    Such databases (older exports, hand-built fixtures) lack ``ts_epoch``/``body`` and so cannot be
+    read by ``EventStore.query``; they go through the SQLite fallback instead.
+    """
+    try:
+        con = _open_readonly(db_path)
+    except sqlite3.Error:
+        return False
+    try:
+        columns = _table_columns(con, "events")
+    except sqlite3.Error:
+        return False
+    finally:
+        con.close()
+    return bool(columns) and not {"ts_epoch", "body"} <= columns
 
 
 def _resolve_event_store_class() -> Any | None:
@@ -343,13 +362,17 @@ class LogQueryProvider:
         text = request.args.get("text") or request.args.get("search")
         deduplicate = bool(request.args.get("deduplicate", True))
 
+        if store_cls is not None and db_path.is_file() and _has_foreign_events_table(db_path):
+            store_cls = None
+
         try:
             if store_cls is not None:
                 rows, total_matched = self._execute_via_event_store(
                     store_cls,
                     db_path,
-                    start=str(since_raw),
-                    end=str(until_raw),
+                    # EventStore.query takes timezone-aware datetimes; a naive value is UTC.
+                    start=since_dt if since_dt.tzinfo else since_dt.replace(tzinfo=UTC),
+                    end=until_dt if until_dt.tzinfo else until_dt.replace(tzinfo=UTC),
                     limit=limit_raw,
                     host=str(host) if host else None,
                     text=str(text) if text else None,
@@ -465,8 +488,8 @@ class LogQueryProvider:
         store_cls: Any,
         db_path: Path,
         *,
-        start: str,
-        end: str,
+        start: datetime,
+        end: datetime,
         limit: int,
         host: str | None,
         text: str | None,

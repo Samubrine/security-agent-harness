@@ -1,0 +1,95 @@
+# Layer 1 collector config for `harness siem run -c config/siem.example.yaml` (issue #8).
+#
+# Relative paths resolve against this file's directory. Secrets never live here: each server's
+# ingest bearer token and HMAC signing secret come from environment variables. Laravel binds a
+# token to one server and refuses an alert for any other host alias with 403 (ING-02), so every
+# alias below gets its own pair, named after it:
+#
+#   export AEGIS_INGEST_TOKEN_LAB_WEB_01=...    # lab-web-01's token (shown once, ING-01)
+#   export AEGIS_INGEST_SECRET_LAB_WEB_01=...   # lab-web-01's HMAC signing secret
+#   ... and the same for LAB_WEB_02, DVWA, JUICE_SHOP and DOCKER_LAB.
+#
+# A server whose variables are missing stops `harness siem run` at start-up. To leave one out,
+# drop it from `servers`: its alerts are still stored and wait in the outbox until it is added.
+
+siem_source: aegis-siem
+sensor: docker-lab-collector-01
+db_path: ../runs/siem/events.sqlite
+queue_size: 10000
+batch_size: 500
+retention_days: 14
+retention_max_events: 2000000
+
+# Optional advisory target.ip per host alias (tools still resolve IPs from the signed scope).
+# Static labnet (10.77.0.0/24) addresses agreed on #15.
+target_ips:
+  lab-web-01: 10.77.0.11
+  lab-web-02: 10.77.0.12
+  dvwa: 10.77.0.13
+  juice-shop: 10.77.0.14
+
+ingest:
+  url: http://127.0.0.1:8000/api/v1/alerts/ingest   # HTTPS required for non-local hosts (ING-06)
+  # One entry per host alias. `{}` derives the variable names from the alias; set `token_env` /
+  # `secret_env` to use others. A collector that watches a single server can skip `servers` and
+  # use AEGIS_INGEST_TOKEN / AEGIS_INGEST_SECRET instead.
+  servers:
+    lab-web-01: {}
+    lab-web-02: {}
+    dvwa: {}
+    juice-shop: {}
+    docker-lab: {}     # docker_ps / listen_ports drift alerts for the lab host itself
+  flush_seconds: 2
+
+# The collector runs on the host (labnet is `internal: true`). Lab logs it tails as files are
+# bind-mounted by lab/docker-compose.yml under the repo-root `runs/lab-logs/<host>/` (gitignored),
+# which is ../../runs/lab-logs from this file. The rest are read with `docker logs`.
+sources:
+  # sshd on lab-web-01 runs as `sshd -D -e`: it logs to stderr with no syslog header and writes
+  # no auth.log, so it is read from the container. Bare sshd lines take Docker's timestamp.
+  # If the image ever runs rsyslog, a `type: file` source on its auth.log works the same way.
+  - id: lab-web-01-auth
+    type: docker_logs
+    container: lab-web-01-sshd
+    format: auth
+    host_alias: lab-web-01
+    log_alias: lab-logs
+    log_file: auth.log
+    poll_seconds: 1
+
+  # nginx on lab-web-02, `combined` format (bind-mount its /var/log/nginx).
+  - id: lab-web-02-nginx
+    type: file
+    path: ../../runs/lab-logs/lab-web-02/access.log
+    format: access
+    host_alias: lab-web-02
+    log_alias: lab-logs
+    log_file: nginx_access.log
+
+  # DVWA (Apache `combined`) via `docker logs --timestamps`.
+  - id: dvwa
+    type: docker_logs
+    container: dvwa
+    format: access
+    host_alias: dvwa
+    poll_seconds: 1
+
+  # Juice Shop writes its morgan `combined` log to logs/access.log.<YYYY-MM-DD>, not stdout, so
+  # `docker logs` never sees a request. Bind-mount /juice-shop/logs; the glob follows the newest
+  # dated file across midnight.
+  - id: juice-shop
+    type: file
+    path: ../../runs/lab-logs/juice-shop/access.log.*
+    format: access
+    host_alias: juice-shop
+
+  # Baseline drift: new containers and new listening ports.
+  - id: docker-ps
+    type: docker_ps
+    host_alias: docker-lab
+    poll_seconds: 15
+
+  - id: host-ports
+    type: listen_ports
+    host_alias: docker-lab
+    poll_seconds: 15
