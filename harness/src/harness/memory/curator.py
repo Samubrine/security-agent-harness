@@ -26,9 +26,14 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from harness.memory.compact import (
+    bullet_body,
+    dedupe_repeated_bullets,
     heading_title,
+    merge_runs,
     normalise_key,
+    parse_provenance,
     sanitise_bullet,
+    strip_provenance,
     strip_provenance_claims,
 )
 from harness.memory.index import LongTermIndex
@@ -143,8 +148,11 @@ class MemoryCurator:
                 entry.source_runs = [run_id, *entry.source_runs]
             self._index.add(entry)
             promoted.append(entry.id)
-        text = self._merge_into_active(proposal.active_sections)
-        compaction = self._manager.write_active(text, run_id=run_id)
+        # The read-modify-write of MEMORY.md is one critical section: two runs finishing together
+        # must each see the other's lines, not overwrite them.
+        with self._manager.lock():
+            text = self._merge_into_active(proposal.active_sections)
+            compaction = self._manager.write_active(text, run_id=run_id)
         if compaction is not None:
             # The compaction record describes this rewrite, so the entries promoted *by* this
             # rewrite belong in it alongside whatever the manager archived on its own.
@@ -364,12 +372,29 @@ class MemoryCurator:
         return sections
 
     def _merge_into_active(self, sections: dict[str, list[str]]) -> str:
-        """Append section bullets to the current working set without duplicating lines."""
-        lines = self._manager.load_active().splitlines()
-        seen = {normalise_key(line) for line in lines}
+        """Append section bullets to the current working set, merging repeats instead of adding them.
+
+        A bullet is a repeat when its statement matches an existing one once the "(runs: ...)" trailer
+        is ignored; the existing line then gains the new run ids. Comparing whole lines treated the
+        same lesson from two runs as two lessons, and the file filled with copies.
+        """
+        lines, _ = dedupe_repeated_bullets(self._manager.load_active().splitlines())
+        by_statement: dict[str, int] = {}
+        for index, line in enumerate(lines):
+            body = bullet_body(line)
+            if body is not None:
+                by_statement.setdefault(normalise_key(strip_provenance(body)), index)
         for title in sorted(sections):
-            bullets = [bullet for bullet in sections[title] if normalise_key(bullet) not in seen]
-            if not bullets:
+            fresh: list[str] = []
+            for bullet in sections[title]:
+                body = bullet_body(bullet) or bullet
+                key = normalise_key(strip_provenance(body))
+                if key in by_statement:
+                    existing = by_statement[key]
+                    lines[existing] = merge_runs(lines[existing], parse_provenance(body)[1])
+                elif key not in {normalise_key(strip_provenance(bullet_body(b) or b)) for b in fresh}:
+                    fresh.append(bullet)
+            if not fresh:
                 continue
             target = normalise_key(title)
             heading_index = next(
@@ -384,11 +409,18 @@ class MemoryCurator:
                 if lines and lines[-1].strip():
                     lines.append("")
                 lines.append(f"## {title}")
-                lines.extend(bullets)
+                start = len(lines)
+                lines.extend(fresh)
             else:
                 insert_at = heading_index + 1
                 while insert_at < len(lines) and heading_title(lines[insert_at]) is None:
                     insert_at += 1
-                lines[insert_at:insert_at] = bullets
-            seen.update(normalise_key(bullet) for bullet in bullets)
+                lines[insert_at:insert_at] = fresh
+                start = insert_at
+                # Indices at or after the insertion point moved down.
+                for key, pos in list(by_statement.items()):
+                    if pos >= insert_at:
+                        by_statement[key] = pos + len(fresh)
+            for offset, bullet in enumerate(fresh):
+                by_statement[normalise_key(strip_provenance(bullet_body(bullet) or bullet))] = start + offset
         return "\n".join(lines)

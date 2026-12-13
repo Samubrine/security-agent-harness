@@ -1,0 +1,15 @@
+# Security-sensitive paths need a review from a code owner (issue #43).
+# Each path lists two owners, so whoever authors a change still needs the other one's approval.
+
+# Auth, approval and scope signing (Laravel)
+/web/app/Security/                              @Samubrine @MAAAOTWRANK1
+/web/app/Services/ActionExecutionService.php    @Samubrine @MAAAOTWRANK1
+/web/app/Agent/Harness/                         @Samubrine @MAAAOTWRANK1
+
+# AI response actions and policy (Python harness)
+/harness/src/harness/escalation/                @Samubrine @Furaku-p
+/harness/src/harness/policy/                    @Samubrine @Furaku-p
+
+# CI and this file
+/.github/workflows/                             @Samubrine @drildhar
+/.github/CODEOWNERS                             @Samubrine @drildhar

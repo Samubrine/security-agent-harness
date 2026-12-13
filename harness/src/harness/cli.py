@@ -6,6 +6,7 @@ looks like a decision belongs in the spine, where it can be tested without a ter
 
 from __future__ import annotations
 
+import os
 import json
 import sys
 from pathlib import Path
@@ -69,6 +70,13 @@ def _repo_root() -> Path:
     return Path.cwd()
 
 
+def _workspace_root() -> Path:
+    """Where a run keeps MEMORY.md and memory/: HARNESS_ROOT when set (evaluations and tests point it
+    at a scratch workspace so they never rewrite the repository's own memory), else the cwd."""
+    override = os.environ.get("HARNESS_ROOT", "").strip()
+    return Path(override) if override else Path.cwd()
+
+
 @app.command()
 def run(
     objective: Annotated[str, typer.Option("--objective", "-o", help="What to investigate.")],
@@ -108,7 +116,7 @@ def run(
         scope_path=scope,
         public_key_path=public_key,
         dev_embedded_key=dev_embedded_key,
-        root=_repo_root(),
+        root=_workspace_root(),
         model_backend=model_backend,
         model_id=model,
         endpoint=endpoint,
@@ -231,7 +239,7 @@ def investigate_alert_cmd(
         scope_path=scope,
         public_key_path=public_key,
         dev_embedded_key=dev_embedded_key,
-        root=_repo_root(),
+        root=_workspace_root(),
         run_dir=out,
         run_id=run_id,
         provider_mode=provider_mode,
@@ -627,7 +635,8 @@ def memory_show(
     if not index_path.exists():
         console.print("no long-lived memory index yet")
         return
-    entries = LongTermIndex(index_path).all()
+    with LongTermIndex(index_path) as long_term:
+        entries = long_term.all()
     table = Table(title=f"long-lived memory ({len(entries)} entries)")
     for column in ("id", "kind", "confidence", "summary"):
         table.add_column(column)

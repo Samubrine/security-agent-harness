@@ -27,12 +27,14 @@ from harness.memory.compact import (
     archive_name,
     collect_durable_candidates,
     dedupe_repeated_bullets,
+    evict_learned_bullets,
     hard_clamp,
     heading_title,
     normalise_key,
     sanitise_bullet,
 )
 from harness.memory.index import ENTRY_ID_RE, SHARD_GLOB, LongTermIndex
+from harness.memory.lock import file_lock
 from harness.models import MemoryCompaction, MemoryDigests, MemoryEntry
 from harness.util import atomic_write_text, new_id, sha256_hex, sha256_text, utcnow
 
@@ -93,6 +95,16 @@ class MemoryManager:
             self._index = LongTermIndex(self.long_term_dir / "index.sqlite")
         return self._index
 
+    def close(self) -> None:
+        """Release the long-term index connection, if one was opened."""
+        if self._index is not None:
+            self._index.close()
+            self._index = None
+
+    def lock(self):  # type: ignore[no-untyped-def]
+        """Exclusive, re-entrant lock over this root's memory files (read-modify-write sections)."""
+        return file_lock(self.long_term_dir / ".memory.lock")
+
     # -- reads -------------------------------------------------------------------------
 
     def load_baseline(self) -> str:
@@ -133,6 +145,10 @@ class MemoryManager:
         because MemoryCompaction.run_id is a required field and the manager has no other way to
         learn which run triggered the rewrite.
         """
+        with self.lock():
+            return self._write_active_locked(text, run_id=run_id)
+
+    def _write_active_locked(self, text: str, *, run_id: str = "") -> MemoryCompaction | None:
         final = self._finalise(text)
         if len(final.encode("utf-8")) <= self._active_cap_bytes:
             atomic_write_text(self.active_path, final)
@@ -147,6 +163,12 @@ class MemoryManager:
         promoted_ids, promoted_lines = self._promote(lines, run_id)
         kept = [line for index, line in enumerate(lines) if index not in promoted_lines]
         compacted = self._finalise("\n".join(kept))
+        if len(compacted.encode("utf-8")) > self._active_cap_bytes:
+            # Evict whole learned bullets before resorting to a character clamp.
+            kept, _ = evict_learned_bullets(
+                kept, lambda doc: len(self._finalise("\n".join(doc)).encode("utf-8")) <= self._active_cap_bytes
+            )
+            compacted = self._finalise("\n".join(kept))
         if len(compacted.encode("utf-8")) > self._active_cap_bytes:
             compacted = self._hard_bounded(compacted)
         self._assert_under_cap(compacted)
@@ -178,27 +200,28 @@ class MemoryManager:
             text = sanitise_bullet(bullet)
             if text:
                 additions.append(f"- {text}")
-        lines = self.load_active().splitlines()
-        target = normalise_key(clean_title)
-        heading_index = next(
-            (
-                index
-                for index, line in enumerate(lines)
-                if normalise_key(heading_title(line) or "") == target
-            ),
-            None,
-        )
-        if heading_index is None:
-            if lines and lines[-1].strip():
-                lines.append("")
-            lines.append(f"## {clean_title}")
-            lines.extend(additions)
-        else:
-            insert_at = heading_index + 1
-            while insert_at < len(lines) and not heading_title(lines[insert_at]):
-                insert_at += 1
-            lines[insert_at:insert_at] = additions
-        self.write_active("\n".join(lines))
+        with self.lock():
+            lines = self.load_active().splitlines()
+            target = normalise_key(clean_title)
+            heading_index = next(
+                (
+                    index
+                    for index, line in enumerate(lines)
+                    if normalise_key(heading_title(line) or "") == target
+                ),
+                None,
+            )
+            if heading_index is None:
+                if lines and lines[-1].strip():
+                    lines.append("")
+                lines.append(f"## {clean_title}")
+                lines.extend(additions)
+            else:
+                insert_at = heading_index + 1
+                while insert_at < len(lines) and not heading_title(lines[insert_at]):
+                    insert_at += 1
+                lines[insert_at:insert_at] = additions
+            self.write_active("\n".join(lines))
 
     # -- internals ---------------------------------------------------------------------
 
