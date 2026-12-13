@@ -22,6 +22,21 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable
 
 _MAX_PORT = 65535
+#: A specification naming more entries than this is refused rather than parsed: an operator writes a
+#: handful of ranges, and a megabyte of ``1,1,1,...`` is an argument built to cost CPU.
+_MAX_ENTRIES = 256
+
+
+def merge_ranges(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted, disjoint, non-adjacent inclusive ranges covering exactly the same ports."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+            continue
+        merged.append((start, end))
+    return merged
 
 
 def parse_port_spec(value: object) -> list[tuple[int, int]] | None:
@@ -34,7 +49,10 @@ def parse_port_spec(value: object) -> list[tuple[int, int]] | None:
     if not isinstance(value, str) or not value.strip():
         return None
     ranges: list[tuple[int, int]] = []
-    for item in value.split(","):
+    items = value.split(",", _MAX_ENTRIES)
+    if len(items) > _MAX_ENTRIES:
+        return None
+    for item in items:
         item = item.strip()
         if not item:
             return None
@@ -49,7 +67,7 @@ def parse_port_spec(value: object) -> list[tuple[int, int]] | None:
         if end is None or end < start:
             return None
         ranges.append((start, end))
-    return ranges or None
+    return merge_ranges(ranges) if ranges else None
 
 
 def _port(text: str) -> int | None:
@@ -73,13 +91,10 @@ def all_within(spec: object, allowed: Collection[int]) -> bool:
     ranges = parse_port_spec(spec)
     if ranges is None:
         return False
-    permitted = {int(port) for port in allowed}
-    for start, end in ranges:
-        expected = end - start + 1
-        present = sum(1 for port in range(start, end + 1) if port in permitted)
-        if present != expected:
-            return False
-    return True
+    # Ranges are merged and compared as intervals; nothing here expands a range into its ports, so
+    # ``1-65535,1-65535,...`` costs the same as ``1-65535``.
+    window = merge_ranges((int(port), int(port)) for port in allowed)
+    return all(any(w_start <= start and end <= w_end for w_start, w_end in window) for start, end in ranges)
 
 
 def render_window(allowed: Iterable[int]) -> str:

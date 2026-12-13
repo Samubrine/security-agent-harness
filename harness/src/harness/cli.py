@@ -362,7 +362,7 @@ def execute_action_cmd(
         scope_path=scope,
         public_key_path=public_key,
         dev_embedded_key=dev_embedded_key,
-        evidence_ips=_parse_csv_option(evidence_ips),
+        evidence_ips=_parse_csv_option(evidence_ips) if evidence_ips is not None else [],  # GOV-04: omitted != unchecked
         owner_allowlist=_parse_csv_option(owner_allowlist),
         dry_run=dry_run,
         adapter=adapter,

@@ -31,6 +31,11 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+#: Deepest nesting `_check` will follow. A provider schema or a proposal nested past this is
+#: refused rather than recursed into until the interpreter's own limit turns it into a crash.
+MAX_DEPTH = 32
+
+
 def schema_violation(schema: Mapping[str, Any] | None, args: Mapping[str, Any]) -> str | None:
     """The first reason these arguments do not match the schema, or ``None`` when they do.
 
@@ -39,10 +44,15 @@ def schema_violation(schema: Mapping[str, Any] | None, args: Mapping[str, Any]) 
     """
     if not schema:
         return None
-    return _check(schema, args, path="args")
+    try:
+        return _check(schema, args, path="args")
+    except RecursionError:
+        return f"args are nested more deeply than the {MAX_DEPTH} levels the policy will inspect"
 
 
-def _check(schema: Any, value: Any, *, path: str) -> str | None:
+def _check(schema: Any, value: Any, *, path: str, depth: int = 0) -> str | None:
+    if depth > MAX_DEPTH:
+        return f"{path} is nested more deeply than the {MAX_DEPTH} levels the policy will inspect"
     if not isinstance(schema, Mapping):
         return None
 
@@ -73,7 +83,7 @@ def _check(schema: Any, value: Any, *, path: str) -> str | None:
         if isinstance(properties, Mapping):
             for name, sub in properties.items():
                 if name in value:
-                    problem = _check(sub, value[name], path=f"{path}.{name}")
+                    problem = _check(sub, value[name], path=f"{path}.{name}", depth=depth + 1)
                     if problem is not None:
                         return problem
         if schema.get("additionalProperties") is False:
@@ -92,7 +102,7 @@ def _check(schema: Any, value: Any, *, path: str) -> str | None:
     items = schema.get("items")
     if isinstance(value, (list, tuple)) and items is not None:
         for index, entry in enumerate(value):
-            problem = _check(items, entry, path=f"{path}[{index}]")
+            problem = _check(items, entry, path=f"{path}[{index}]", depth=depth + 1)
             if problem is not None:
                 return problem
     return None

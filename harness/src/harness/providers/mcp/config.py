@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.errors import ConfigError
+from harness.policy.egress import classify_endpoint
 from harness.providers.mcp.client import McpStdioClient, StdioTransport
 from harness.providers.mcp.provider import McpProvider
 
@@ -30,8 +31,14 @@ RISKS = {"LOW", "MEDIUM", "HIGH"}
 TRUST_CLASSES = {"local_mcp", "external_provider"}
 
 
-def load_mcp_providers(path: Path, *, root: Path) -> list[McpProvider]:
-    """Start every server listed in ``path``. On any failure, servers already started are closed."""
+def load_mcp_providers(
+    path: Path, *, root: Path, allow_remote: bool = False
+) -> list[McpProvider]:
+    """Start every server listed in ``path``. On any failure, servers already started are closed.
+
+    A server classified as remote (``trust_class: external_provider``, or an ``endpoint`` that is not
+    loopback/private) is refused unless ``allow_remote`` is set, before any process is started.
+    """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -43,7 +50,7 @@ def load_mcp_providers(path: Path, *, root: Path) -> list[McpProvider]:
     providers: list[McpProvider] = []
     try:
         for index, entry in enumerate(servers):
-            providers.append(_provider(entry, index=index, root=Path(root)))
+            providers.append(_provider(entry, index=index, root=Path(root), allow_remote=allow_remote))
     except Exception:
         close_all(providers)
         raise
@@ -60,7 +67,7 @@ def close_all(providers: list[Any]) -> None:
             pass
 
 
-def _provider(entry: Any, *, index: int, root: Path) -> McpProvider:
+def _provider(entry: Any, *, index: int, root: Path, allow_remote: bool = False) -> McpProvider:
     if not isinstance(entry, dict):
         raise ConfigError(f"MCP server #{index} must be an object")
     provider_id = str(entry.get("id") or "")
@@ -79,6 +86,18 @@ def _provider(entry: Any, *, index: int, root: Path) -> McpProvider:
     if trust not in TRUST_CLASSES:
         raise ConfigError(f"MCP server {provider_id}: trust_class must be one of {sorted(TRUST_CLASSES)}")
 
+    endpoint_raw = entry.get("endpoint")
+    if endpoint_raw is not None and not isinstance(endpoint_raw, str):
+        raise ConfigError(f"MCP server {provider_id}: endpoint must be a string")
+    endpoint = endpoint_raw or None
+    endpoint_class = classify_endpoint(endpoint) if endpoint else "loopback"
+    is_remote = trust == "external_provider" or endpoint_class not in {"loopback", "private"}
+    if is_remote and not allow_remote:
+        raise ConfigError(
+            f"MCP server {provider_id} is remote (trust_class={trust}, endpoint class={endpoint_class}) "
+            "and remote egress was not allowed"
+        )
+
     argv = list(command)
     if argv[0] in {"python", "python3"}:
         argv[0] = sys.executable
@@ -93,6 +112,7 @@ def _provider(entry: Any, *, index: int, root: Path) -> McpProvider:
             risk=risk,
             trust_class=trust,
             description=str(entry.get("description") or ""),
+            endpoint=endpoint,
         )
     except Exception as exc:
         client.close()

@@ -12,6 +12,7 @@ Two things are enforced here rather than documented as policy:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
 import os
 import re
 from pathlib import Path
@@ -30,6 +31,14 @@ LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0:0:0:0:0
 #: environment rather than a CLI flag so the secret never appears in a process listing or a run
 #: manifest.
 API_KEY_ENV = "HARNESS_MODEL_API_KEY"
+
+#: Backend-specific credential variables, consulted before the generic ``OPENAI_API_KEY``.
+_BACKEND_KEY_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
 
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
@@ -66,8 +75,22 @@ def is_loopback(endpoint: str | None) -> bool:
         return False
     if endpoint.startswith("unix:") or endpoint.startswith("/"):
         return True
-    parsed = urlparse(endpoint if "://" in endpoint else f"http://{endpoint}")
-    return (parsed.hostname or "").lower() in LOOPBACK_HOSTS
+    try:
+        parsed = urlparse(endpoint if "://" in endpoint else f"http://{endpoint}")
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if host in LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # ``::ffff:127.0.0.1`` and the rest of 127/8 are this machine; 0.0.0.0 is not.
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_loopback
 
 
 def enforce_local(endpoint: str | None, *, allow_remote: bool, backend: str) -> None:
@@ -84,6 +107,16 @@ def enforce_local(endpoint: str | None, *, allow_remote: bool, backend: str) -> 
         f"backend {backend!r} endpoint {endpoint!r} is not loopback; "
         "enable remote egress explicitly before sending investigation context off-machine"
     )
+
+
+def _token_count(value: Any, fallback: int) -> int:
+    """A backend may send ``"prompt_tokens": null``; fall back to the heuristic rather than crash."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
 
 
 def _heuristic_usage(system: str, user: str, text: str) -> tuple[int, int]:
@@ -112,9 +145,13 @@ class OpenAICompatClient:
         self._allow_remote = allow_remote
         self.backend = backend
         if not api_key:
+            # The backend's own key comes first: a run against DeepSeek must not send whatever
+            # OPENAI_API_KEY happens to be exported to a different provider's endpoint.
+            specific = _BACKEND_KEY_ENV.get(backend)
             for env_var in (
                 API_KEY_ENV,
                 "HARNESS_API_KEY",
+                *((specific,) if specific else ()),
                 "OPENAI_API_KEY",
                 "DEEPSEEK_API_KEY",
                 "ANTHROPIC_API_KEY",
@@ -176,8 +213,8 @@ class OpenAICompatClient:
         in_toks, out_toks = _heuristic_usage(system, user, text)
         return ModelResponse(
             text=text,
-            input_tokens=int(usage.get("prompt_tokens", in_toks)),
-            output_tokens=int(usage.get("completion_tokens", out_toks)),
+            input_tokens=_token_count(usage.get("prompt_tokens"), in_toks),
+            output_tokens=_token_count(usage.get("completion_tokens"), out_toks),
             raw=body,
         )
 
