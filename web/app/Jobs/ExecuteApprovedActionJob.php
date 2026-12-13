@@ -52,6 +52,7 @@ class ExecuteApprovedActionJob implements ShouldBeUnique, ShouldQueue
             actionId: $this->actionId,
             approvalRecord: $approvalModel ?? $this->approvalRecord,
             dryRun: $this->dryRun,
+            passwordConfirmed: (bool) ($this->approvalRecord['password_confirmed'] ?? false),
         );
     }
 }

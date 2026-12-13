@@ -38,12 +38,13 @@ class ActionApprovalController extends Controller
         $validated = $request->validate([
             'decision' => ['required', 'string', 'in:approve,decline'],
             'current_password' => ['nullable', 'string'],
-            'args_hash' => ['nullable', 'string', 'size:64'],
+            'args_hash' => ['required_if:decision,approve', 'nullable', 'string', 'size:64'],
             'parameters' => ['nullable', 'array'],
         ]);
 
         // AUTHN-07 / APR-01: require password re-confirmation (explicit current_password or recent confirmation session).
-        if (! $this->isPasswordConfirmed($request, $validated['current_password'] ?? null)) {
+        $passwordConfirmed = $this->isPasswordConfirmed($request, $validated['current_password'] ?? null);
+        if (! $passwordConfirmed) {
             return response()->json([
                 'error' => 'password_confirmation_required',
                 'message' => 'Owner password re-confirmation is required to resolve actions (AUTHN-07).',
@@ -223,7 +224,7 @@ class ActionApprovalController extends Controller
                     'args_sha256' => 'sha256:'.$approval->args_hash,
                     'decided_at' => ($approval->decided_at ?? now())->utc()->toIso8601String(),
                     'expires_at' => $approval->expires_at->utc()->toIso8601String(),
-                    'password_confirmed' => true,
+                    'password_confirmed' => $passwordConfirmed,
                 ],
                 dryRun: (bool) config('agent.escalation.dry_run', true),
             );

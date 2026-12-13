@@ -125,18 +125,25 @@ class ActionApprovalTest extends TestCase
         $owner = User::factory()->create();
         $alert = $this->createAwaitingAlert($owner);
 
-        // AUTHN-07: missing or wrong password is rejected.
-        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
-            'decision' => 'approve',
-        ])->assertStatus(422)->assertJsonPath('error', 'password_confirmation_required');
-
-        Queue::assertNothingPushed();
-
         $expectedHash = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', [
             'duration_minutes' => 60,
             'port' => 22,
             'src_ip' => '198.51.100.44',
         ]);
+
+        // AUTHN-07: missing or wrong password is rejected.
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
+            'decision' => 'approve',
+            'args_hash' => $expectedHash,
+        ])->assertStatus(422)->assertJsonPath('error', 'password_confirmation_required');
+
+        // APR-02 / Issue #14: omitting args_hash on approve is rejected with 422 validation error.
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
+            'decision' => 'approve',
+            'current_password' => 'password',
+        ])->assertStatus(422)->assertJsonValidationErrors('args_hash');
+
+        Queue::assertNothingPushed();
 
         // Approve with valid password confirmation & canonical SHA-256 args_hash.
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
@@ -174,10 +181,13 @@ class ActionApprovalTest extends TestCase
         $service = app(ActionApprovalService::class);
         $service->syncPendingForAlert($alert);
 
+        $approval = ActionApproval::sole();
+
         // Tampered parameters submitted at resolve time -> rejected with args_hash_mismatch.
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
             'decision' => 'approve',
             'current_password' => 'password',
+            'args_hash' => $approval->args_hash,
             'parameters' => [
                 'src_ip' => '198.51.100.99', // changed IP!
                 'port' => 22,
@@ -186,12 +196,12 @@ class ActionApprovalTest extends TestCase
         ])->assertStatus(422)->assertJsonPath('error', 'args_hash_mismatch');
 
         // Expired after 15 minutes -> rejected with approval_expired.
-        $approval = ActionApproval::sole();
         $approval->forceFill(['expires_at' => now()->subMinute()])->save();
 
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
             'decision' => 'approve',
             'current_password' => 'password',
+            'args_hash' => $approval->args_hash,
         ])->assertStatus(422)->assertJsonPath('error', 'approval_expired');
 
         $this->assertSame('expired', $approval->fresh()->decision);
@@ -215,6 +225,7 @@ class ActionApprovalTest extends TestCase
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-adv-0042-04/resolve", [
             'decision' => 'approve',
             'current_password' => 'password',
+            'args_hash' => str_repeat('a', 64),
         ])->assertStatus(422)->assertJsonPath('error', 'tier3_no_execution_path');
 
         // Blocking loopback 127.0.0.1 is rejected by GOV-04 allowlist guard.
@@ -235,9 +246,11 @@ class ActionApprovalTest extends TestCase
             ],
         ], 'siem-20261213-loopback');
 
+        $loopbackHash = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', ['src_ip' => '127.0.0.1', 'duration_minutes' => 60]);
         $this->actingAs($owner)->postJson("/api/v1/alerts/{$loopbackAlert->alert_id}/actions/act-blk-loopback/resolve", [
             'decision' => 'approve',
             'current_password' => 'password',
+            'args_hash' => $loopbackHash,
         ])->assertStatus(422)->assertJsonPath('error', 'protected_allowlist_target');
     }
 
@@ -501,5 +514,77 @@ PY;
         Process::assertNothingRan();
         $this->assertSame('denied', $receipt['status']);
         $this->assertContains('user_scope_missing', $receipt['policy_reasons']);
+    }
+
+    public function test_action_execution_rejects_unconfirmed_password_and_forged_long_lived_approval(): void
+    {
+        Process::fake();
+
+        $owner = User::factory()->create();
+        $alert = $this->createAwaitingAlert($owner, actions: [
+            [
+                'action_id' => 'act-blk-issue42',
+                'action_type' => 'block_source_ip',
+                'title' => 'Block 198.51.100.44',
+                'target_alias' => 'lab-web-01',
+                'parameters' => [
+                    'template_id' => 'block_ip_nftables',
+                    'tier' => 2,
+                    'src_ip' => '198.51.100.44',
+                    'port' => 22,
+                    'ttl_seconds' => 3600,
+                ],
+                'supporting_finding_ids' => ['f-9c2a1b40e112'],
+                'rationale' => 'Verified brute force.',
+                'risk_level' => 'MEDIUM',
+                'policy_verdict' => 'ask',
+                'policy_reasons' => ['tier2_reversible_ask'],
+                'approval_status' => 'approved',
+                'execution_result' => [
+                    'status' => 'not_executed',
+                    'executed_at' => null,
+                    'output_summary' => 'Paused awaiting Owner approval.',
+                    'artifact_sha256' => null,
+                ],
+            ],
+        ]);
+
+        $argsHash = ActionApproval::computeArgsHash(
+            'block_source_ip',
+            'lab-web-01',
+            $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+        );
+
+        // Unconfirmed password MUST be rejected without spawning harness.
+        $noPw = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-issue42', [
+            'approval_id' => 'apr-nopw',
+            'action_id' => 'act-blk-issue42',
+            'alert_id' => $alert->alert_id,
+            'approved_by' => 'user:'.$owner->id,
+            'decision' => 'approved',
+            'args_sha256' => 'sha256:'.$argsHash,
+            'decided_at' => now()->utc()->toIso8601String(),
+            'expires_at' => now()->addMinutes(10)->utc()->toIso8601String(),
+            'password_confirmed' => false,
+        ]);
+        $this->assertSame('denied', $noPw['status']);
+        $this->assertContains('password_reconfirmation_required', $noPw['policy_reasons']);
+
+        // Forged 2099 expiry (> 900s after decided_at) MUST be rejected without spawning harness.
+        $forged = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-issue42', [
+            'approval_id' => 'apr-forged',
+            'action_id' => 'act-blk-issue42',
+            'alert_id' => $alert->alert_id,
+            'approved_by' => 'user:'.$owner->id,
+            'decision' => 'approved',
+            'args_sha256' => 'sha256:'.$argsHash,
+            'decided_at' => now()->utc()->toIso8601String(),
+            'expires_at' => '2099-01-01T00:00:00Z',
+            'password_confirmed' => true,
+        ]);
+        $this->assertSame('denied', $forged['status']);
+        $this->assertContains('approval_ttl_exceeds_maximum', $forged['policy_reasons']);
+
+        Process::assertNothingRan();
     }
 }

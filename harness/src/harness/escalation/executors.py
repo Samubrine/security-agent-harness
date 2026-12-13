@@ -27,6 +27,7 @@ from harness.escalation.models import ProposedAction
 from harness.escalation.tiers import (
     ACTION_TEMPLATES,
     ALLOWLISTED_ROLLBACK_ACTIONS,
+    APPROVAL_VALIDITY_SECONDS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,
     canonical_action_hash,
@@ -54,7 +55,7 @@ class ApprovalRecord(_StrictModel):
     args_sha256: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
     decided_at: datetime
     expires_at: datetime
-    password_confirmed: bool = True
+    password_confirmed: bool
 
 
 class ActionExecutionReceipt(_StrictModel):
@@ -525,7 +526,19 @@ def execute_approved_action(
     if not approval.password_confirmed:
         return _reject("denied", ["password_reconfirmation_required"], "Owner password re-confirmation is required (AUTHN-07).")
 
-    if when > approval.expires_at:
+    if approval.expires_at <= approval.decided_at:
+        return _reject(
+            "denied",
+            ["approval_invalid_window"],
+            "Approval expires_at must be strictly after decided_at (APR-03).",
+        )
+    if (approval.expires_at - approval.decided_at).total_seconds() > APPROVAL_VALIDITY_SECONDS:
+        return _reject(
+            "denied",
+            ["approval_ttl_exceeds_maximum"],
+            f"Approval validity window exceeds maximum {APPROVAL_VALIDITY_SECONDS}s (APR-03).",
+        )
+    if when > approval.expires_at or (when - approval.decided_at).total_seconds() > APPROVAL_VALIDITY_SECONDS:
         return _reject(
             "expired",
             ["approval_expired"],
