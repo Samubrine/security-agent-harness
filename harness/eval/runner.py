@@ -260,7 +260,37 @@ def _subprocess_env(repo_root: Path) -> dict[str, str]:
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = f"{src}{os.pathsep}{existing}" if existing else src
     env["PYTHONUNBUFFERED"] = "1"
+    # Scenarios learn into a scratch copy of the memory files, never into the repository's MEMORY.md.
+    env["HARNESS_ROOT"] = str(_scratch_workspace(repo_root))
     return env
+
+
+_SCRATCH: dict[str, Path] = {}
+
+
+def _scratch_workspace(repo_root: Path) -> Path:
+    """A per-process workspace seeded from the repository's memory files, shared by one eval run.
+
+    Shared across scenarios so cross-run corroboration behaves as it does in production, but private
+    to the process so `git status` stays clean after an evaluation.
+    """
+    key = str(Path(repo_root).resolve())
+    if key not in _SCRATCH:
+        import atexit
+        import shutil
+        import tempfile
+
+        workspace = Path(tempfile.mkdtemp(prefix="harness-eval-"))
+        atexit.register(shutil.rmtree, workspace, ignore_errors=True)
+        source = Path(key)
+        if (source / "MEMORY.md").is_file():
+            shutil.copy2(source / "MEMORY.md", workspace / "MEMORY.md")
+        (workspace / "memory").mkdir(exist_ok=True)
+        for name in ("BASELINE.md", "LONG_TERM.md"):
+            if (source / "memory" / name).is_file():
+                shutil.copy2(source / "memory" / name, workspace / "memory" / name)
+        _SCRATCH[key] = workspace
+    return _SCRATCH[key]
 
 
 def _resolve_public_key(override: Path | None) -> Path:

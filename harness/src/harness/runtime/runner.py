@@ -359,6 +359,20 @@ def json_safe(value: Any) -> Any:
 
 
 def execute_run(request: RunRequest) -> RunArtifacts:
+    closers: list[Any] = []
+    try:
+        return _execute_run(request, closers)
+    finally:
+        # The long-term index holds an SQLite connection (and, in WAL mode, its -wal/-shm files);
+        # closing it here is what lets a caller delete or move the workspace afterwards.
+        for close in closers:
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - never mask the run's own outcome
+                pass
+
+
+def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
     root = Path(request.root)
     run_id = request.run_id or f"run-{utcnow().strftime('%Y%m%dT%H%M%S')}-{new_id('', 2)[1:]}"
     run_dir = Path(request.run_dir) if request.run_dir else request.resolved_runs_root() / run_id
@@ -372,7 +386,9 @@ def execute_run(request: RunRequest) -> RunArtifacts:
     snapshot = VulnerabilitySnapshot.load(snapshot_path)
 
     memory = MemoryManager(root)
-    index = LongTermIndex(root / "memory" / "long_term" / "index.sqlite")
+    # The manager's own index is the same database; sharing it keeps one connection per run.
+    index = memory.index
+    closers.append(memory.close)
     resolver = ContextResolver(root=root, memory=memory, index=index)
     resolved: ResolvedContext = resolver.resolve(
         objective=request.objective,
