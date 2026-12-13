@@ -1,0 +1,195 @@
+name: Lab smoke
+
+# Builds the evaluation lab (lab/docker-compose.yml), starts the two targets and checks the
+# properties lab/README.md promises (#19):
+#
+# * both targets come up and serve the banners the frozen fixtures record (OpenSSH 8.2p1 on
+#   10.77.0.11, nginx 1.18.0 on 10.77.0.12);
+# * labnet is `internal: true` and no service publishes a host port;
+# * a container on labnet has no route off the host.
+#
+# Replaying the Layer 1 SIEM fixtures against the lab is the next step. It waits for the Layer 1
+# collector (#18) and the lab/E2E work (#15).
+#
+# Not a required check. It needs Docker and takes a few minutes, so it runs nightly, on demand,
+# and on PRs that touch the lab or this workflow.
+
+on:
+  pull_request:
+    paths:
+      - lab/**
+      - .github/workflows/lab-smoke.yml
+  schedule:
+    # 19:23 UTC (02:23 WIB).
+    - cron: "23 19 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: lab-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  COMPOSE: docker compose -f lab/docker-compose.yml --profile harness
+
+jobs:
+  smoke:
+    name: Lab smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+
+      # The harness service bind-mounts this directory read-only; it has to exist for compose to
+      # create the container, even though this job never runs the harness itself.
+      - name: Create the authority directory
+        run: mkdir -p "$HOME/.config/security-agent-harness"
+
+      # Pre-create bind-mounted log directories; Juice Shop runs as non-root UID 65532 so its
+      # log directory must be writable on Linux before compose starts.
+      - name: Prepare log mount directories
+        run: |
+          mkdir -p runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
+          chmod 0777 runs/lab-logs/juice-shop
+
+      - name: Validate the compose file
+        run: $COMPOSE config --quiet
+
+      - name: Build the lab images
+        run: $COMPOSE build
+
+      # Without --profile, so this starts the targets only, exactly like `make lab-up`.
+      - name: Start the targets
+        run: docker compose -f lab/docker-compose.yml up -d --wait --wait-timeout 120
+
+      - name: Check isolation (internal network, no published ports)
+        run: |
+          internal=$(docker network inspect sah-lab_labnet --format '{{.Internal}}')
+          echo "labnet internal: $internal"
+          [ "$internal" = "true" ] || { echo "::error::labnet is not internal"; exit 1; }
+
+          for c in lab-web-01-sshd lab-web-02-httpd dvwa juice-shop; do
+            ports=$(docker inspect "$c" --format '{{json .NetworkSettings.Ports}}')
+            bound=$(docker inspect "$c" --format '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}')
+            echo "$c ports: $ports"
+            [ -z "$bound" ] || { echo "::error::$c publishes host ports: $bound"; exit 1; }
+          done
+
+      # The probe runs in the harness image, on labnet with the harness's own address, because
+      # that is the only place a real run can reach the targets from.
+      - name: Probe the targets from inside labnet
+        run: |
+          docker run --rm -i --network sah-lab_labnet --ip 10.77.0.10 \
+            --entrypoint python sah-lab/harness:local - <<'PY'
+          import socket
+          import ssl
+          import time
+
+          def read_until(sock, marker, limit=65536):
+              data = b""
+              while marker not in data and len(data) < limit:
+                  chunk = sock.recv(4096)
+                  if not chunk:
+                      break
+                  data += chunk
+              return data
+
+          def read_all(sock, limit=131072):
+              data = b""
+              while len(data) < limit:
+                  chunk = sock.recv(4096)
+                  if not chunk:
+                      break
+                  data += chunk
+              return data
+
+          def http_get_with_retry(host, port, path, host_header, retries=30, delay=2.0):
+              last_err = None
+              for _ in range(retries):
+                  try:
+                      with socket.create_connection((host, port), timeout=10) as s:
+                          s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                          resp = read_all(s).decode("latin-1")
+                          if resp:
+                              return resp.splitlines()[0]
+                  except OSError as exc:
+                      last_err = exc
+                  time.sleep(delay)
+              raise RuntimeError(f"timed out waiting for {host}:{port}{path}: {last_err}")
+
+          failures = []
+
+          with socket.create_connection(("10.77.0.11", 22), timeout=10) as s:
+              banner = read_until(s, b"\n").decode("latin-1").strip()
+          print(f"lab-web-01:22  {banner}")
+          if not banner.startswith("SSH-2.0-OpenSSH_8.2p1"):
+              failures.append(f"unexpected SSH banner: {banner!r}")
+
+          with socket.create_connection(("10.77.0.12", 80), timeout=10) as s:
+              s.sendall(b"HEAD / HTTP/1.0\r\nHost: lab-web-02\r\n\r\n")
+              head = read_until(s, b"\r\n\r\n").decode("latin-1")
+          server = next((l for l in head.splitlines() if l.lower().startswith("server:")), "")
+          print(f"lab-web-02:80  {server}")
+          if "nginx/1.18.0" not in server:
+              failures.append(f"unexpected HTTP Server header: {server!r}")
+
+          ctx = ssl.create_default_context()
+          ctx.check_hostname = False
+          ctx.verify_mode = ssl.CERT_NONE
+          with socket.create_connection(("10.77.0.12", 443), timeout=10) as raw:
+              with ctx.wrap_socket(raw, server_hostname="lab-web-02") as s:
+                  print(f"lab-web-02:443 TLS {s.version()}")
+
+          dvwa_status = http_get_with_retry("10.77.0.13", 80, "/login.php", "dvwa")
+          print(f"dvwa:80        {dvwa_status}")
+          if " 200 " not in dvwa_status and " 302 " not in dvwa_status:
+              failures.append(f"unexpected DVWA status: {dvwa_status!r}")
+
+          juice_status = http_get_with_retry("10.77.0.14", 3000, "/rest/products/search?q=apple", "juice-shop")
+          print(f"juice-shop:3000 {juice_status}")
+          if " 200 " not in juice_status:
+              failures.append(f"unexpected Juice Shop status: {juice_status!r}")
+
+          # No route off the host: both an IP literal and a name must fail.
+          for target in [("1.1.1.1", 443), ("github.com", 443)]:
+              try:
+                  socket.create_connection(target, timeout=5).close()
+              except OSError as exc:
+                  print(f"egress to {target[0]} blocked: {exc.__class__.__name__}")
+              else:
+                  failures.append(f"egress to {target[0]} succeeded")
+
+          if failures:
+              raise SystemExit("\n".join(failures))
+          print("lab smoke: ok")
+          PY
+
+      - name: Check target log outputs
+        run: |
+          test -s runs/lab-logs/lab-web-02/access.log || { echo "::error::nginx access.log missing or empty"; exit 1; }
+          for _ in $(seq 1 10); do
+            if grep -q "GET /login.php" <(docker logs dvwa 2>&1) && grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          ls -la runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
+          grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* || { echo "::error::juice-shop access.log.* missing request entry"; exit 1; }
+          if ! docker logs dvwa 2>&1 | grep -q "GET /login.php"; then
+            echo "=== /var/log/apache2 inside dvwa ==="
+            docker exec dvwa ls -la /var/log/apache2 || true
+            docker exec dvwa tail -n 20 /var/log/apache2/access.log || true
+            echo "::error::dvwa docker logs missing Apache access entry"
+            exit 1
+          fi
+
+      - name: Show target logs
+        if: failure()
+        run: docker compose -f lab/docker-compose.yml logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f lab/docker-compose.yml down --volumes --remove-orphans

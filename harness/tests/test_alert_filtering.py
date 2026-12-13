@@ -27,7 +27,7 @@ from harness.policy.scope import generate_keypair, sign_scope
 from harness.providers.base import ProviderRequest
 from harness.providers.log_query import LogQueryProvider
 from harness.runtime.runner import RunRequest, _build_registry, execute_run
-from harness.util import atomic_write_json, new_id, utcnow
+from harness.util import atomic_write_json, new_id
 
 
 def _signed_scope(tmp_path: Path, *, log_dir: Path) -> tuple[Path, Path]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,7 +22,7 @@ from harness.llm.client import (
 from harness.models import Budget, MemoryDigests, ModelMetadata, RunConfig
 from harness.runtime.loop import InvestigationLoop
 from harness.runtime.replay import Replayer, ReplayWriter
-from harness.runtime.runner import RunRequest, execute_run
+from harness.runtime.runner import execute_run
 from harness.tokens import BudgetGuard, TokenLedger
 from harness.util import read_jsonl, sha256_text, utcnow
 

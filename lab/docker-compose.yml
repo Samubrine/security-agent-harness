@@ -18,7 +18,8 @@
 #   a mistake that configuration could have prevented.
 #
 # Addresses are the ones the frozen scope record authorises
-# (``tests/fixtures/scope/lab_scope.json``): 10.77.0.11 and 10.77.0.12 inside 10.77.0.0/24.
+# (``tests/fixtures/scope/lab_scope.json``): 10.77.0.11, 10.77.0.12, 10.77.0.13, and 10.77.0.14
+# inside 10.77.0.0/24.
 # ``tests/test_eval_metrics.py`` asserts that the static addresses here stay inside that
 # allow-list, so the lab and the authorisation record cannot silently drift apart.
 
@@ -78,10 +79,46 @@ services:
     image: sah-lab/web:local
     container_name: lab-web-02-httpd
     hostname: lab-web-02
+    volumes:
+      # Bind-mounted for the host-side Layer 1 SIEM collector (`harness/config/siem.example.yaml`).
+      - ../runs/lab-logs/lab-web-02:/var/log/nginx
     networks:
       labnet:
         ipv4_address: 10.77.0.12
     # Ports 80/443 are reachable from labnet only - never from the host.
+    restart: "no"
+
+  # Deliberately vulnerable PHP/MySQL target (DVWA). Its upstream entrypoint runs MySQL and
+  # Apache locally inside the container and tails `/var/log/apache2/*.log` to stdout, so the
+  # host-side Layer 1 collector reads its combined access logs via `docker logs --timestamps dvwa`.
+  dvwa:
+    x-role: target
+    # Upstream only publishes `latest` (2018-10) and `1.9` (2017-01); `latest` is the current image.
+    image: vulnerables/web-dvwa:latest
+    container_name: dvwa
+    hostname: dvwa
+    networks:
+      labnet:
+        ipv4_address: 10.77.0.13
+    # Port 80 is reachable from labnet only - never from the host.
+    restart: "no"
+
+  # Deliberately vulnerable Node.js/Express target (OWASP Juice Shop). Writes morgan `combined`
+  # access logs to `/juice-shop/logs/access.log.YYYY-MM-DD` (not stdout), so the directory is
+  # bind-mounted for the host-side Layer 1 collector. The image runs as non-root UID 65532, so on
+  # Linux `../runs/lab-logs/juice-shop` must exist and be writable by UID 65532 (e.g. via
+  # `make lab-up`).
+  juice-shop:
+    x-role: target
+    image: bkimminich/juice-shop:v20.5.0
+    container_name: juice-shop
+    hostname: juice-shop
+    volumes:
+      - ../runs/lab-logs/juice-shop:/juice-shop/logs
+    networks:
+      labnet:
+        ipv4_address: 10.77.0.14
+    # Port 3000 is reachable from labnet only - never from the host.
     restart: "no"
 
   # The harness joins labnet for the duration of a run and never gains a route off the host.

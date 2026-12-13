@@ -1,0 +1,67 @@
+# Dependency version updates (#19).
+#
+# Each ecosystem gets at most one grouped PR a week, and every Dependabot PR still has to pass
+# the required Python, Contracts and Laravel checks before it can merge.
+#
+# Two limits keep this quiet until the project settles after the Dec 15 demo:
+# * Major versions are ignored. Revisit that after the demo; a major bump (Laravel, Livewire,
+#   Vite, an action's next major) deserves its own PR and a read of the changelog.
+# * cooldown waits until a release is 7 days old, so a release that is yanked or broken in its
+#   first days never reaches a PR.
+#
+# Security updates are a separate repository setting (Settings -> Code security), and an admin
+# turns them on. They are not limited by this file's schedule.
+
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: &weekly
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: Asia/Jakarta
+    cooldown: &cooldown
+      default-days: 7
+    ignore: &no-majors
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+
+  - package-ecosystem: pip
+    directory: /harness
+    schedule: *weekly
+    cooldown: *cooldown
+    ignore: *no-majors
+    groups:
+      harness:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps(harness)
+
+  - package-ecosystem: composer
+    directory: /web
+    schedule: *weekly
+    cooldown: *cooldown
+    ignore: *no-majors
+    groups:
+      web-composer:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps(web)
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule: *weekly
+    cooldown: *cooldown
+    ignore: *no-majors
+    groups:
+      web-npm:
+        patterns: ["*"]
+    commit-message:
+      prefix: deps(web)

@@ -1192,7 +1192,7 @@ def test_an_evidence_span_in_an_artifact_filed_under_the_wrong_address_is_not_bo
     store = ArtifactStore(run_dir, "run-eval")
     meta = store.put(b"NMAP-TEXT-THAT-IS-REAL", media_type="application/nmap+xml", producer="native:synthetic")
     text = b"NMAP-TEXT-THAT-IS-REAL"
-    ref = store.ref(meta.digest, byte_start=0, byte_end=len(text))
+    store.ref(meta.digest, byte_start=0, byte_end=len(text))
     # The same bytes, filed under a name they do not hash to: that is what a content address is for,
     # and the span inside them recomputes perfectly.
     wrong = run_dir / "artifacts" / "00" / ("0" * 64)
