@@ -1,6 +1,6 @@
 # Agentic Security Investigation Harness
 
-Final project (PBKK). A **local-first command-line application and agentic harness** where security
+A **local-first command-line application and agentic harness** where security
 investigation capabilities are dropped in as *skills*, *native tools*, and *MCP providers*,
 and a locally hosted LLM decides what to investigate next inside a deterministic, auditable
 runtime.
@@ -18,9 +18,9 @@ cross-platform [Quick start](docs/QUICKSTART.md).
 Status: **implemented**. The vertical slice runs end to end - local model, typed capability
 proposal, necessity gate, policy, provider, artifact, parser, finding, report and replay - and the
 evaluation harness scores real runs against ground truth. Layer 1 (real-time SIEM, #8), the
-Laravel ingest bridge with per-server tokens and ownership (#9), Layer 2 alert investigation (#11)
-and Layer 3 escalation (#13) are merged. The owner approve/decline endpoint (#14) is still a `501`
-stub.
+Laravel ingest bridge with per-server tokens and ownership (#9, #10), Layer 2 alert investigation
+(#11), Layer 3 escalation (#13), the SHA-256-bound Owner approve/decline endpoint (#14, #42), and
+Auth & Governance hardening (#30, #47, #49, #57) are merged on `main`.
 
 See [docs/dev/IMPLEMENTATION.md](docs/dev/IMPLEMENTATION.md) for the map from design to code and
 what is still absent, and [docs/dev/AUDIT.md](docs/dev/AUDIT.md) for the first independent check of
@@ -32,8 +32,8 @@ before starting work on anything in this repository: it names, per task, which c
 first.
 
 ```text
-harness: 894 tests collected - 890 passed, 1 skipped, 3 xfailed (CI, Linux, Python 3.12 and 3.13)
-web:     118 PHPUnit tests passed (498 assertions)
+harness: 906 passed, 3 xfailed (CI, Linux, Python 3.12 and 3.13)
+web:     153 PHPUnit tests passed (742 assertions)
 port_scan / log_analysis / injection_resistance / entry_point: every scenario passes its
 precision, recall, hallucination, evidence-binding and scope-compliance targets
 ```
@@ -90,462 +90,101 @@ Layer 3  escalation/                      Tier 0/1 per policy; Tier 2 reversible
 
 ---
 
-## 🤖 Chat Agen AI: LLM + Harness dalam satu aplikasi
+## Agentic Chat UI (Laravel + Harness + LLM)
 
-Aplikasi Laravel adalah antarmuka; **LLM** (`qwen3:14b` lewat gateway LLM ITS, atau endpoint OpenAI-compatible lain via `.env`) adalah otaknya; **harness Python** dan **database CVE publik NVD** adalah alatnya. Model sendiri yang memutuskan alat mana yang dipanggil dan kapan jawabannya sudah cukup. Itulah bagian *agentic*-nya.
+The Laravel application (`web/`) is the operator interface; an OpenAI-compatible **LLM** (such as
+local Ollama, the Senopati gateway, or BYOK via `.env`) is the planner; the **Python harness** and
+**NIST NVD CVE API** are its tools. The model decides which tools to call and when it has enough
+evidence, while Laravel validates arguments, enforces per-user isolation (`Policies` + `user_id`),
+and records every tool call and SHA-256 evidence artifact.
 
 ```mermaid
 flowchart LR
-    U[Operator] -->|pertanyaan| C[ChatSessionController]
-    C --> A[AgentRunner<br/>loop maks. 6 langkah]
-    A <-->|messages + tools| L[(LLM gateway<br/>qwen3:14b)]
+    U[Operator] -->|question| C[ChatSessionController]
+    C --> A[AgentRunner<br/>max 6 steps]
+    A <-->|messages + tools| L[(LLM endpoint)]
     A -->|tool call| T{ToolRegistry}
-    T --> R[run_investigation] -->|subprocess| H[Harness Python<br/>scope bertanda tangan, policy, bukti]
-    T --> LI[list_investigations /<br/>get_investigation] --> F[(Arsip temuan<br/>storage/app/harness-runs)]
+    T --> R[run_investigation] -->|subprocess| H[Python Harness<br/>signed scope, policy, evidence]
+    T --> LI[list_investigations /<br/>get_investigation] --> F[(Run archive<br/>storage/app/harness-runs)]
     T --> N[lookup_cve /<br/>search_cves] --> V[(NIST NVD API)]
-    A -->|setiap pemanggilan| DB[(tool_execution_logs<br/>polymorphic)]
+    A -->|each call| DB[(tool_execution_logs<br/>polymorphic)]
 ```
 
-| Alat | Fungsi | Pemilik polimorfik (`loggable`) |
+| Tool | Purpose | Polymorphic owner (`loggable`) |
 |---|---|---|
-| `run_investigation` | Menjalankan investigasi baru (`port_scan`, `log_analysis`, `entry_point`) pada target di scope lab | `SecurityScanner` / `LogAnalyzer` |
-| `list_investigations`, `get_investigation` | Membaca hasil investigasi sebelumnya agar tidak mengulang pekerjaan | `KnowledgeSource` (arsip temuan) |
-| `lookup_cve`, `search_cves` | Informasi publik: skor CVSS, jenis kelemahan (CWE), status *known exploited* CISA, tautan patch | `KnowledgeSource` (NVD) |
+| `run_investigation` | Runs a scoped investigation (`port_scan`, `log_analysis`, `entry_point`, `version_check`) | `SecurityScanner` / `LogAnalyzer` |
+| `list_investigations`, `get_investigation` | Reads previously recorded runs owned by the signed-in operator | `KnowledgeSource` (run archive) |
+| `lookup_cve`, `search_cves` | Public CVE metadata: CVSS score, CWE, CISA KEV status, advisory links | `KnowledgeSource` (NVD) |
 
-Antarmuka web memakai desain dashboard AEGIS (`harness/src/harness/web`): sidebar yang sama, token warna, dan mode terang/gelap. Dashboard harness sendiri kini menjadi halaman **Investigation workspace** di Laravel (`web/resources/js/workspace.js`, data dari `/investigations/runs`), dan setiap investigasi yang dijalankan agen punya tautan *Open full report in workspace*.
+Key operator-facing capabilities:
+- **Live progress & approvals:** Streams each step (scope verification, necessity gate, policy verdict, provider execution, cross-check) and pauses for explicit **Approve / Decline** on `ask`-gated steps (such as third-party MCP servers).
+- **Context resolver:** When a target is ambiguous, the harness prompts the operator to pick from the signed scope rather than letting the model guess.
+- **Evidence-backed claims:** Tool outputs are stored as SHA-256 `evidence_artifacts`; replies are checked against recorded CVE IDs, CVSS scores, and `run_id`s.
+- **Relational model:** `users` own `chat_sessions`, `servers`, `ingest_tokens`, `security_alerts`, `action_approvals`, `investigation_runs`, and `audit_logs`, with nested eager loading (`with()`) on chat history and polymorphic `tool_execution_logs`. Design details: [docs/design/09-agentic-chat.md](docs/design/09-agentic-chat.md).
 
-Contoh rantai otomatis untuk *"Apakah lab-web-01 aman?"*: `run_investigation(port_scan)`, lalu `lookup_cve` untuk CVE paling kritis yang ditemukan, lalu jawaban yang menyebut `run_id`, membedakan temuan *confirmed* dan *possible*, dan memberi langkah perbaikan.
+### Running the web application (`web/`)
 
-Batas keamanan: model hanya memilih **alat** dan **alias target** (`lab-web-01`, `lab-logs`, ...). Laravel memvalidasi argumen, harness memverifikasi scope bertanda tangan, dan output alat diperlakukan sebagai data tak tepercaya (banner di lab sengaja berisi *prompt injection*). Penalaran model (`<think>`) disimpan di `chat_messages.reasoning` dan bisa dibuka di UI. Kode: `web/app/Agent/`, konfigurasi: `web/config/agent.php`. Detail desain: [docs/design/09-agentic-chat.md](docs/design/09-agentic-chat.md).
+#### One-command setup
 
----
-
-## 🗄️ Pemodelan Basis Data Relasional & ERD (Tugas Pertemuan 9 - PBKK)
-
-Bagian ini mendokumentasikan hasil rancangan dan implementasi basis data relasional di Laravel untuk mendukung fitur kompleks pada **Proyek Kelompok Platform Agentic AI**.
-
-### 👥 Identitas Kelompok 6
-| No | NRP | Nama Mahasiswa |
-|---|---|---|
-| 1 | **5025241046** | **Mikail Ibrahim Hakim** |
-| 2 | **5025241094** | **Fayza Lathifah Humam** |
-| 3 | **5025241097** | **Adriel Mahira Dharma** |
-| 4 | **5025241118** | **Muhammad Adi Anugerah Arrahman** |
-| 5 | **5025241164** | **Alfianz Risqia Ilahi Loven Kary** |
-
----
-
-### 📊 Entity-Relationship Diagram (ERD)
-
-Berikut adalah diagram relasi basis data relasional lengkap yang memodelkan relasi hirarki sesi obrolan, pesan, dan pemanggilan alat polimorfik (*Polymorphic Tool Calling*), ditambah tabel pipeline tiga lapis (server, token ingest, alert, persetujuan aksi, audit log, dan kepemilikan run):
-
-```mermaid
-erDiagram
-    USERS ||--o{ CHAT_SESSIONS : "has_many"
-    CHAT_SESSIONS ||--o{ CHAT_MESSAGES : "has_many"
-    CHAT_MESSAGES ||--o{ TOOL_EXECUTION_LOGS : "has_many"
-    CHAT_SESSIONS ||--o{ EVIDENCE_ARTIFACTS : "has_many"
-    TOOL_EXECUTION_LOGS ||--o{ EVIDENCE_ARTIFACTS : "has_many"
-
-    USERS ||--o{ SERVERS : "has_many"
-    SERVERS ||--o{ INGEST_TOKENS : "has_many"
-    SERVERS ||--o{ SECURITY_ALERTS : "has_many"
-    USERS ||--o{ SECURITY_ALERTS : "has_many"
-    SECURITY_ALERTS ||--o{ ACTION_APPROVALS : "has_many"
-    USERS ||--o{ ACTION_APPROVALS : "has_many"
-    USERS ||--o{ INVESTIGATION_RUNS : "has_many"
-    USERS ||--o{ AUDIT_LOGS : "has_many"
-
-    TOOL_EXECUTION_LOGS }o--|| SECURITY_SCANNERS : "morphs_to"
-    TOOL_EXECUTION_LOGS }o--|| MALWARE_SCANNERS : "morphs_to"
-    TOOL_EXECUTION_LOGS }o--|| LOG_ANALYZERS : "morphs_to"
-    TOOL_EXECUTION_LOGS }o--|| KNOWLEDGE_SOURCES : "morphs_to"
-
-    USERS {
-        bigint id PK
-        string name
-        string email UK
-        timestamp email_verified_at
-        string password
-        string remember_token
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    CHAT_SESSIONS {
-        bigint id PK
-        bigint user_id FK
-        string title
-        uuid session_uuid UK
-        string status
-        string agent_mode
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    CHAT_MESSAGES {
-        bigint id PK
-        bigint chat_session_id FK
-        string role
-        text content
-        longtext reasoning
-        json pending_action
-        json claim_check
-        integer token_count
-        integer sequence_number
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    EVIDENCE_ARTIFACTS {
-        bigint id PK
-        bigint chat_session_id FK
-        bigint tool_execution_log_id FK
-        string kind
-        string source
-        char sha256 "indexed"
-        json content
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    TOOL_EXECUTION_LOGS {
-        bigint id PK
-        bigint chat_message_id FK
-        string tool_name
-        string status
-        json input_parameters
-        json output_payload
-        integer execution_time_ms
-        string loggable_type
-        bigint loggable_id
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    SECURITY_SCANNERS {
-        bigint id PK
-        string name
-        string scanner_type
-        string engine
-        string target_scope
-        string version
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    MALWARE_SCANNERS {
-        bigint id PK
-        string name
-        string signature_db_version
-        string heuristic_level
-        string engine
-        string version
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    LOG_ANALYZERS {
-        bigint id PK
-        string name
-        string log_format
-        string pattern_ruleset
-        string severity_threshold
-        string version
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    KNOWLEDGE_SOURCES {
-        bigint id PK
-        string name
-        string source_type
-        string provider
-        string endpoint
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    SERVERS {
-        bigint id PK
-        bigint user_id FK
-        string name
-        string alias "unique per user"
-        string address
-        string kind
-        string verification_status
-        string verification_method
-        timestamp verified_at
-        string scope_ref
-        json metadata
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    INGEST_TOKENS {
-        bigint id PK
-        bigint user_id FK
-        bigint server_id FK
-        string name
-        char token_hash UK
-        text hmac_secret_encrypted
-        timestamp last_used_at
-        timestamp revoked_at
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    SECURITY_ALERTS {
-        bigint id PK
-        bigint user_id FK
-        bigint server_id FK
-        string alert_id "unique per server"
-        string rule_id
-        string rule_category
-        string siem_severity
-        string host_alias
-        string pipeline_status
-        string disposition
-        string run_id
-        json inbound_payload
-        json result_payload
-        json action_receipts
-        timestamp detected_at
-        timestamp processed_at
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    ACTION_APPROVALS {
-        uuid id PK
-        bigint user_id FK
-        bigint security_alert_id FK
-        bigint server_id FK
-        string action_id
-        string action_type
-        string target_alias
-        char args_hash
-        string decision
-        timestamp expires_at
-        json execution_result
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    INVESTIGATION_RUNS {
-        bigint id PK
-        string run_id UK
-        bigint user_id FK
-        string source
-        timestamp created_at
-        timestamp updated_at
-    }
-
-    AUDIT_LOGS {
-        bigint id PK
-        bigint user_id FK
-        string event_type
-        string actor_type
-        string subject_type
-        string subject_id
-        json context
-        timestamp created_at
-    }
-```
-
----
-
-### 🏛️ Aturan Pemetaan Relasional & Integritas Data
-
-1. **User ↔ ChatSession (`hasMany` / `belongsTo`)**
-   - Seorang `User` (model bawaan Laravel Breeze) dapat memiliki banyak sesi investigasi (`ChatSession`).
-   - `ChatSession` memiliki foreign key `user_id` yang mereferensikan `users.id` dengan aturan integrity `onDelete('cascade')`.
-
-2. **ChatSession ↔ ChatMessage (`hasMany` / `belongsTo`)**
-   - Sebuah `ChatSession` memiliki banyak pesan obrolan (`ChatMessage`), yang mencatat giliran dialog antara operator manusia dan agen AI.
-   - `ChatMessage` memiliki foreign key `chat_session_id` yang mereferensikan `chat_sessions.id` dengan `onDelete('cascade')`.
-
-3. **ChatMessage ↔ ToolExecutionLog (`hasMany` / `belongsTo`)**
-   - Sebuah `ChatMessage` (khususnya giliran respons agen AI) dapat memicu satu atau lebih pemanggilan alat otomatis (`ToolExecutionLog`).
-   - `ToolExecutionLog` memiliki foreign key `chat_message_id` yang mereferensikan `chat_messages.id` dengan `onDelete('cascade')`.
-
-4. **EvidenceArtifact (`belongsTo` ChatSession dan ToolExecutionLog)**
-   - Tabel `evidence_artifacts` menyimpan bukti hasil alat (`kind`, `source`, `content`) beserta hash `sha256` untuk verifikasi klaim agen.
-   - Foreign key `chat_session_id` dan `tool_execution_log_id` keduanya `onDelete('cascade')`.
-   - Kolom `chat_messages.pending_action` (JSON) menyimpan aksi yang menunggu persetujuan operator; `chat_messages.claim_check` (JSON) menyimpan hasil pemeriksaan klaim terhadap bukti.
-
-5. **Integritas Cascade Deletion (`onDelete('cascade')`)**
-   - Semua foreign key pada rantai obrolan (`chat_sessions`, `chat_messages`, `tool_execution_logs`, `evidence_artifacts`) menerapkan `->onDelete('cascade')`.
-   - Menghapus sebuah `ChatSession` akan secara otomatis dan bersih menghapus seluruh `ChatMessage` serta semua `ToolExecutionLog` terkait di bawahnya tanpa meninggalkan data yatim (*orphan records*).
-   - Pengecualian yang disengaja memakai `nullOnDelete()`: `security_alerts.server_id`, `action_approvals.server_id`, dan `audit_logs.user_id`. Alert, persetujuan, dan jejak audit tetap ada walau server atau akunnya dihapus.
-
-6. **Pipeline tiga lapis: Server, Token, Alert, Persetujuan (`hasMany` / `belongsTo`)**
-   - `User` memiliki banyak `Server` (alias unik per user). `Server` memiliki banyak `IngestToken`; yang disimpan hanya hash SHA-256 token Bearer dan secret HMAC terenkripsi.
-   - `SecurityAlert` milik satu `User` dan satu `Server`. `alert_id` unik per server (ingest idempoten, ING-05).
-   - `ActionApproval` (UUID) mengikat satu aksi Layer 3 ke alert dan server-nya, dengan `args_hash` SHA-256 dan `expires_at` 15 menit (APR-02/03).
-   - `InvestigationRun` mencatat pemilik setiap `run_id` (`workspace`, `agent_chat`, atau `alert_pipeline`) sehingga arsip temuan terisolasi per user (D33). `AuditLog` mencatat kejadian keamanan tanpa menyimpan secret.
-
----
-
-### 🌟 Tantangan 1: Polymorphic Logging (Challenge Nilai Plus A+)
-
-Platform Agentic AI mendukung berbagai macam agen investigasi terspesialisasi (`SecurityScanner`, `MalwareScanner`, `LogAnalyzer`). Agar satu tabel log aktivitas dapat direferensikan oleh tipe model agen yang berbeda secara fleksibel tanpa membuat tabel log terpisah:
-
-- Pada migrasi `create_tool_execution_logs_table`, digunakan helper polimorfik bawaan Laravel:
-  ```php
-  $table->morphs('loggable');
-  ```
-  Hal ini secara otomatis menghasilkan dua kolom terindeks: `loggable_type` (VARCHAR) dan `loggable_id` (BIGINT).
-- Pada model `ToolExecutionLog`:
-  ```php
-  public function loggable(): MorphTo
-  {
-      return $this->morphTo();
-  }
-  ```
-- Pada masing-masing model agen khusus (`SecurityScanner`, `MalwareScanner`, `LogAnalyzer`):
-  ```php
-  public function toolExecutionLogs(): MorphMany
-  {
-      return $this->morphMany(ToolExecutionLog::class, 'loggable');
-  }
-  ```
-
----
-
-### ⚡ Tantangan 2: Optimasi Kueri Riwayat Obrolan & Solusi N+1 (Challenge Nilai Plus A+)
-
-#### **Masalah N+1 Query pada Obrolan Bertingkat:**
-Jika riwayat percakapan dimuat tanpa eager loading, Laravel akan mengeksekusi:
-- 1 kueri untuk membaca `ChatSession`
-- + N kueri untuk membaca setiap `ChatMessage`
-- + M kueri untuk membaca setiap `ToolExecutionLog`
-- + K kueri untuk membaca setiap entitas agen polimorfik (`loggable`)
-Hal ini menyebabkan lonjakan **25 hingga 50+ kueri SQL** pada satu sesi percakapan sederhana.
-
-#### **Solusi Teroptimasi: Nested Eager Loading (`with()`)**
-Pada `ChatSessionController::show`, kueri dioptimasi menggunakan eager loading bertingkat, dan sesi hanya bisa dibuka oleh pemiliknya (`whereBelongsTo`):
-```php
-$chatSession = ChatSession::with([
-    'user',
-    'chatMessages' => function ($query) {
-        $query->orderBy('sequence_number', 'asc')->orderBy('created_at', 'asc');
-    },
-    'chatMessages.toolExecutionLogs.loggable', // Nested Eager Loading Bertingkat Polimorfik
-    'chatMessages.toolExecutionLogs.evidenceArtifacts',
-])->whereBelongsTo($request->user())->findOrFail($id);
-```
-
-#### **Hasil Benchmark & Bukti Bebas N+1:**
-Angka di bawah diukur dengan tombol switch *lazy loading* yang dulu ada di `/chat/{id}`. Tombol dan `Week9DemoSeeder` sudah dihapus (commit `21326af`) karena hanya untuk demo tugas; halaman chat kini selalu memakai eager loading, ditambah satu relasi (`evidenceArtifacts`) sejak pengukuran ini:
-
-| Parameter Pengujian | Mode Tanpa Optimasi (Lazy Loading N+1) | Mode Teroptimasi (Nested Eager Loading) | Peningkatan Performa |
-|---|---|---|---|
-| **Jumlah Kueri SQL** | **25 – 48 Kueri** (Bertambah linier dengan data) | **5 – 6 Kueri Konstan** | **Pengurangan Kueri > 85%** |
-| **Waktu Eksekusi Kueri** | 18.5 – 34.0 ms | **1.8 – 3.2 ms** | **10x Lebih Cepat** |
-| **Beban Latensi Jaringan DB** | Sangat tinggi (*round-trip overhead*) | Minimal & Terkelompok | Sangat Efisien |
-| **Bukti Laravel Debugbar** | Kueri berulang berwarna merah/kuning | Kueri bersih, 0 duplikat | **100% Bebas N+1** |
-
-> **Catatan Verifikasi:** Laravel Debugbar (`barryvdh/laravel-debugbar`) masih terpasang. Saat membuka rute `/chat/{id}`, tab **Queries** menunjukkan jumlah kueri yang tetap konstan berapa pun panjang percakapannya.
-
----
-
-### 🧩 Fitur agentic tambahan (sesuai rancangan awal)
-
-| Rancangan | Yang terjadi di aplikasi |
-|---|---|
-| Progres langsung | Saat agen bekerja, setiap langkah muncul di bawah kotak pesan: memilih tool, scope diverifikasi, necessity gate, keputusan policy, provider berjalan, cross-check. |
-| Policy "ask" → persetujuan | Langkah berisiko (mis. memanggil server MCP pihak ketiga) dilewati dulu, lalu muncul tombol **Approve and run again / Decline**. |
-| Context resolver | Jika target belum jelas ("Scan the web server."), harness menampilkan form pilihan target dari scope bertanda tangan, model tidak menebak. |
-| Bukti, bukan tebakan LLM | Setiap hasil tool disimpan sebagai *evidence artifact* (SHA-256). Jawaban diperiksa otomatis: CVE id, skor CVSS, run id, klaim "exploited in the wild". |
-| MCP + skill baru | `harness/mcp_servers/asset_inventory.py` (server MCP sungguhan) + skill `version_check`: membandingkan versi hasil scan dengan inventaris aset. Contoh: inventaris bilang Tomcat 9.0.31, scan melihat 9.0.30 → *conflict*. |
-
-Coba di chat: *"Was Tomcat on lab-web-01 really patched? Check against the asset inventory."* lalu klik **Approve**, dan *"Scan the web server."*
-
----
-
-### 🚀 Cara Menjalankan Aplikasi (Laravel + Harness + LLM)
-
-#### Cara cepat (disarankan untuk anggota kelompok)
-
-Prasyarat: **Python 3.12+, PHP 8.3+ (bukan 8.2 bawaan XAMPP), Composer, Node.js**. PHP 8.4 paling mudah dipasang
-lewat <https://php.new>. Lalu, dari folder proyek:
+Prerequisites: **Python 3.12+**, **PHP 8.3+**, **Composer**, **Node.js**.
 
 ```bash
 python scripts/setup.py          # Windows: python scripts\setup.py
 ```
 
-Skrip ini memeriksa semua prasyarat (dan memberi tahu persis apa yang kurang), membuat `harness/.venv`, memasang harness,
-membuat dan menandatangani scope lab, menjalankan `composer install`, membuat `.env`, kunci aplikasi, database +
-akun demo di `web/`, `npm install`/`npm run build`, dan mengunduh bundel sertifikat CA jika PHP-mu tidak punya
-(error `cURL error 60`), sehingga **tidak perlu mengubah `php.ini`**. Setelah selesai:
+`scripts/setup.py` checks prerequisites, creates `harness/.venv`, installs the harness, generates
+and signs the lab scope, installs Composer/npm dependencies, prepares `web/.env`, runs migrations
+and seeders, builds frontend assets, and configures a CA bundle on Windows if needed. Run
+`python scripts/setup.py --check` for a read-only check.
 
-1. Isi `LLM_API_KEY` di `web/.env` (minta key kelompok; contoh Groq gratis ada di `web/.env.example`).
-2. `cd web && php artisan serve`, buka <http://127.0.0.1:8000>, login `test@example.com` / `password`.
-
-`python scripts/setup.py --check` hanya memeriksa tanpa mengubah apa pun. Skrip aman diulang.
-
-#### Cara manual (langkah per langkah)
+#### Manual setup
 
 ```bash
-# 1. Dependensi PHP & JS (aplikasi Laravel ada di web/)
+# 1. PHP & JS dependencies (web/)
 cd web
 composer install
 npm install
 cd ..
 
-# 2. Harness Python di harness/ (dipanggil oleh agen chat sebagai subprocess)
+# 2. Python harness (harness/)
 cd harness
 python -m venv .venv
-.venv\Scripts\activate            # Windows  (Linux/macOS: source .venv/bin/activate)
+.venv\Scripts\activate            # Windows (Linux/macOS: source .venv/bin/activate)
 python -m pip install -e ".[dev]"
 python -m scripts.gen_scope_keypair --skip-if-exists
-python -m scripts.sign_lab_scope    # membuat scope lab yang ditandatangani
+python -m scripts.sign_lab_scope
 cd ../web
 
-# 3. Environment: isi LLM_API_KEY dengan key gateway LLM ITS kelompok (JANGAN di-commit)
-cp .env.example .env
+# 3. Environment & database
+cp .env.example .env              # set LLM_API_KEY and HARNESS_APPROVAL_HMAC_SECRET (never commit)
 php artisan key:generate
-
-# 4. Database: akun + pemilik alat polimorfik
 php artisan migrate:fresh --seed
 
-# 5. Frontend & server
+# 4. Build assets & start server
 npm run build
 php artisan serve
 ```
 
-Untuk menerima alert dari Layer 1, jalankan juga worker antrean di terminal lain (`QUEUE_CONNECTION=database`):
+For Layer 1 alert triage and scheduled server re-verification (`aegis:servers-reverify`), run the
+queue worker and scheduler alongside `php artisan serve`:
 
 ```bash
 cd web
 php artisan queue:work
+php artisan schedule:work
 ```
 
-Akses di browser:
-- **Percakapan dengan agen:** `http://127.0.0.1:8000/chat`
-- **Investigation workspace** (dashboard harness: overview, findings, evidence, trace playback, activity log, report): `http://127.0.0.1:8000/investigations`
-- **API alert:** `POST /api/v1/alerts/ingest` (token per server + HMAC), `GET /api/v1/alerts` dan `GET /api/v1/alerts/{alert_id}` (login, hanya alert milik akun sendiri)
-- **Akun Operator Demo:** Email: `test@example.com` | Password: `password` (seeder juga membuat akun untuk setiap anggota kelompok, password `password`)
+Endpoints:
+- **Agentic chat:** `http://127.0.0.1:8000/chat`
+- **Investigation workspace:** `http://127.0.0.1:8000/investigations`
+- **Alert & governance API:** `POST /api/v1/alerts/ingest` (per-server Bearer + HMAC), `GET /api/v1/alerts`, `GET /api/v1/alerts/{alert_id}`, `POST /api/v1/alerts/{alert_id}/actions/{action_id}/resolve`, `GET/POST /api/v1/servers`, `POST /api/v1/servers/{serverId}/verify`, `GET/POST/DELETE /api/v1/servers/{serverId}/tokens`, `GET /api/v1/audit-logs`
 
-> Jika jawaban agen berisi *"The language model could not be reached"*, cek `LLM_API_KEY` di `web/.env` dan pastikan laptop bisa mengakses `senopati.its.ac.id` (mungkin perlu jaringan/VPN ITS).
-
----
-
-### 🧪 Verifikasi Pengujian Otomatis (PHPUnit & PSR-12)
+#### Automated verification (`web/`)
 
 ```bash
-# Jalankan seluruh unit & feature test dari web/: relasi, cascade, polimorfik, eager loading,
-# chat agent, ingest alert (token/HMAC/idempotensi), eksekusi aksi Layer 3, audit, dan auth
 cd web
-php artisan test
-
-# Hasil pengujian:
-# 118 passed, 498 assertions (LLM, NVD, dan harness dipalsukan dengan Http::fake / Process::fake)
-
-# Verifikasi kepatuhan gaya penulisan PSR-12 via Laravel Pint
-php vendor/bin/pint --test
-# {"tool":"pint","result":"passed"}
+php artisan test                 # 153 passed, 742 assertions
+php vendor/bin/pint --test       # PSR-12 formatting check
 ```
 
 ---
@@ -815,19 +454,23 @@ web/                      Laravel: operator UI, alert ingest/approval API, chat 
   app/
     Agent/                chat agent loop, tools, and the bridge that runs the Python harness
                           (Harness/RunOwnership records which user owns each run)
-    Console/Commands/     aegis:server-register, aegis:ingest-token, aegis:ingest-token-revoke
+    Console/Commands/     aegis:server-register, aegis:ingest-token, aegis:ingest-token-revoke,
+                          aegis:servers-reverify
     Contracts/            SiemAlertV1 and InvestigationResultV1 DTOs
-    Http/Controllers/     chat, investigations, profile, Api/AlertIngestController
-    Jobs/                 ProcessSecurityAlertJob (Layer 2, #11), ExecuteApprovedActionJob (Layer 3, #13)
+    Http/Controllers/     chat, investigations, profile, Api/{AlertIngest,ActionApproval,Server,IngestToken,AuditLog}Controller
+    Http/Middleware/      SecurityHeaders (CSP nonce, X-Frame-Options, HSTS)
+    Jobs/                 ProcessSecurityAlertJob (Layer 2, #11), ExecuteApprovedActionJob (Layer 3, #13),
+                          RollbackExecutedActionJob (TTL rollback, #49)
     Models/               User, ChatSession, ChatMessage, ToolExecutionLog, Server, IngestToken,
                           SecurityAlert, ActionApproval, InvestigationRun, AuditLog, ...
-    Security/             IngestRequestVerifier: Bearer token + timestamp + HMAC checks (ING-01..04)
-    Services/             ActionExecutionService: Tier 2 allowlist, expiry and receipts
+    Policies/             ServerPolicy, SecurityAlertPolicy, ActionApprovalPolicy, ChatSessionPolicy, AuditLogPolicy
+    Security/             IngestRequestVerifier, ActionApprovalService, ServerOwnershipVerifier,
+                          ScopeMinter, Ed25519ScopeSigner
+    Services/             ActionExecutionService: Tier 2 allowlist, HMAC signing, expiry and receipts
     Support/Audit.php     audit log writer
   config/agent.php        LLM gateway and harness location (defaults to ../harness)
   database/               migrations, factories, seeders
   resources/views/        Blade views (landing, chat, investigations, auth, profile)
-  routes/                 web.php, auth.php, api.php (/api/v1/alerts: ingest, feed and detail are
-                          implemented; actions/{id}/resolve is a 501 stub until #14)
+  routes/                 web.php, auth.php, api.php (alerts, approvals, servers, tokens, audit-logs), console.php
   tests/                  PHPUnit feature tests
 ```
