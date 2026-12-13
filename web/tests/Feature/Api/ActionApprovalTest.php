@@ -696,4 +696,46 @@ PY;
         $this->assertSame('denied', $replay['status']);
         $this->assertContains('approval_already_consumed', $replay['policy_reasons']);
     }
+
+    public function test_stale_session_password_confirmation_is_refused_and_double_approve_dispatches_once(): void
+    {
+        Queue::fake();
+
+        $owner = User::factory()->create();
+        $alert = $this->createAwaitingAlert($owner);
+        $expectedHash = ActionApproval::computeArgsHash('block_source_ip', 'lab-web-01', [
+            'duration_minutes' => 60,
+            'port' => 22,
+            'src_ip' => '198.51.100.44',
+        ]);
+
+        // Even with a fresh `auth.password_confirmed_at` in session, omitting current_password MUST be rejected.
+        $this->actingAs($owner)
+            ->withSession(['auth.password_confirmed_at' => time()])
+            ->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
+                'decision' => 'approve',
+                'args_hash' => $expectedHash,
+            ])->assertStatus(422)->assertJsonPath('error', 'password_confirmation_required');
+
+        Queue::assertNothingPushed();
+
+        // First explicit-password approve succeeds, stamps password_confirmed_at, and dispatches once.
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
+            'decision' => 'approve',
+            'current_password' => 'password',
+            'args_hash' => $expectedHash,
+        ])->assertOk();
+
+        $approval = ActionApproval::sole();
+        $this->assertNotNull($approval->password_confirmed_at);
+
+        // Second approve against the same action returns 409 and never dispatches a second job.
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/act-blk-0042-02/resolve", [
+            'decision' => 'approve',
+            'current_password' => 'password',
+            'args_hash' => $expectedHash,
+        ])->assertStatus(409)->assertJsonPath('error', 'action_not_pending');
+
+        Queue::assertPushed(ExecuteApprovedActionJob::class, 1);
+    }
 }

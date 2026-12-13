@@ -86,6 +86,22 @@ class ActionExecutionService
             ? $this->approvalModelToPayload($approvalModel, (bool) $effectivePasswordConfirmed)
             : $this->normalizeApprovalPayload($approvalRecord, $passwordConfirmed);
 
+        if ($approvalModel !== null && $approvalModel->execution_result !== null) {
+            return $this->recordLocalRefusal(
+                $alert,
+                actionId: $actionId,
+                actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                tier: 2,
+                targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                status: 'denied',
+                reasons: ['approval_already_consumed'],
+                summary: "Approval {$approvalModel->id} has already been consumed.",
+                approvalId: (string) $approvalModel->id,
+                dryRun: $dryRun,
+            );
+        }
+
         $resultPayload = is_array($alert->result_payload) ? $alert->result_payload : [];
         $proposedActions = $resultPayload['escalation']['proposed_actions'] ?? [];
         $actionIndex = $this->findActionIndex($proposedActions, $actionId);
