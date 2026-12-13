@@ -75,6 +75,14 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                 $candidateScope = rtrim($userScopesDir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
                 if (is_file($candidateScope)) {
                     $scopePath = $candidateScope;
+                } elseif (! (bool) ($harness['allow_shared_lab_scope_fallback'] ?? false)) {
+                    $alert->update([
+                        'pipeline_status' => 'failed',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'No minted per-user signed scope exists for this alert owner (OWN-03/OWN-04).',
+                    ]);
+
+                    return;
                 }
             }
 
