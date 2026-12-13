@@ -488,7 +488,22 @@ class ActionExecutionService
                 return ['status' => 'denied', 'receipt' => $denied];
             }
 
-            return ['status' => 'claimed', 'target' => $targetReceipt];
+            // Atomically write a `rolling_back` claim marker before releasing the DB row lock so a
+            // second concurrent worker cannot slip through while the harness subprocess runs (#57).
+            $claimId = 'rbk-claim-'.Str::lower(Str::random(10));
+            $receipts[] = [
+                'rollback_id' => $claimId,
+                'receipt_id' => $receiptId,
+                'action_id' => (string) ($targetReceipt['action_id'] ?? 'unknown'),
+                'target_alias' => (string) ($targetReceipt['target_alias'] ?? $locked->host_alias),
+                'rollback_action' => (string) ($targetReceipt['rollback_action'] ?? 'none'),
+                'status' => 'rolling_back',
+                'claimed_at' => now()->utc()->toIso8601String(),
+                'dry_run' => $dryRun,
+            ];
+            $locked->update(['action_receipts' => $receipts]);
+
+            return ['status' => 'claimed', 'target' => $targetReceipt, 'claim_id' => $claimId];
         });
 
         $alert->refresh();
@@ -509,10 +524,55 @@ class ActionExecutionService
             );
         }
 
-        $rbReceipt = $this->invokeHarnessRollback($alert, $claim['target'], $dryRun);
-        $this->appendReceipt($alert, $rbReceipt);
+        try {
+            $rbReceipt = $this->invokeHarnessRollback($alert, $claim['target'], $dryRun);
+        } catch (\Throwable $e) {
+            $rbReceipt = $this->makeLocalRollbackReceipt(
+                receiptId: $receiptId,
+                actionId: (string) ($claim['target']['action_id'] ?? 'unknown'),
+                targetAlias: (string) ($claim['target']['target_alias'] ?? $alert->host_alias),
+                rollbackAction: (string) ($claim['target']['rollback_action'] ?? 'none'),
+                status: 'failed',
+                reasons: ['harness_rollback_exception'],
+                summary: Str::limit('Rollback failed unexpectedly: '.$e->getMessage(), 500),
+                dryRun: $dryRun,
+            );
+        }
+
+        $this->finalizeRollbackClaim($alert, $claim['claim_id'], $rbReceipt);
 
         return $rbReceipt;
+    }
+
+    /**
+     * Replace the temporary `rolling_back` claim marker with the final rollback receipt under row lock.
+     *
+     * @param  array<string, mixed>  $entry
+     */
+    private function finalizeRollbackClaim(SecurityAlert $alert, string $claimId, array $entry): void
+    {
+        DB::transaction(function () use ($alert, $claimId, $entry): void {
+            $locked = SecurityAlert::whereKey($alert->id)->lockForUpdate()->first();
+            if ($locked === null) {
+                return;
+            }
+            $receipts = is_array($locked->action_receipts) ? $locked->action_receipts : [];
+            $replaced = false;
+            foreach ($receipts as $idx => $item) {
+                if (($item['rollback_id'] ?? null) === $claimId) {
+                    $receipts[$idx] = $entry;
+                    $replaced = true;
+                    break;
+                }
+            }
+            if (! $replaced) {
+                $receipts[] = $entry;
+            }
+            $locked->update(['action_receipts' => $receipts]);
+            $this->recordAuditEvent($locked, $entry);
+        });
+
+        $alert->refresh();
     }
 
     /**
