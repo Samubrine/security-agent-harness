@@ -11,6 +11,7 @@ judgement rather than sequencing, it is in the wrong file.
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,6 +47,7 @@ from harness.models import (
 from harness.context.spotlight import Spotlight
 from harness.providers.base import ProviderRequest, ProviderResult
 from harness.providers.necessity import CAPABILITY_OUTPUT_KINDS, cache_key
+from harness.policy.engine import REASON_ARGUMENTS_INVALID
 from harness.policy.egress import classify_prompt_content, redact_for_egress
 from harness.policy.ports import render_window
 from harness.runtime.replan import follow_up_needs
@@ -97,6 +99,54 @@ CATALOGUE_EXPECTATIONS: dict[str, dict[str, Any]] = {
 #: Default log files offered when a filesystem grant is available. Two entries is what makes the
 #: planner read both corpora: after the first read the HTTP kinds are still missing.
 LOG_FILES = ("auth.log", "nginx_access.log")
+
+
+def _is_ip_literal(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        ipaddress.ip_address(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    """An ISO-8601 timestamp as an aware datetime, or None when it is absent or malformed."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        from datetime import timezone
+
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _sanitise_alert_context(alert_context: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Copy the alert context with `actor.src_ip` reduced to an IP literal or removed.
+
+    The address is later used as a query argument and as a block target, so free text in that field
+    (an injected sentence, a hostname) is dropped rather than carried through.
+    """
+    if not alert_context:
+        return None
+    clean = dict(alert_context)
+    actor = clean.get("actor")
+    if isinstance(actor, Mapping) and "src_ip" in actor:
+        actor = dict(actor)
+        if _is_ip_literal(actor.get("src_ip")):
+            actor["src_ip"] = str(actor["src_ip"]).strip()
+        else:
+            actor["src_ip"] = None
+        clean["actor"] = actor
+    return clean
 
 
 @dataclass
@@ -166,7 +216,7 @@ class InvestigationLoop:
         self.correlator = correlator
         self.taint = taint
         self.router = router
-        self.alert_context = dict(alert_context) if alert_context else None
+        self.alert_context = _sanitise_alert_context(alert_context)
         self.log_files = tuple(str(f) for f in log_files if str(f).strip())
         self.log_root = Path(log_root) if log_root is not None else None
         if builder is None:
@@ -195,6 +245,10 @@ class InvestigationLoop:
         #: safety section can state a fact the run recorded rather than a property the code is
         #: supposed to have (R2-02).
         self._untrusted_blocks = 0
+        #: Parse failures and malformed model turns, surfaced in the digest so a retry is told what
+        #: went wrong instead of repeating it.
+        self._parse_failures: list[dict[str, str]] = []
+        self._turn_errors: list[str] = []
         #: The spotlighting layer over this run's tracker: one object that wraps untrusted text and
         #: can count the blocks in what was rendered, so the loop can check its own output.
         self.spotlight = Spotlight(taint)
@@ -270,10 +324,8 @@ class InvestigationLoop:
                 self._goto(State.PLANNING)
                 continue
 
-            if self.alert_context:
-                # Account for the spotlighted T3 alert block rendered by ContextBuilder.
-                self._untrusted_blocks += 1
-
+            # The count describes *this* turn's prompt, so it starts from zero every turn.
+            self._untrusted_blocks = 0
             bundle = self.builder.build(
                 resolved=self.context,
                 catalogue=catalogue,
@@ -284,6 +336,11 @@ class InvestigationLoop:
                 # everything else (R2-02).
                 spotlight=self.spotlight,
                 alert_context=self.alert_context,
+            )
+            # Blocks the builder wrapped itself (alert, objective, memory) join the digest's.
+            builder_blocks = getattr(self.builder, "untrusted_blocks", None)
+            self._untrusted_blocks += (
+                builder_blocks if isinstance(builder_blocks, int) else int(bool(self.alert_context))
             )
 
             suggestion = self._ask_model(bundle)
@@ -413,6 +470,7 @@ class InvestigationLoop:
             self.budgets.failure()
             self.state.consecutive_failures += 1
             self.events.append("VALIDATION_FAILED", {"scope": "agent_turn", "reason": str(exc)})
+            self._turn_errors = [*self._turn_errors, str(exc)[:300]][-3:]
             return None if self._failures_exhausted() else {"stop": False, "retry": True, "proposal": None}
 
         self.events.append(
@@ -704,7 +762,7 @@ class InvestigationLoop:
             args=dict(proposal.args),
             taint=taint_level,
             proposal_authored_under_taint=taint_level == "T3",
-            novel_resource=False,
+            novel_resource=self._novel_resource(proposal),
         )
         self.provenance.add(
             policy_decision.id, "governed_by", decision.id, capability=proposal.capability
@@ -910,6 +968,14 @@ class InvestigationLoop:
         failed = execution.model_copy(update={"exit_status": "failed"})
         self.state.executions = [failed if item.id == execution.id else item for item in self.state.executions]
         self.state.failed_providers.add(execution.provider)
+        self._parse_failures.append(
+            {
+                "execution": execution.id,
+                "provider": execution.provider,
+                "capability": execution.capability,
+                "error": str(exc)[:300],
+            }
+        )
         self.budgets.failure()
         self.state.consecutive_failures += 1
         self.events.append(
@@ -1244,21 +1310,24 @@ class InvestigationLoop:
             "deduplicate": True,
         }
         if self.alert_context:
-            detected_raw = self.alert_context.get("detected_at")
-            if isinstance(detected_raw, str) and detected_raw.strip():
-                try:
-                    norm = detected_raw.strip()
-                    if norm.endswith("Z"):
-                        norm = norm[:-1] + "+00:00"
-                    detected_dt = datetime.fromisoformat(norm)
-                    window_s = int((self.alert_context.get("evidence_context") or {}).get("window_seconds") or 600)
-                    args["since"] = iso(detected_dt - timedelta(seconds=max(window_s, 300)))
-                    args["until"] = iso(detected_dt + timedelta(seconds=300))
-                except (TypeError, ValueError):
-                    pass
+            # The window is anchored on when the activity happened (first_seen..last_seen), not on
+            # when the SIEM got round to reporting it: a late alert would otherwise query an hour
+            # that does not contain the events at all.
+            metadata = self.alert_context.get("metadata") or {}
+            first_dt = _parse_iso(metadata.get("first_seen") if isinstance(metadata, Mapping) else None)
+            last_dt = _parse_iso(metadata.get("last_seen") if isinstance(metadata, Mapping) else None)
+            if first_dt is None and last_dt is None:
+                first_dt = last_dt = _parse_iso(self.alert_context.get("detected_at"))
+            first_dt = first_dt or last_dt
+            last_dt = last_dt or first_dt
+            if first_dt is not None and last_dt is not None:
+                if last_dt < first_dt:
+                    first_dt, last_dt = last_dt, first_dt
+                args["since"] = iso(first_dt - timedelta(seconds=300))
+                args["until"] = iso(last_dt + timedelta(seconds=300))
             actor = self.alert_context.get("actor") or {}
-            if isinstance(actor, Mapping) and actor.get("src_ip"):
-                args["src_ip"] = str(actor["src_ip"])
+            if isinstance(actor, Mapping) and _is_ip_literal(actor.get("src_ip")):
+                args["src_ip"] = str(actor["src_ip"]).strip()
             target = self.alert_context.get("target") or {}
             if isinstance(target, Mapping) and target.get("host_alias"):
                 args["host"] = str(target["host_alias"])
@@ -1291,7 +1360,12 @@ class InvestigationLoop:
                 for obs in sorted(self.state.observations.values(), key=lambda o: o.id)
             ],
             "claims": [
-                {"id": c.id, "statement": c.statement, "assertion": c.assertion}
+                {
+                    "id": c.id,
+                    # A rule fills this from log text, so it is wrapped like any provider free text.
+                    "statement": self._untrusted_block(c.statement, origin=c.id),
+                    "assertion": c.assertion,
+                }
                 for c in self.state.claims
             ],
             "candidates": [
@@ -1309,6 +1383,18 @@ class InvestigationLoop:
                     "impact": self._untrusted_block(g.impact, origin=g.id),
                 }
                 for g in self.state.gaps
+            ],
+            "parse_failures": [
+                {
+                    "provider": item["provider"],
+                    "capability": item["capability"],
+                    "error": self._untrusted_block(item["error"], origin=f"parse:{item['execution']}"),
+                }
+                for item in self._parse_failures
+            ],
+            "turn_errors": [
+                self._untrusted_block(text, origin=f"turn-error:{index}")
+                for index, text in enumerate(self._turn_errors)
             ],
             "executed": list(self._attempts),
             "denied": [item for item in self.state.rejected_proposals if item.get("denied")],
@@ -1379,12 +1465,16 @@ class InvestigationLoop:
     ) -> None:
         kind = "rejected_by_user" if not approved else "permission_denied"
         reason = policy_decision.reasons[0] if policy_decision.reasons else "policy denied"
+        # A call refused for malformed arguments is the model's mistake, not a verdict on the
+        # capability: it stays offered so the next turn can correct the arguments, and the refusal is
+        # recorded as an ordinary rejected proposal.
+        bad_arguments = REASON_ARGUMENTS_INVALID in (policy_decision.reasons or [])
         self.state.rejected_proposals.append(
             {
                 "capability": proposal.capability,
                 "grant": proposal.grant,
                 "reason": reason,
-                "denied": True,
+                "denied": not bad_arguments,
             }
         )
         self.events.append(
@@ -1406,9 +1496,35 @@ class InvestigationLoop:
         self.state.gaps.append(gap)
         self.events.append("GAP_ADDED", {"gap": gap.id, "kind": gap.kind, "impact": gap.impact})
 
+    def _novel_resource(self, proposal: CapabilityProposal) -> bool:
+        """Whether the proposal names a target the grant and the alert do not already cover.
+
+        Only target-shaped arguments count. A local read (a log path, a limit) names no resource, so
+        legitimate local tools are never marked novel; a host or address the signed grant does not
+        cover is exactly what the policy's novel-resource rule exists to catch.
+        """
+        try:
+            grant = self.context.grants.get(proposal.grant)
+        except GrantError:
+            return False
+        known = {str(grant.alias), str(grant.resource)}
+        resource = str(grant.resource)
+        if ":" in resource:
+            known.add(resource.split(":", 1)[1].strip())
+        actor = (self.alert_context or {}).get("actor") or {}
+        if isinstance(actor, Mapping) and actor.get("src_ip"):
+            known.add(str(actor["src_ip"]))
+        for key in ("host", "target", "address", "ip", "src_ip", "url"):
+            value = proposal.args.get(key)
+            if isinstance(value, str) and value.strip() and value.strip() not in known:
+                return True
+        return False
+
     def _current_taint(self) -> str:
         levels = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
-        worst = "T1"
+        # An alert-driven run starts from T3: the alert text is advisory context that shaped the
+        # objective and the prompt, so a proposal authored under it is authored under taint.
+        worst = "T3" if self.alert_context else "T1"
         for obs in self.state.observations.values():
             if levels.get(obs.taint, 0) > levels[worst]:
                 worst = obs.taint

@@ -49,10 +49,15 @@ class ContextResolver:
         public_key_path: Path | None,
         run_id: str,
         retrieved_limit: int = 3,
+        dev_embedded_key: bool = False,
     ) -> ResolvedContext:
         # A run cannot exist without a verifiable authorisation record; every failure below is
         # fatal before the model is ever consulted.
-        scope = load_scope(scope_path, public_key_path=public_key_path)
+        scope = load_scope(
+            scope_path,
+            public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
+        )
         skill = load_skill(skill_name)
         grants = mint_from_scope(scope, run_id=run_id)
 

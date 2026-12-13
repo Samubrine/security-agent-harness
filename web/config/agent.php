@@ -82,6 +82,10 @@ return [
         'events_db' => env('HARNESS_EVENTS_DB'),
         // SQLite DB used for serial deduplicated alert triage queueing
         'triage_queue_db' => env('HARNESS_TRIAGE_QUEUE_DB', storage_path('app/harness-triage-queue.sqlite')),
+        // Dedicated HMAC-SHA256 secret for signing ApprovalRecord payloads passed to `harness execute-action` (#49 H-01).
+        // Must NOT reuse APP_KEY; required for non-dry-run Tier 2 execution.
+        'approval_hmac_secret' => env('HARNESS_APPROVAL_HMAC_SECRET'),
+        'actions_state_dir' => env('HARNESS_ACTIONS_STATE_DIR', storage_path('app/harness-actions-state')),
     ],
 
     // Layer 1 SIEM ingest (ING-01..07). Credentials are per server: `php artisan aegis:ingest-token`
@@ -106,6 +110,11 @@ return [
             'trim',
             explode(',', (string) env('AEGIS_ALLOWED_LOG_ROOTS', storage_path('app/server-logs'))),
         ))),
+    ],
+
+    // Layer 3 Tier 2 escalation execution controls (D30, GOV-01..06).
+    'escalation' => [
+        'dry_run' => (bool) env('AEGIS_ESCALATION_DRY_RUN', true),
     ],
 
     // Public vulnerability information: NIST National Vulnerability Database, CVE API 2.0.

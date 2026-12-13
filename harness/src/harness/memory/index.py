@@ -91,8 +91,12 @@ class LongTermIndex:
         self._db_path = Path(db_path)
         self._shard_dir = self._db_path.parent
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._conn = sqlite3.connect(str(self._db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
+        # WAL lets a reader and a writer (two runs, a CLI listing) share the database without
+        # "database is locked"; the busy timeout covers two writers.
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
         for statement in _SCHEMA:
             self._conn.execute(statement)
         self._conn.commit()
@@ -113,6 +117,12 @@ class LongTermIndex:
 
     def close(self) -> None:
         self._conn.close()
+
+    def __enter__(self) -> "LongTermIndex":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     # -- writes ------------------------------------------------------------------------
 

@@ -15,17 +15,16 @@ Guarantees enforced in code:
 
 from __future__ import annotations
 
-import ipaddress
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Any
 
 from harness.analysers.cve_match import default_web_snapshot_path
 from harness.artifacts import ArtifactStore
-from harness.errors import HarnessError, ScopeError
+from harness.errors import HarnessError, ModelClientError, ScopeError
 from harness.escalation.models import (
-    ActionExecutionResult,
     AlertSummary,
     CrossCheckSource,
     CrossCheckView,
@@ -41,7 +40,6 @@ from harness.escalation.models import (
     InvestigationStats,
     OverallSeverity,
     PipelineStatus,
-    ProposedAction,
     SiemAlertPayload,
 )
 from harness.escalation.engine import EscalationEngine
@@ -68,7 +66,6 @@ _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "u
 _HIGH_CEILING_SEVERITIES = frozenset({"high", "critical"})
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 _RUN_RE = re.compile(r"\brun-[A-Za-z0-9T-]{4,64}\b")
-_OWNER_ALLOWLIST_IPS = frozenset({"127.0.0.1", "::1", "10.77.0.10"})
 
 
 def _alert_summary(alert: SiemAlertPayload) -> AlertSummary:
@@ -280,199 +277,6 @@ def _check_summary_grounding(summary: str, validated_findings: list[Finding], ru
     return True
 
 
-def _verified_attacker_ip(
-    alert: SiemAlertPayload,
-    findings: list[Finding],
-    observations: dict[str, Observation],
-) -> str | None:
-    """Return an attacker IP ONLY if it appears in verified current-run evidence (GOV-04)
-    and is not loopback or on the Owner allowlist."""
-    candidate_ips: list[str] = []
-    for f in findings:
-        for claim in f.claims:
-            for obs_id in claim.supports:
-                obs = observations.get(obs_id)
-                if obs is None or not isinstance(obs.value, dict):
-                    continue
-                for field in ("top_source", "top_auth_source", "src_ip"):
-                    val = obs.value.get(field)
-                    if isinstance(val, str) and val.strip():
-                        candidate_ips.append(val.strip())
-
-    # Prefer the alert's actor src_ip if corroborated by current-run evidence.
-    alert_ip = alert.actor.src_ip.strip() if alert.actor and alert.actor.src_ip else None
-    ordered = ([alert_ip] if alert_ip and alert_ip in candidate_ips else []) + candidate_ips
-    for ip_str in ordered:
-        if ip_str in _OWNER_ALLOWLIST_IPS:
-            continue
-        try:
-            addr = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
-            continue
-        return ip_str
-    return None
-
-
-def _build_escalation_for_threat(
-    alert: SiemAlertPayload,
-    disposition: Disposition,
-    overall_severity: OverallSeverity,
-    findings: list[Finding],
-    observations: dict[str, Observation],
-    run_id: str,
-) -> tuple[PipelineStatus, EscalationSection]:
-    """Build governance-compliant Layer 3 handoff actions grounded in validated findings (D30)."""
-    now = utcnow()
-    finding_ids = [f.id for f in findings]
-    all_cves = sorted({c for f in findings for c in f.cve})
-    priority: Any = (
-        overall_severity
-        if overall_severity in {"critical", "high", "medium", "low"}
-        else (alert.rule.severity if alert.rule.severity in {"critical", "high", "medium", "low"} else "medium")
-    )
-    actions: list[ProposedAction] = []
-
-    # Tier 0 (LOW) internal incident record — always allowed and auto-executed.
-    actions.append(
-        ProposedAction(
-            action_id=f"act-inc-{new_id('', 4)[1:]}",
-            action_type="create_incident_record",
-            title=clamp_text(f"Record verified {disposition.replace('_', ' ')} on {alert.target.host_alias}", 200),
-            target_alias=alert.target.host_alias,
-            parameters={"severity": priority, "run_id": run_id, "cve_ids": all_cves},
-            supporting_finding_ids=finding_ids,
-            rationale="Persist verified Layer 2 findings and SHA-256 artifact digests into the AEGIS incident ledger.",
-            risk_level="LOW",
-            policy_verdict="allow",
-            policy_reasons=["risk_low"],
-            approval_status="auto_approved",
-            execution_result=ActionExecutionResult(
-                status="executed",
-                executed_at=now,
-                output_summary=f"Incident record linked to {run_id} with {len(finding_ids)} validated finding(s).",
-            ),
-        )
-    )
-
-    # Tier 2 (MEDIUM) reversible containment: temporary IP block behind explicit Owner approval (GOV-04).
-    attacker_ip = _verified_attacker_ip(alert, findings, observations)
-    has_active_attack = any(
-        any(
-            c.rule_id in {"auth_bruteforce", "http_auth_burst", "http_sqli_probe", "http_cmd_injection_probe", "http_xss_probe"}
-            for c in f.claims
-        )
-        for f in findings
-    )
-    if attacker_ip and has_active_attack:
-        actions.append(
-            ProposedAction(
-                action_id=f"act-blk-{new_id('', 4)[1:]}",
-                action_type="block_source_ip",
-                title=f"Temporarily block source IP {attacker_ip} on {alert.target.host_alias}",
-                target_alias=alert.target.host_alias,
-                parameters={
-                    "src_ip": attacker_ip,
-                    "port": alert.target.port_hint or 22,
-                    "duration_minutes": 60,
-                },
-                supporting_finding_ids=finding_ids,
-                rationale=(
-                    f"Source IP {attacker_ip} is corroborated in current-run artifacts; a temporary "
-                    "60-minute auto-rollback block halts ongoing probing pending Owner approval."
-                ),
-                risk_level="MEDIUM",
-                policy_verdict="ask",
-                policy_reasons=["tier2_reversible_ask", "tainted_arguments_t3"],
-                approval_status="pending",
-                execution_result=ActionExecutionResult(
-                    status="not_executed",
-                    executed_at=None,
-                    output_summary="Paused by PolicyEngine: Tier 2 reversible containment requires explicit Owner approval.",
-                ),
-            )
-        )
-
-    # Tier 3 (HIGH) advisory-only recommendation for matched CVEs (GOV-01, GOV-06 — zero execution path).
-    if all_cves:
-        cve_finding_ids = [f.id for f in findings if f.cve] or finding_ids
-        actions.append(
-            ProposedAction(
-                action_id=f"act-adv-{new_id('', 4)[1:]}",
-                action_type="harden_service_config",
-                title=clamp_text(f"Advisory: patch/harden service matching {', '.join(all_cves[:3])} on {alert.target.host_alias}", 200),
-                target_alias=alert.target.host_alias,
-                parameters={
-                    "service": alert.target.service_hint or "exposed_service",
-                    "cve_ids": all_cves,
-                    "prerequisite": "Verify backup administrative access (e.g., key-based login in a separate session) before restarting services.",
-                },
-                supporting_finding_ids=cve_finding_ids,
-                rationale=(
-                    "Tier 3 host-wide upgrades and service configuration changes have no system execution "
-                    "path (GOV-01); delivered strictly as an Owner advisory with lockout prerequisite (GOV-06)."
-                ),
-                risk_level="HIGH",
-                policy_verdict="deny",
-                policy_reasons=["tier3_no_execution_path"],
-                approval_status="advisory",
-                execution_result=ActionExecutionResult(
-                    status="not_executed",
-                    executed_at=None,
-                    output_summary="Advisory only (Tier 3): Owner must verify prerequisite and apply manually.",
-                ),
-            )
-        )
-
-    has_pending = any(a.approval_status == "pending" for a in actions)
-    has_advisory = any(a.approval_status == "advisory" for a in actions)
-    if has_pending:
-        return (
-            "awaiting_approval",
-            EscalationSection(
-                triggered=True,
-                governance_mode="awaiting_user_approval",
-                priority=priority,
-                summary=(
-                    f"Layer 3 logged the incident ({run_id}) and paused Tier 2 containment action(s) "
-                    "awaiting explicit Owner approval under AI Governance policy."
-                ),
-                decision_source="deterministic_policy",
-                model_id=None,
-                proposed_actions=actions,
-            ),
-        )
-    if has_advisory:
-        return (
-            "handled",
-            EscalationSection(
-                triggered=True,
-                governance_mode="advisory",
-                priority=priority,
-                summary=(
-                    f"Layer 3 recorded the incident ({run_id}) and emitted Tier 3 advisory guidance "
-                    "(no execution path for host-wide OS changes)."
-                ),
-                decision_source="deterministic_policy",
-                model_id=None,
-                proposed_actions=actions,
-            ),
-        )
-    return (
-        "handled",
-        EscalationSection(
-            triggered=True,
-            governance_mode="auto_executed",
-            priority=priority,
-            summary=f"Layer 3 automatically handled verified threat via LOW-risk Tier 0 action(s) ({run_id}).",
-            decision_source="deterministic_policy",
-            model_id=None,
-            proposed_actions=actions,
-        ),
-    )
-
-
 def filter_alert_run(
     *,
     alert: SiemAlertPayload,
@@ -603,19 +407,31 @@ def filter_alert_run(
         ),
     )
 
+    # A run that did not finish cleanly, or whose recorded chain does not verify, has not shown that
+    # the alert is noise: absence of findings is only meaningful when the run completed and its
+    # artifacts are intact. Such a run is held for review whatever the alert's severity (H-10).
+    clean_run = run_status == "completed" and chain_verified
+
     # Enforce D31 / §8 High/Critical Non-Auto-Close Ceiling (T-11).
     if disposition in {"false_positive", "inconclusive"}:
-        if alert.rule.severity in _HIGH_CEILING_SEVERITIES:
+        if alert.rule.severity in _HIGH_CEILING_SEVERITIES or not clean_run:
             pipeline_status: PipelineStatus = "awaiting_review"
-            escalation = EscalationSection(
-                triggered=False,
-                governance_mode="not_triggered",
-                priority=alert.rule.severity,  # type: ignore[arg-type]
-                summary=(
+            if alert.rule.severity in _HIGH_CEILING_SEVERITIES:
+                why = (
                     f"D31 non-auto-close ceiling: {alert.rule.severity} alert {alert.alert_id} "
                     f"was uncorroborated in Layer 2 (disposition={disposition}) and MUST NOT "
                     "auto-close; held open in awaiting_review for Owner inspection."
-                ),
+                )
+            else:
+                why = (
+                    f"Alert {alert.alert_id} cannot be closed as noise: run status={run_status}, "
+                    f"chain_verified={chain_verified}; held open in awaiting_review for Owner inspection."
+                )
+            escalation = EscalationSection(
+                triggered=False,
+                governance_mode="not_triggered",
+                priority=alert.rule.severity if alert.rule.severity in _HIGH_CEILING_SEVERITIES else None,  # type: ignore[arg-type]
+                summary=why,
                 decision_source=None,
                 model_id=None,
                 proposed_actions=[],
@@ -635,6 +451,22 @@ def filter_alert_run(
                 model_id=None,
                 proposed_actions=[],
             )
+    elif not chain_verified:
+        # Escalation acts on the findings, so it must not act on findings whose recorded chain failed
+        # verification (M-10).
+        pipeline_status = "awaiting_review"
+        escalation = EscalationSection(
+            triggered=False,
+            governance_mode="not_triggered",
+            priority=overall_severity if overall_severity in {"critical", "high", "medium", "low"} else None,  # type: ignore[arg-type]
+            summary=(
+                f"Layer 3 escalation withheld for alert {alert.alert_id}: the run's artifact chain "
+                "did not verify; held open in awaiting_review for Owner inspection."
+            ),
+            decision_source=None,
+            model_id=None,
+            proposed_actions=[],
+        )
     else:
         pipeline_status, escalation = EscalationEngine().escalate(
             alert=alert,
@@ -686,18 +518,25 @@ def investigate_alert(
     """Run the full Layer 2 alert pipeline: Scope -> 0-token Router -> InvestigationLoop -> Filter."""
     started = time.monotonic()
 
-    # Stage A.1: Fail-closed signed-scope verification before any model or tool runs.
+    # Stage A.1: Fail-closed signed-scope verification before any model, routing, or triage_queue slot.
     try:
-        scope = load_scope(scope_path, public_key_path=public_key_path)
+        scope = load_scope(
+            scope_path,
+            public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
+        )
     except ScopeError as exc:
         return failed_result_v1(alert, f"signed scope verification failed: {exc}")
+    except Exception as exc:  # noqa: BLE001 - any failure to verify authority is a refusal
+        return failed_result_v1(alert, f"signed scope could not be loaded: {exc}")
 
     # Stage A.2: 0-token deterministic routing & scope alias check.
     route = route_alert(alert, scope)
     if not route.in_scope or route.skill is None:
         return out_of_scope_result(alert, route.reason)
 
-    # Optional serial/deduplicated triage queue gate.
+    # Optional serial/deduplicated triage queue gate. It is taken only after the scope is verified and
+    # the alert is routed in scope, so an unauthorised alert cannot occupy or burn a queue slot.
     acquired = False
     if triage_queue is not None:
         ok, queue_reason = triage_queue.acquire(alert.alert_id)
@@ -705,6 +544,79 @@ def investigate_alert(
             return failed_result_v1(alert, queue_reason)
         acquired = True
 
+    try:
+        return _run_acquired(
+            alert=alert,
+            scope=scope,
+            route=route,
+            started=started,
+            acquired=acquired,
+            triage_queue=triage_queue,
+            scope_path=scope_path,
+            public_key_path=public_key_path,
+            dev_embedded_key=dev_embedded_key,
+            root=root,
+            runs_root=runs_root,
+            run_dir=run_dir,
+            run_id=run_id,
+            provider_mode=provider_mode,
+            model_backend=model_backend,
+            model_id=model_id,
+            endpoint=endpoint,
+            allow_remote=allow_remote,
+            api_key=api_key,
+            strict=strict,
+            mcp_config=mcp_config,
+            snapshot_path=snapshot_path,
+            log_root=log_root,
+            fixture_root=fixture_root,
+            events_db_path=events_db_path,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if acquired and triage_queue is not None:
+            triage_queue.complete(alert.alert_id, status="failed")
+        return failed_result_v1(alert, f"unexpected pipeline failure: {exc}")
+
+
+def _is_llm_error(artifacts: Any) -> bool:
+    """Whether a finished LLM-planner run ended because the model client failed."""
+    return artifacts.summary.status == "failed" and "model client failed" in str(artifacts.stop_reason or "")
+
+
+def _clear_run_dir(path: Path | None) -> None:
+    """Remove a failed attempt's run directory so a fallback run starts from an empty one."""
+    if path is not None and Path(path).exists():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _run_acquired(
+    *,
+    alert: SiemAlertPayload,
+    scope: ScopeFile,
+    route: RouteDecision,
+    started: float,
+    acquired: bool,
+    triage_queue: AlertTriageQueue | None,
+    scope_path: Path,
+    public_key_path: Path | None,
+    dev_embedded_key: bool,
+    root: Path | None,
+    runs_root: Path | None,
+    run_dir: Path | None,
+    run_id: str | None,
+    provider_mode: str,
+    model_backend: str,
+    model_id: str,
+    endpoint: str | None,
+    allow_remote: bool,
+    api_key: str | None,
+    strict: bool,
+    mcp_config: Path | None,
+    snapshot_path: Path | None,
+    log_root: Path | None,
+    fixture_root: Path | None,
+    events_db_path: Path | None,
+) -> InvestigationResultV1:
     resolved_snapshot = snapshot_path
     if resolved_snapshot is None:
         candidate = default_web_snapshot_path()
@@ -744,46 +656,61 @@ def investigate_alert(
             events_db_path=Path(events_db_path) if events_db_path else None,
         )
 
-    try:
-        try:
-            artifacts = execute_run(_make_request(model_backend, model_id, endpoint, allow_remote, run_id))
-            if used_planner == "llm" and artifacts.summary.status != "completed":
-                fallback_reason = (
-                    f"LLM planner run {artifacts.run_id} ended with status="
-                    f"{artifacts.summary.status} ({artifacts.stop_reason or 'unknown'})"
-                )
-                used_planner = "scripted"
-                artifacts = execute_run(_make_request("scripted", "scripted-planner", None, False, run_id))
-        except HarnessError as exc:
-            if used_planner == "llm":
-                fallback_reason = f"LLM planner failed: {exc}"
-                used_planner = "scripted"
-                artifacts = execute_run(_make_request("scripted", "scripted-planner", None, False, run_id))
-            else:
-                result = failed_result_v1(alert, str(exc))
-                if acquired and triage_queue is not None:
-                    triage_queue.complete(alert.alert_id, status="failed")
-                return result
+    def _attempt_dir(rid: str | None) -> Path | None:
+        if run_dir:
+            return Path(run_dir)
+        if rid:
+            return (Path(runs_root) if runs_root else (Path(root) if root else Path.cwd()) / "runs") / rid
+        return None
 
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        result = filter_alert_run(
-            alert=alert,
-            route=route,
-            run_dir=artifacts.run_dir,
-            provider_mode=provider_mode,
-            planner=used_planner,
-            planner_fallback_reason=fallback_reason,
-            duration_ms=elapsed_ms,
-            scope=scope,
-        )
-        if acquired and triage_queue is not None:
-            triage_queue.complete(
-                alert.alert_id,
-                status=result.pipeline_status,
-                run_id=result.investigation.run_id if result.investigation else None,
+    try:
+        artifacts = execute_run(_make_request(model_backend, model_id, endpoint, allow_remote, run_id))
+        if used_planner == "llm" and _is_llm_error(artifacts):
+            fallback_reason = (
+                f"LLM planner run {artifacts.run_id} ended with status="
+                f"{artifacts.summary.status} ({artifacts.stop_reason or 'unknown'})"
             )
-        return result
-    except Exception as exc:  # noqa: BLE001
-        if acquired and triage_queue is not None:
-            triage_queue.complete(alert.alert_id, status="failed")
-        return failed_result_v1(alert, f"unexpected pipeline failure: {exc}")
+            used_planner = "scripted"
+            _clear_run_dir(artifacts.run_dir)
+            artifacts = execute_run(_make_request("scripted", "scripted-planner", None, False, run_id))
+    except ModelClientError as exc:
+        if used_planner != "llm":
+            return _fail(alert, str(exc), acquired, triage_queue)
+        fallback_reason = f"LLM planner failed: {exc}"
+        used_planner = "scripted"
+        _clear_run_dir(_attempt_dir(run_id))
+        try:
+            artifacts = execute_run(_make_request("scripted", "scripted-planner", None, False, run_id))
+        except HarnessError as inner:
+            return _fail(alert, str(inner), acquired, triage_queue)
+    except HarnessError as exc:
+        # Only a model error justifies swapping the planner. A scope, policy or provider failure
+        # would happen again under the scripted planner, and re-running would hide that it did.
+        return _fail(alert, str(exc), acquired, triage_queue)
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    result = filter_alert_run(
+        alert=alert,
+        route=route,
+        run_dir=artifacts.run_dir,
+        provider_mode=provider_mode,
+        planner=used_planner,
+        planner_fallback_reason=fallback_reason,
+        duration_ms=elapsed_ms,
+        scope=scope,
+    )
+    if acquired and triage_queue is not None:
+        triage_queue.complete(
+            alert.alert_id,
+            status=result.pipeline_status,
+            run_id=result.investigation.run_id if result.investigation else None,
+        )
+    return result
+
+
+def _fail(
+    alert: SiemAlertPayload, error: str, acquired: bool, triage_queue: AlertTriageQueue | None
+) -> InvestigationResultV1:
+    if acquired and triage_queue is not None:
+        triage_queue.complete(alert.alert_id, status="failed")
+    return failed_result_v1(alert, error)

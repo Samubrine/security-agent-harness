@@ -12,6 +12,7 @@ use App\Support\Audit;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
@@ -114,10 +115,14 @@ class AlertIngestController extends Controller
 
         ProcessSecurityAlertJob::dispatch($alert->id);
 
+        $statusUrl = url('/api/v1/alerts/'.$alert->alert_id)
+            .($alert->server_id !== null ? '?server_id='.$alert->server_id : '');
+
         return response()->json([
             'alert_id' => $alert->alert_id,
+            'server_id' => $alert->server_id,
             'pipeline_status' => 'queued',
-            'status_url' => url('/api/v1/alerts/'.$alert->alert_id),
+            'status_url' => $statusUrl,
         ], 202);
     }
 
@@ -138,29 +143,19 @@ class AlertIngestController extends Controller
 
     /**
      * GET /api/v1/alerts/{alertId} — returns 404 for another user's alert (AUTHZ-04).
+     * Accepts optional `?server_id=` to disambiguate identical alert_ids across multiple servers (#47).
      */
     public function show(Request $request, string $alertId): JsonResponse
     {
-        // `alert_id` is unique per server, not globally (ING-05), so two of the Owner's servers can
-        // each hold the same id. `?server_id=` selects one; without it an ambiguous id is refused
-        // rather than answered with whichever row happens to sort first (#47).
-        $query = SecurityAlert::whereBelongsTo($request->user())->where('alert_id', $alertId);
-        $serverId = $request->query('server_id');
-        if ($serverId !== null) {
-            if (! is_scalar($serverId) || ! ctype_digit((string) $serverId)) {
-                throw ValidationException::withMessages(['server_id' => ['The server_id must be an integer.']]);
-            }
-            $query->where('server_id', (int) $serverId);
+        $query = SecurityAlert::whereBelongsTo($request->user())
+            ->where('alert_id', $alertId);
+
+        if ($request->filled('server_id')) {
+            $query->where('server_id', $request->integer('server_id'));
         }
 
-        $matches = $query->limit(2)->get();
-        if ($matches->count() > 1) {
-            return response()->json([
-                'message' => 'alert_id exists on more than one of your servers; pass ?server_id=.',
-            ], 409);
-        }
-        $alert = $matches->first();
-        if ($alert === null) {
+        $alert = $query->latest('id')->firstOrFail();
+        if (! Gate::forUser($request->user())->allows('view', $alert)) {
             abort(404);
         }
 
@@ -174,11 +169,15 @@ class AlertIngestController extends Controller
 
     private function duplicate(SecurityAlert $existing): JsonResponse
     {
+        $statusUrl = url('/api/v1/alerts/'.$existing->alert_id)
+            .($existing->server_id !== null ? '?server_id='.$existing->server_id : '');
+
         return response()->json([
             'alert_id' => $existing->alert_id,
+            'server_id' => $existing->server_id,
             'pipeline_status' => $existing->pipeline_status,
             'duplicate' => true,
-            'status_url' => url('/api/v1/alerts/'.$existing->alert_id),
+            'status_url' => $statusUrl,
         ], 200);
     }
 

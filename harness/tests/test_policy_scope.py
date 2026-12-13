@@ -173,7 +173,9 @@ def test_signed_scope_verifies_with_an_anchor_and_with_the_embedded_key(tmp_path
     assert signed.signature and signed.signature_alg == "ed25519"
     assert signed.signer_public_key == raw_public_b64(pub)
     verify_scope(signed, pub)
-    verify_scope(signed, None)
+    with pytest.raises(ScopeError):
+        verify_scope(signed, None)
+    verify_scope(signed, None, dev_embedded_key=True)
 
 
 def test_signing_is_deterministic_over_the_canonical_payload(tmp_path: Path) -> None:
@@ -239,7 +241,7 @@ def test_a_scope_edited_after_signing_fails_verification(tmp_path: Path) -> None
         verify_scope(tampered, pub)
     # The embedded-key path must catch it too, even without a configured anchor.
     with pytest.raises(ScopeSignatureError):
-        verify_scope(tampered, None)
+        verify_scope(tampered, None, dev_embedded_key=True)
     with pytest.raises(ScopeSignatureError):
         load_scope(write_scope(tmp_path / "tampered.json", tampered), public_key_path=pub)
 
@@ -285,7 +287,7 @@ def test_allow_unsigned_does_not_allow_a_tampered_signature(tmp_path: Path) -> N
     # allow_unsigned is a development affordance for scopes with no signature; it must never
     # become a way to accept a signature that has been broken.
     with pytest.raises(ScopeSignatureError):
-        load_scope(path, allow_unsigned=True)
+        load_scope(path, allow_unsigned=True, dev_embedded_key=True)
 
 
 def test_verify_scope_rejects_a_missing_signature(tmp_path: Path) -> None:
@@ -312,7 +314,7 @@ def test_malformed_signature_encodings_are_refused(tmp_path: Path) -> None:
     bad_key = signed.model_copy(deep=True)
     bad_key.signer_public_key = base64.b64encode(b"too-short").decode("ascii")
     with pytest.raises(ScopeSignatureError):
-        verify_scope(bad_key, None)
+        verify_scope(bad_key, None, dev_embedded_key=True)
 
 
 def test_unsupported_signature_algorithm_is_refused(tmp_path: Path) -> None:

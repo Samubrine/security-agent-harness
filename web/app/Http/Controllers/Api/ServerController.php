@@ -9,6 +9,7 @@ use App\Security\ServerOwnershipVerifier;
 use App\Support\Audit;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use InvalidArgumentException;
@@ -76,11 +77,13 @@ class ServerController extends Controller
             return response()->json(['message' => 'Local/Docker servers must use a private RFC1918/loopback IP or local Docker container name.'], 422);
         }
 
+        ScopeMinter::ensureUserLogRoot($user->id);
+
         $allowedLogPath = null;
         if (! empty($validated['log_path'])) {
-            $allowedLogPath = ScopeMinter::resolveAllowedLogPath($validated['log_path']);
+            $allowedLogPath = ScopeMinter::resolveAllowedLogPath($validated['log_path'], $user->id);
             if ($allowedLogPath === null) {
-                return response()->json(['message' => 'log_path must reside inside an allowed server log root directory.'], 422);
+                return response()->json(['message' => 'log_path must reside inside your account\'s allowed server log partition.'], 422);
             }
         }
 
@@ -126,8 +129,11 @@ class ServerController extends Controller
     public function verify(Request $request, int $serverId, ServerOwnershipVerifier $verifier): JsonResponse
     {
         $user = $request->user();
-        // AUTHZ-02 / AUTHZ-04: another user's server returns 404.
-        $server = Server::whereBelongsTo($user)->findOrFail($serverId);
+        // AUTHZ-02 / AUTHZ-04: enforce ServerPolicy::update and return 404 for another user's server.
+        $server = Server::find($serverId);
+        if ($server === null || ! Gate::forUser($user)->allows('update', $server)) {
+            abort(404);
+        }
 
         if ($server->kind === 'docker_local') {
             $validated = $request->validate([

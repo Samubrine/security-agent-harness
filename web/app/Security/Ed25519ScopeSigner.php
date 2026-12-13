@@ -299,7 +299,10 @@ final class Ed25519ScopeSigner
 
         $username = getenv('USERNAME') ?: get_current_user();
         if (is_string($username) && $username !== '') {
-            Process::run(['icacls', $privateKeyPath, '/inheritance:r', '/grant:r', "{$username}:(R,W)"]);
+            $acl = Process::run(['icacls', $privateKeyPath, '/inheritance:r', '/grant:r', "{$username}:(R,W)"]);
+            if (! $acl->successful()) {
+                throw new RuntimeException('Failed to restrict Windows ACL on Ed25519 private key: '.trim($acl->errorOutput()));
+            }
         }
     }
 

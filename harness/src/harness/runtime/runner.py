@@ -359,6 +359,20 @@ def json_safe(value: Any) -> Any:
 
 
 def execute_run(request: RunRequest) -> RunArtifacts:
+    closers: list[Any] = []
+    try:
+        return _execute_run(request, closers)
+    finally:
+        # The long-term index holds an SQLite connection (and, in WAL mode, its -wal/-shm files);
+        # closing it here is what lets a caller delete or move the workspace afterwards.
+        for close in closers:
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - never mask the run's own outcome
+                pass
+
+
+def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
     root = Path(request.root)
     run_id = request.run_id or f"run-{utcnow().strftime('%Y%m%dT%H%M%S')}-{new_id('', 2)[1:]}"
     run_dir = Path(request.run_dir) if request.run_dir else request.resolved_runs_root() / run_id
@@ -372,7 +386,15 @@ def execute_run(request: RunRequest) -> RunArtifacts:
     snapshot = VulnerabilitySnapshot.load(snapshot_path)
 
     memory = MemoryManager(root)
-    index = LongTermIndex(root / "memory" / "long_term" / "index.sqlite")
+    # The manager's own index is the same database; sharing it keeps one connection per run.
+    index = memory.index
+    closers.append(memory.close)
+    if request.public_key_path is None and not request.dev_embedded_key:
+        raise ConfigError(
+            "refusing to start a run without a --public-key trust anchor "
+            "(pass --dev-embedded-key only for local development)"
+        )
+
     resolver = ContextResolver(root=root, memory=memory, index=index)
     resolved: ResolvedContext = resolver.resolve(
         objective=request.objective,
@@ -380,6 +402,7 @@ def execute_run(request: RunRequest) -> RunArtifacts:
         scope_path=Path(request.scope_path),
         public_key_path=request.public_key_path,
         run_id=run_id,
+        dev_embedded_key=request.dev_embedded_key,
     )
     authority = _authority_for(request, resolved)
     if request.grant_aliases:

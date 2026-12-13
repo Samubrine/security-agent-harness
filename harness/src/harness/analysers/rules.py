@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from harness.models import Claim, Observation
-from harness.util import new_id
+from harness.util import new_id, strip_control_chars
 
 #: Mapping from Layer 1 inline SIEM rule IDs (PR #18) to Layer 2 deep corroboration rules.
 LAYER1_CORROBORATION_MAP: dict[str, tuple[str, ...]] = {
@@ -306,6 +306,11 @@ class RuleEngine:
     def _claim(self, rule: dict[str, Any], observation: Observation) -> Claim:
         value = dict(observation.value or {})
         value.setdefault("observation", observation.id)
+        # Values interpolated into a statement can be attacker-controlled log text (a request path, a
+        # user agent), so they are flattened to one bounded line before they reach a claim.
+        for key, item in list(value.items()):
+            if isinstance(item, str):
+                value[key] = _inert_value(item)
         return Claim(
             id=new_id("c"),
             statement=str(rule["statement"]).format(**value),
@@ -344,3 +349,9 @@ class RuleEngine:
             confidence_basis=str(rule.get("confidence_basis", "")),
             caveats=list(rule.get("caveats") or []),
         )
+
+
+def _inert_value(text: str, limit: int = 160) -> str:
+    """One bounded line of text with control characters stripped, for use inside a claim statement."""
+    flat = " ".join(strip_control_chars(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
