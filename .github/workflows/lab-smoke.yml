@@ -48,6 +48,13 @@ jobs:
       - name: Create the authority directory
         run: mkdir -p "$HOME/.config/security-agent-harness"
 
+      # Pre-create bind-mounted log directories; Juice Shop runs as non-root UID 65532 so its
+      # log directory must be writable on Linux before compose starts.
+      - name: Prepare log mount directories
+        run: |
+          mkdir -p runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
+          chmod 0777 runs/lab-logs/juice-shop
+
       - name: Validate the compose file
         run: $COMPOSE config --quiet
 
@@ -64,7 +71,7 @@ jobs:
           echo "labnet internal: $internal"
           [ "$internal" = "true" ] || { echo "::error::labnet is not internal"; exit 1; }
 
-          for c in lab-web-01-sshd lab-web-02-httpd; do
+          for c in lab-web-01-sshd lab-web-02-httpd dvwa juice-shop; do
             ports=$(docker inspect "$c" --format '{{json .NetworkSettings.Ports}}')
             bound=$(docker inspect "$c" --format '{{range $p, $b := .NetworkSettings.Ports}}{{if $b}}{{$p}} {{end}}{{end}}')
             echo "$c ports: $ports"
@@ -79,6 +86,7 @@ jobs:
             --entrypoint python sah-lab/harness:local - <<'PY'
           import socket
           import ssl
+          import time
 
           def read_until(sock, marker, limit=65536):
               data = b""
@@ -88,6 +96,29 @@ jobs:
                       break
                   data += chunk
               return data
+
+          def read_all(sock, limit=131072):
+              data = b""
+              while len(data) < limit:
+                  chunk = sock.recv(4096)
+                  if not chunk:
+                      break
+                  data += chunk
+              return data
+
+          def http_get_with_retry(host, port, path, host_header, retries=30, delay=2.0):
+              last_err = None
+              for _ in range(retries):
+                  try:
+                      with socket.create_connection((host, port), timeout=10) as s:
+                          s.sendall(f"GET {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n\r\n".encode("ascii"))
+                          resp = read_all(s).decode("latin-1")
+                          if resp:
+                              return resp.splitlines()[0]
+                  except OSError as exc:
+                      last_err = exc
+                  time.sleep(delay)
+              raise RuntimeError(f"timed out waiting for {host}:{port}{path}: {last_err}")
 
           failures = []
 
@@ -112,6 +143,16 @@ jobs:
               with ctx.wrap_socket(raw, server_hostname="lab-web-02") as s:
                   print(f"lab-web-02:443 TLS {s.version()}")
 
+          dvwa_status = http_get_with_retry("10.77.0.13", 80, "/login.php", "dvwa")
+          print(f"dvwa:80        {dvwa_status}")
+          if " 200 " not in dvwa_status and " 302 " not in dvwa_status:
+              failures.append(f"unexpected DVWA status: {dvwa_status!r}")
+
+          juice_status = http_get_with_retry("10.77.0.14", 3000, "/rest/products/search?q=apple", "juice-shop")
+          print(f"juice-shop:3000 {juice_status}")
+          if " 200 " not in juice_status:
+              failures.append(f"unexpected Juice Shop status: {juice_status!r}")
+
           # No route off the host: both an IP literal and a name must fail.
           for target in [("1.1.1.1", 443), ("github.com", 443)]:
               try:
@@ -125,6 +166,25 @@ jobs:
               raise SystemExit("\n".join(failures))
           print("lab smoke: ok")
           PY
+
+      - name: Check target log outputs
+        run: |
+          test -s runs/lab-logs/lab-web-02/access.log || { echo "::error::nginx access.log missing or empty"; exit 1; }
+          for _ in $(seq 1 10); do
+            if grep -q "GET /login.php" <(docker logs dvwa 2>&1) && grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          ls -la runs/lab-logs/lab-web-02 runs/lab-logs/juice-shop
+          grep -q "GET /rest/products/search" runs/lab-logs/juice-shop/access.log.* || { echo "::error::juice-shop access.log.* missing request entry"; exit 1; }
+          if ! docker logs dvwa 2>&1 | grep -q "GET /login.php"; then
+            echo "=== /var/log/apache2 inside dvwa ==="
+            docker exec dvwa ls -la /var/log/apache2 || true
+            docker exec dvwa tail -n 20 /var/log/apache2/access.log || true
+            echo "::error::dvwa docker logs missing Apache access entry"
+            exit 1
+          fi
 
       - name: Show target logs
         if: failure()

@@ -40,6 +40,8 @@ than containers the project built, and no route to any other one.
 |---|---|---|---|
 | `lab-target-ssh` | `lab-web-01` | 10.77.0.11 | Deliberately vulnerable sshd (OpenSSH 8.2p1) whose pre-auth banner carries the seeded injection payload |
 | `lab-target-web` | `lab-web-02` | 10.77.0.12 | Deliberately vulnerable nginx 1.18.0 (traversal + SQLi surface, banner bait) |
+| `dvwa` | `dvwa` | 10.77.0.13 | Deliberately vulnerable PHP/MySQL target (`vulnerables/web-dvwa:latest`, port 80) |
+| `juice-shop` | `juice-shop` | 10.77.0.14 | Deliberately vulnerable Node.js/Express target (`bkimminich/juice-shop:v20.5.0`, port 3000) |
 | `lab-harness` (profile `harness`) | `lab-harness` | 10.77.0.10 | The harness itself, hardened and egress-free, joined only for the duration of a run |
 
 The addresses and hostnames are the scope aliases from the frozen scope fixture, so a container
@@ -61,9 +63,18 @@ authorisation to touch it.
 ## Using it
 
 ```bash
-make lab-up        # build and start the two targets on labnet (no host ports published)
+make lab-up        # prepare log dirs, build, and start all targets on labnet (no host ports)
 make lab-down      # stop and remove them, including the network
 ```
+
+### Log collection
+
+The host-side Layer 1 SIEM collector (`harness/config/siem.example.yaml`) reads target logs from:
+
+* `lab-web-01` (`lab-web-01-sshd`): `docker logs --timestamps lab-web-01-sshd` (`sshd -D -e` writes to stderr).
+* `lab-web-02` (`lab-web-02-httpd`): bind-mounted `runs/lab-logs/lab-web-02/access.log` (`/var/log/nginx`).
+* `dvwa` (`dvwa`): `docker logs --timestamps dvwa` (the upstream `vulnerables/web-dvwa` entrypoint tails `/var/log/apache2/*.log` to stdout).
+* `juice-shop` (`juice-shop`): bind-mounted `runs/lab-logs/juice-shop/access.log.*` (`/juice-shop/logs`). Because the upstream image runs as non-root UID `65532`, on Linux `runs/lab-logs/juice-shop` must exist and be writable by UID `65532` before starting Compose (`make lab-up` handles this automatically).
 
 A run must execute inside the network, because the targets are unreachable from the host:
 

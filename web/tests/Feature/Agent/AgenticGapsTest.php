@@ -87,7 +87,7 @@ class AgenticGapsTest extends TestCase
                 $this->fail('expected NeedsContext');
             } catch (NeedsContext $e) {
                 $this->assertSame('port_scan', $e->skill);
-                $this->assertSame(['lab-web-01', 'lab-web-02'], $e->fields[0]['options']);
+                $this->assertSame(['lab-web-01', 'lab-web-02', 'dvwa', 'juice-shop'], $e->fields[0]['options']);
             }
         }
         Process::assertNothingRan();
@@ -103,7 +103,7 @@ class AgenticGapsTest extends TestCase
         $reply = app(AgentRunner::class)->respond($this->chatWith(User::factory()->create(), 'Scan the web server'));
 
         $this->assertSame('context', $reply->pending_action['type']);
-        $this->assertSame(['lab-web-01', 'lab-web-02'], $reply->pending_action['fields'][0]['options']);
+        $this->assertSame(['lab-web-01', 'lab-web-02', 'dvwa', 'juice-shop'], $reply->pending_action['fields'][0]['options']);
         $this->assertStringContainsString('which machine', $reply->content);
         Http::assertSentCount(1); // the model was not asked to guess
     }
