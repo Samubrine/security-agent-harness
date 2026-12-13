@@ -62,18 +62,45 @@ class ActionApproval extends Model
     }
 
     /**
-     * Canonical SHA-256 binding over action_type, target_alias, and sorted parameters (APR-02).
+     * Envelope metadata keys excluded from APR-02 SHA-256 argument binding
+     * (mirrors `harness.escalation.tiers.ENVELOPE_METADATA_KEYS`).
+     *
+     * @var list<string>
+     */
+    public const ENVELOPE_METADATA_KEYS = [
+        'template_id',
+        'tier',
+        'expires_at',
+        'args_sha256',
+        'rollback_action',
+        'rollback_params',
+        'spotlighted_t3_excerpt',
+    ];
+
+    /**
+     * Canonical SHA-256 binding matching Python `harness.escalation.tiers.canonical_action_hash` (APR-02).
      *
      * @param  array<string, mixed>  $parameters
      */
-    public static function computeArgsHash(string $actionType, string $targetAlias, array $parameters = []): string
-    {
-        $sorted = self::ksortRecursive($parameters);
-        $canonical = json_encode([
+    public static function computeArgsHash(
+        string $actionType,
+        string $targetAlias,
+        array $parameters = [],
+        ?string $templateId = null,
+    ): string {
+        $resolvedTemplateId = $templateId ?? (is_string($parameters['template_id'] ?? null) ? $parameters['template_id'] : '');
+        $stripped = array_diff_key($parameters, array_flip(self::ENVELOPE_METADATA_KEYS));
+        $sorted = self::ksortRecursive($stripped);
+
+        $payload = [
             'action_type' => $actionType,
+            'parameters' => $sorted === [] ? (object) [] : $sorted,
             'target_alias' => $targetAlias,
-            'parameters' => $sorted,
-        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            'template_id' => $resolvedTemplateId,
+        ];
+        ksort($payload);
+
+        $canonical = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
         return hash('sha256', (string) $canonical);
     }

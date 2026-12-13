@@ -322,7 +322,7 @@ class ActionExecutionService
                 '-m', 'harness.cli', 'execute-action',
                 '--action-file', $actionFile,
                 '--approval-file', $approvalFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $this->resolveScopePath($alert),
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
                 '--json',
@@ -387,7 +387,7 @@ class ActionExecutionService
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'rollback-action',
                 '--receipt-file', $receiptFile,
-                '--scope', (string) ($harness['scope'] ?? ''),
+                '--scope', $this->resolveScopePath($alert),
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
                 '--json',
@@ -530,6 +530,23 @@ class ActionExecutionService
         ]);
 
         $this->recordAuditEvent($alert, $receipt);
+    }
+
+    /**
+     * Prefer the alert owner's per-user minted Ed25519 scope (OWN-04) when present.
+     */
+    private function resolveScopePath(SecurityAlert $alert): string
+    {
+        $harness = config('agent.harness');
+        if ($alert->user_id !== null) {
+            $dir = (string) ($harness['user_scopes_dir'] ?? storage_path('app/harness-scopes'));
+            $userScope = rtrim($dir, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR."user-{$alert->user_id}.signed.json";
+            if (is_file($userScope)) {
+                return $userScope;
+            }
+        }
+
+        return (string) ($harness['scope'] ?? '');
     }
 
     /**
