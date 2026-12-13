@@ -10,6 +10,11 @@ creating a second, drifting definition of the same schema.
 
 from __future__ import annotations
 
+from harness.escalation.executors import (
+    ActionExecutionReceipt,
+    ApprovalRecord,
+    RollbackReceipt,
+)
 from harness.escalation.models import (
     ActionExecutionResult,
     AlertSummary,
@@ -21,10 +26,13 @@ from harness.escalation.models import (
 SiemAlertV1 = SiemAlertPayload
 
 __all__ = [
+    "ActionExecutionReceipt",
     "ActionExecutionResult",
     "AlertSummary",
+    "ApprovalRecord",
     "InvestigationResultV1",
     "ProposedAction",
+    "RollbackReceipt",
     "SiemAlertPayload",
     "SiemAlertV1",
 ]

@@ -2,9 +2,11 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Contracts\SiemAlertV1;
 use App\Http\Controllers\Controller;
 use App\Jobs\ProcessSecurityAlertJob;
 use App\Models\SecurityAlert;
+use App\Models\Server;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -51,8 +53,16 @@ class AlertIngestController extends Controller
             'metadata' => ['nullable', 'array'],
         ]);
 
-        // ING-05: idempotent on alert_id — duplicates return 200 OK without dispatching a new job.
-        $existing = SecurityAlert::where('alert_id', $validated['alert_id'])->first();
+        $dto = SiemAlertV1::fromArray($validated);
+        $userId = $request->user()?->id;
+        $server = $userId !== null
+            ? Server::where('user_id', $userId)->where('alias', $dto->target['host_alias'])->first()
+            : null;
+
+        // ING-05: idempotent on (server_id, alert_id) — duplicates return 200 OK without dispatching a new job.
+        $existing = SecurityAlert::where('alert_id', $dto->alertId)
+            ->when($server !== null, fn ($q) => $q->where('server_id', $server->id))
+            ->first();
         if ($existing !== null) {
             return response()->json([
                 'alert_id' => $existing->alert_id,
@@ -63,18 +73,20 @@ class AlertIngestController extends Controller
         }
 
         $alert = SecurityAlert::create([
-            'user_id' => $request->user()?->id,
-            'alert_id' => $validated['alert_id'],
-            'siem_source' => $validated['siem_source'],
-            'rule_id' => $validated['rule']['id'],
-            'rule_name' => $validated['rule']['name'],
-            'siem_severity' => $validated['rule']['severity'],
-            'host_alias' => $validated['target']['host_alias'],
-            'src_ip' => $validated['actor']['src_ip'] ?? null,
-            'log_file' => $validated['evidence_context']['log_file'] ?? null,
+            'user_id' => $userId,
+            'server_id' => $server?->id,
+            'alert_id' => $dto->alertId,
+            'siem_source' => $dto->siemSource,
+            'rule_id' => $dto->rule['id'],
+            'rule_name' => $dto->rule['name'],
+            'rule_category' => $dto->rule['category'] ?? null,
+            'siem_severity' => $dto->rule['severity'],
+            'host_alias' => $dto->target['host_alias'],
+            'src_ip' => $dto->actor['src_ip'] ?? null,
+            'log_file' => $dto->evidenceContext['log_file'] ?? null,
             'pipeline_status' => 'queued',
-            'detected_at' => $validated['detected_at'],
-            'inbound_payload' => $validated,
+            'detected_at' => $dto->detectedAt,
+            'inbound_payload' => $dto->toArray(),
         ]);
 
         ProcessSecurityAlertJob::dispatch($alert->id);
