@@ -691,8 +691,10 @@ The other subcommands (`harness --help` lists them all):
 The lab (`make lab-up`, details in [lab/README.md](lab/README.md)) runs four deliberately
 vulnerable targets on an internal, egress-free network: `lab-web-01` (sshd), `lab-web-02` (nginx),
 `dvwa` and `juice-shop`. No host ports are published. The `Lab smoke` workflow checks the network
-isolation, that no ports are published, and the target banners and logs. It runs nightly, on demand,
-and on PRs that touch `lab/`.
+isolation, that no ports are published, and the target banners and logs. It then replays the
+fixtures' attacker traffic against the live lab (`lab/siem-replay/`) and checks that the real
+Layer 1 collector raises every alert the fixtures predict. It runs nightly, on demand, and on PRs
+that touch `lab/`.
 
 To use a real local model instead of the scripted planner, point the harness at any loopback
 endpoint. A non-loopback address is refused unless egress is explicitly enabled, and a remote run is
@@ -777,7 +779,8 @@ README.md, Makefile       entry points (`make help`)
                           (Pint + Vite build + PHPUnit), Package, install on Linux/macOS/Windows
   workflows/release.yml   v* tags: reuse CI's checked wheel and publish a GitHub release
   workflows/audit.yml     report-only pip-audit, composer audit and npm audit
-  workflows/lab-smoke.yml build and boot the lab, check isolation, banners and logs
+  workflows/lab-smoke.yml build and boot the lab, check isolation, banners and logs, replay the
+                          SIEM fixtures against it and check the collector's alerts
   dependabot.yml          grouped updates for actions, pip, composer and npm
 scripts/setup.py          one-command setup for the whole stack
 docs/
@@ -785,7 +788,8 @@ docs/
   contracts/              siem_alert_v1 and investigation_result_v1 JSON schemas + examples
   design/                 the design plan, decisions (D1–D34), UI design system and specimen
   dev/                    implementation notes, the interface contract, audits
-lab/                      sshd, nginx, DVWA and Juice Shop targets on an internal, egress-free network
+lab/                      sshd, nginx, DVWA and Juice Shop targets on an internal, egress-free network;
+                          siem-replay/ holds the Lab smoke attack scripts and alert check
 
 harness/                  Python: Layer 1 SIEM + Layer 2 investigation + Layer 3 escalation
   pyproject.toml          package metadata; `harness` console entry point
