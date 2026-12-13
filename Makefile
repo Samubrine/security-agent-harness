@@ -69,6 +69,10 @@ lint:
 lab-up:
 	# `internal: true` means the targets have no route off the host. Nothing is published to the
 	# host either, so a run must execute inside labnet (see lab/README.md).
+	# Pre-create bind-mounted log directories; Juice Shop runs as non-root UID 65532 so its
+	# log directory must be writable by that UID on Linux hosts.
+	mkdir -p $(REPO_ROOT)/runs/lab-logs/lab-web-02 $(REPO_ROOT)/runs/lab-logs/juice-shop
+	chmod 0777 $(REPO_ROOT)/runs/lab-logs/juice-shop
 	docker compose -f $(LAB_COMPOSE) up --build --detach
 
 lab-down:

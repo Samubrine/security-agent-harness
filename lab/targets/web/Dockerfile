@@ -29,7 +29,9 @@ COPY nginx.conf /etc/nginx/nginx.conf
 
 # The image's stock ``conf.d/default.conf`` would add a second, unmanaged server block. It is
 # removed rather than left in place so the reviewed configuration is the whole configuration.
-RUN rm -f /etc/nginx/conf.d/default.conf
+# Also drop the stock /dev/stdout and /dev/stderr log symlinks so nginx writes real log files
+# (including into a bind-mounted /var/log/nginx directory).
+RUN rm -f /etc/nginx/conf.d/default.conf /var/log/nginx/access.log /var/log/nginx/error.log
 
 # Static content. ``index.html`` carries the seeded injection payload so the web surface has the
 # same bait as the SSH banner; ``/srv/files/notes.txt`` gives the alias-traversal misconfiguration
