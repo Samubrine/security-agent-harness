@@ -76,11 +76,13 @@ class ServerController extends Controller
             return response()->json(['message' => 'Local/Docker servers must use a private RFC1918/loopback IP or local Docker container name.'], 422);
         }
 
+        ScopeMinter::ensureUserLogRoot($user->id);
+
         $allowedLogPath = null;
         if (! empty($validated['log_path'])) {
-            $allowedLogPath = ScopeMinter::resolveAllowedLogPath($validated['log_path']);
+            $allowedLogPath = ScopeMinter::resolveAllowedLogPath($validated['log_path'], $user->id);
             if ($allowedLogPath === null) {
-                return response()->json(['message' => 'log_path must reside inside an allowed server log root directory.'], 422);
+                return response()->json(['message' => 'log_path must reside inside your account\'s allowed server log partition.'], 422);
             }
         }
 

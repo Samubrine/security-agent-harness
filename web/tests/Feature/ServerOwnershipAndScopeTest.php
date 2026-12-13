@@ -184,7 +184,7 @@ class ServerOwnershipAndScopeTest extends TestCase
     public function test_unverified_server_is_excluded_from_active_scope_and_refuses_active_scans(): void
     {
         $user = User::factory()->create();
-        $allowedServerLogs = $this->logsDir.DIRECTORY_SEPARATOR.'unverified-box';
+        $allowedServerLogs = $this->logsDir.DIRECTORY_SEPARATOR."user-{$user->id}".DIRECTORY_SEPARATOR.'unverified-box';
         File::ensureDirectoryExists($allowedServerLogs);
 
         Server::create([
@@ -467,5 +467,74 @@ class ServerOwnershipAndScopeTest extends TestCase
         $this->assertSame('verified', $server->verification_status);
         $this->assertSame(0, $server->metadata['reverify_failures'] ?? -1);
         $this->assertTrue($server->reverify_due_at->isFuture());
+    }
+
+    public function test_per_user_log_partition_blocks_cross_user_and_shared_root_and_rejects_extra_reserved_ips(): void
+    {
+        $userA = User::factory()->create();
+        $userB = User::factory()->create();
+
+        $userALogs = $this->logsDir.DIRECTORY_SEPARATOR."user-{$userA->id}".DIRECTORY_SEPARATOR.'web';
+        $userBLogs = $this->logsDir.DIRECTORY_SEPARATOR."user-{$userB->id}".DIRECTORY_SEPARATOR.'secret';
+        File::ensureDirectoryExists($userALogs);
+        File::ensureDirectoryExists($userBLogs);
+
+        // User A MUST NOT register the shared log root itself or User B's log folder (Issue #47).
+        $this->actingAs($userA)->postJson('/api/v1/servers', [
+            'name' => 'Shared Root Escape',
+            'alias' => 'root-escape',
+            'address' => '10.77.0.21',
+            'kind' => 'docker_local',
+            'log_path' => $this->logsDir,
+            'current_password' => 'password',
+        ])->assertStatus(422);
+
+        $this->actingAs($userA)->postJson('/api/v1/servers', [
+            'name' => 'Cross User Escape',
+            'alias' => 'cross-escape',
+            'address' => '10.77.0.22',
+            'kind' => 'docker_local',
+            'log_path' => $userBLogs,
+            'current_password' => 'password',
+        ])->assertStatus(422);
+
+        // User A registering their own partition succeeds and mints fs: alias.
+        $this->actingAs($userA)->postJson('/api/v1/servers', [
+            'name' => 'User A Own Logs',
+            'alias' => 'user-a-web',
+            'address' => '10.77.0.23',
+            'kind' => 'docker_local',
+            'log_path' => $userALogs,
+            'log_alias' => 'user-a-logs',
+            'current_password' => 'password',
+        ])->assertStatus(201);
+
+        // Even if a DB row directly points at User B's folder, ScopeMinter refuses it.
+        Server::create([
+            'user_id' => $userA->id,
+            'name' => 'Direct DB Cross User',
+            'alias' => 'db-cross',
+            'address' => '10.77.0.24',
+            'kind' => 'docker_local',
+            'metadata' => ['log_path' => $userBLogs, 'log_alias' => 'stolen-logs'],
+        ]);
+
+        $scopePath = app(ScopeMinter::class)->mintForUser($userA);
+        $signed = json_decode((string) file_get_contents($scopePath), true);
+        $this->assertSame('fs:'.realpath($userALogs), $signed['aliases']['user-a-logs']);
+        $this->assertArrayNotHasKey('stolen-logs', $signed['aliases']);
+
+        // Extra reserved/special IP ranges from Issue #47 MUST NOT be treated as public IPs.
+        foreach (['64:ff9b::1', '2002::1', '224.0.0.1', '198.18.0.1', '192.0.0.1', '2001:db8::1'] as $reservedIp) {
+            $this->assertFalse(
+                ServerOwnershipVerifier::isPublicIp($reservedIp),
+                "Expected {$reservedIp} to be rejected as non-public."
+            );
+        }
+
+        // Null userId in HarnessRunner::scopePath() MUST fail closed when fallback is disabled.
+        auth()->logout();
+        $this->expectException(HarnessException::class);
+        HarnessRunner::fromConfig()->scopePath();
     }
 }
