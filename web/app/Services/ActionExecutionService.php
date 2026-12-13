@@ -325,8 +325,19 @@ class ActionExecutionService
                 '--scope', (string) ($harness['scope'] ?? ''),
                 '--public-key', (string) ($harness['public_key'] ?? ''),
                 $dryRun ? '--dry-run' : '--no-dry-run',
-                '--json',
             ];
+
+            $allowlistIps = $this->extractOwnerAllowlistIps($alert);
+            if ($allowlistIps !== []) {
+                array_push($command, '--owner-allowlist', implode(',', $allowlistIps));
+            }
+
+            $evidenceIps = $this->extractEvidenceIps($alert);
+            if ($evidenceIps !== []) {
+                array_push($command, '--evidence-ips', implode(',', $evidenceIps));
+            }
+
+            $command[] = '--json';
 
             $result = Process::path($harnessRoot)
                 ->env([
@@ -739,5 +750,89 @@ class ActionExecutionService
         $body['receipt_sha256'] = 'sha256:'.hash('sha256', (string) json_encode($body, JSON_UNESCAPED_SLASHES));
 
         return $body;
+    }
+
+    /**
+     * Collect Owner allowlisted IPs from the alert's bound server metadata (if configured).
+     *
+     * @return list<string>
+     */
+    private function extractOwnerAllowlistIps(SecurityAlert $alert): array
+    {
+        $raw = $alert->server?->metadata['allowlist_ips'] ?? null;
+
+        return $this->normalizeIpList($raw);
+    }
+
+    /**
+     * Collect verified current-run evidence IPs from the alert's Layer 2 investigation context.
+     *
+     * @return list<string>
+     */
+    private function extractEvidenceIps(SecurityAlert $alert): array
+    {
+        $investigation = $alert->result_payload['investigation'] ?? null;
+        if (! is_array($investigation)) {
+            return [];
+        }
+
+        $ips = $this->normalizeIpList($investigation['evidence_ips'] ?? null);
+
+        $findings = $investigation['findings'] ?? null;
+        if (is_array($findings)) {
+            $texts = [];
+            foreach ($findings as $finding) {
+                if (! is_array($finding)) {
+                    continue;
+                }
+                foreach (($finding['claims'] ?? []) as $claim) {
+                    if (is_array($claim) && is_string($claim['statement'] ?? null)) {
+                        $texts[] = $claim['statement'];
+                    }
+                }
+                foreach (($finding['evidence_refs'] ?? []) as $ref) {
+                    if (is_array($ref) && is_string($ref['excerpt'] ?? null)) {
+                        $texts[] = $ref['excerpt'];
+                    }
+                }
+            }
+            foreach ($texts as $text) {
+                if (preg_match_all('/\b(?:\d{1,3}\.){3}\d{1,3}\b/', $text, $matches)) {
+                    foreach ($matches[0] as $candidate) {
+                        if (filter_var($candidate, FILTER_VALIDATE_IP) !== false && ! in_array($candidate, $ips, true)) {
+                            $ips[] = $candidate;
+                        }
+                    }
+                }
+            }
+        }
+
+        return $ips;
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function normalizeIpList(mixed $raw): array
+    {
+        $items = [];
+        if (is_string($raw)) {
+            $items = explode(',', $raw);
+        } elseif (is_array($raw)) {
+            $items = $raw;
+        }
+
+        $out = [];
+        foreach ($items as $item) {
+            if (! is_string($item)) {
+                continue;
+            }
+            $trimmed = trim($item);
+            if ($trimmed !== '' && filter_var($trimmed, FILTER_VALIDATE_IP) !== false && ! in_array($trimmed, $out, true)) {
+                $out[] = $trimmed;
+            }
+        }
+
+        return $out;
     }
 }
