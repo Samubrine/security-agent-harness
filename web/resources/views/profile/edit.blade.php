@@ -59,18 +59,18 @@
                     <div class="grid-fields">
                         <div class="field">
                             <label class="label" for="current_password">Password sekarang</label>
-                            <x-password-input id="current_password" name="current_password" placeholder="Password sekarang" />
+                            <x-password-input id="current_password" name="current_password" bag="updatePassword" placeholder="Password sekarang" />
                             <x-field-error name="current_password" bag="updatePassword" />
                         </div>
                         <div class="field">
                             <label class="label" for="new_password">Password baru</label>
-                            <x-password-input id="new_password" name="password" autocomplete="new-password" placeholder="Minimal 15 karakter" />
+                            <x-password-input id="new_password" name="password" bag="updatePassword" autocomplete="new-password" placeholder="Minimal 15 karakter" />
                             <p class="muted" style="margin:0;font-size:13px">Minimal 15 karakter. Boleh berupa kalimat; password yang pernah bocor ditolak.</p>
-                            <x-field-error name="password" bag="updatePassword" />
+                            <x-field-error name="password" id="new_password" bag="updatePassword" />
                         </div>
                         <div class="field">
                             <label class="label" for="password_confirmation">Ulangi password baru</label>
-                            <x-password-input id="password_confirmation" name="password_confirmation" autocomplete="new-password" placeholder="Tulis sekali lagi" />
+                            <x-password-input id="password_confirmation" name="password_confirmation" bag="updatePassword" autocomplete="new-password" placeholder="Tulis sekali lagi" />
                             <x-field-error name="password_confirmation" bag="updatePassword" />
                         </div>
                     </div>
@@ -101,7 +101,7 @@
             <p>Tulis passwordmu untuk memastikan. Semua data AEGIS milikmu hilang permanen.</p>
             <div class="field">
                 <label class="label" for="delete_password">Password</label>
-                <x-password-input id="delete_password" name="password" />
+                <x-password-input id="delete_password" name="password" bag="userDeletion" />
                 <x-field-error name="password" id="delete_password" bag="userDeletion" />
             </div>
             <div class="form-foot" style="justify-content:flex-end">

@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\SecurityAlert;
 use App\Support\AlertPresenter;
+use App\Support\Audit;
 use Carbon\CarbonInterface;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -100,7 +101,7 @@ class AlertController extends Controller
 
     public function show(Request $request, int $alert): View
     {
-        $model = $this->owned($request, $alert);
+        $model = $this->owned($request, $alert, 'view');
 
         return view('alerts.show', ['p' => AlertPresenter::for($model)]);
     }
@@ -108,7 +109,7 @@ class AlertController extends Controller
     /** Tandai selesai / Bukan ancaman / Tandai ancaman (on an AI-filtered alert), or open it again. */
     public function resolve(Request $request, int $alert): RedirectResponse
     {
-        $model = $this->owned($request, $alert);
+        $model = $this->owned($request, $alert, 'resolve');
         $validated = $request->validate([
             'resolution' => ['required', 'in:'.implode(',', [...SecurityAlert::RESOLUTIONS, SecurityAlert::MARKED_THREAT, 'reopen'])],
         ]);
@@ -126,6 +127,12 @@ class AlertController extends Controller
             'owner_resolved_at' => $reopen ? null : now(),
         ])->save();
 
+        // AUD-01: every owner triage decision, including overriding the AI's verdict, is audited.
+        Audit::record('alert.resolution.updated', $request->user()->id, 'user', $model, [
+            'alert_id' => $model->alert_id,
+            'resolution' => $validated['resolution'],
+        ]);
+
         $message = match ($validated['resolution']) {
             'resolved' => 'Alert ditandai selesai.',
             'not_a_threat' => 'Alert ditandai bukan ancaman.',
@@ -136,9 +143,18 @@ class AlertController extends Controller
         return redirect()->route('alerts.show', $model->id)->with('status', $message);
     }
 
-    private function owned(Request $request, int $id): SecurityAlert
+    /**
+     * The owner's alert, checked against SecurityAlertPolicy (AUTHZ-02). Another owner's alert is
+     * a 404, never a 403, so its existence is not revealed (AUTHZ-04).
+     *
+     * @param  'view'|'resolve'  $ability
+     */
+    private function owned(Request $request, int $id, string $ability): SecurityAlert
     {
-        return SecurityAlert::whereBelongsTo($request->user())->whereKey($id)->firstOrFail();
+        $alert = SecurityAlert::whereBelongsTo($request->user())->whereKey($id)->firstOrFail();
+        abort_unless($request->user()->can($ability, $alert), 404);
+
+        return $alert;
     }
 
     /** @param list<string> $allowed */

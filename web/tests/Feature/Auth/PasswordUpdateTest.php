@@ -48,4 +48,19 @@ class PasswordUpdateTest extends TestCase
             ->assertSessionHasErrorsIn('updatePassword', 'current_password')
             ->assertRedirect('/profile');
     }
+
+    public function test_update_password_error_marks_its_field_invalid(): void
+    {
+        $user = User::factory()->create();
+
+        $this->actingAs($user)->from('/profile')->followingRedirects()
+            ->put('/password', [
+                'current_password' => 'wrong-password',
+                'password' => 'a much longer new passphrase',
+                'password_confirmation' => 'a much longer new passphrase',
+            ])
+            ->assertSee('id="current_password" name="current_password"', false)
+            ->assertSee('aria-invalid="true" aria-describedby="current_password-error"', false)
+            ->assertSee('id="current_password-error"', false);
+    }
 }

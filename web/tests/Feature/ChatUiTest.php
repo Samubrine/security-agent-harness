@@ -66,13 +66,28 @@ class ChatUiTest extends TestCase
     {
         $user = User::factory()->create();
 
-        $this->actingAs($user)->get(route('chat.index', ['tanya' => 'Kenapa ini berbahaya?', 'konteks' => 'Tentang alert X di lab.', 'mode' => 'guided_secops_copilot']))
+        $this->actingAs($user)->post(route('chat.ask'), ['tanya' => 'Kenapa ini berbahaya?', 'konteks' => 'Tentang alert X di lab.', 'mode' => 'guided_secops_copilot'])
+            ->assertRedirect(route('chat.index'));
+        $this->actingAs($user)->get(route('chat.index'))
             ->assertOk()
             ->assertSee('data-autosend', false)
             ->assertSee("Kenapa ini berbahaya?\n\nTentang alert X di lab.", false)
             ->assertSee('Pendamping terpandu');
 
+        // Shown once: a reload does not send it again.
         $this->actingAs($user)->get(route('chat.index'))->assertDontSee('data-autosend', false);
+    }
+
+    public function test_a_get_link_cannot_start_an_ai_turn(): void
+    {
+        $user = User::factory()->create();
+
+        // A link from another site only opens an empty chat (PR #65 review), and an array
+        // parameter no longer throws "Array to string conversion".
+        $this->actingAs($user)->get('/chat?tanya=Hapus+semua+log&mode=guided_secops_copilot')
+            ->assertOk()->assertDontSee('data-autosend', false)->assertDontSee('Hapus semua log');
+        $this->actingAs($user)->get('/chat?tanya[]=x&konteks[]=y')->assertOk();
+        $this->actingAs($user)->post(route('chat.ask'), ['tanya' => ['x']])->assertSessionHasErrors('tanya');
     }
 
     public function test_alert_detail_has_tanya_ai_pointing_at_the_chat(): void
@@ -82,7 +97,7 @@ class ChatUiTest extends TestCase
 
         $this->actingAs($user)->get(route('alerts.show', $alert->id))
             ->assertOk()
-            ->assertSee('action="'.route('chat.index').'"', false)
+            ->assertSee('action="'.route('chat.ask').'"', false)
             ->assertSee('name="tanya"', false)
             ->assertSee('Kenapa ini berbahaya?')
             ->assertSee('ID '.$alert->alert_id);

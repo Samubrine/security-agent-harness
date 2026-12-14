@@ -23,15 +23,16 @@ Route::middleware(['auth', 'verified'])->group(function () {
     // Asisten AI: the agent chat.
     Route::get('/chat', [ChatSessionController::class, 'index'])->name('chat.index');
     Route::post('/chat', [ChatSessionController::class, 'store'])->name('chat.store');
+    Route::post('/chat/tanya', [ChatSessionController::class, 'ask'])->name('chat.ask');
     Route::get('/chat/{id}', [ChatSessionController::class, 'show'])->name('chat.show');
     Route::post('/chat/{id}/message', [ChatSessionController::class, 'sendMessage'])->name('chat.message');
     Route::post('/chat/{id}/messages/{message}/resolve', [ChatSessionController::class, 'resolveAction'])->name('chat.resolve');
 
     // Investigasi: the harness workspace and its JSON records.
     Route::get('/servers', [ServerController::class, 'index'])->name('servers.index');
-    Route::post('/servers', [ServerController::class, 'store'])->middleware('throttle:10,1')->name('servers.store');
+    Route::post('/servers', [ServerController::class, 'store'])->middleware('throttle:10,1,web-server-store')->name('servers.store');
     Route::get('/servers/{server}/log', [ServerController::class, 'connect'])->whereNumber('server')->name('servers.connect');
-    Route::post('/servers/{server}/challenge', [ServerController::class, 'challenge'])->whereNumber('server')->middleware('throttle:10,1')->name('servers.challenge');
+    Route::post('/servers/{server}/challenge', [ServerController::class, 'challenge'])->whereNumber('server')->middleware('throttle:10,1,web-server-challenge')->name('servers.challenge');
     Route::get('/investigations', [InvestigationController::class, 'index'])->name('investigations.index');
     Route::post('/investigations', [InvestigationController::class, 'store'])->name('investigations.store');
     Route::get('/investigations/runs', [InvestigationController::class, 'runs'])->name('investigations.runs');

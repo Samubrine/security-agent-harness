@@ -23,6 +23,7 @@ class RegistrationTest extends TestCase
             'email' => 'test@example.com',
             'password' => 'correct horse battery staple',
             'password_confirmation' => 'correct horse battery staple',
+            'ownership' => '1',
         ]);
 
         $this->assertAuthenticated();
@@ -67,8 +68,21 @@ class RegistrationTest extends TestCase
             'email' => 'passphrase@example.com',
             'password' => 'just some lowercase words',
             'password_confirmation' => 'just some lowercase words',
+            'ownership' => '1',
         ]);
 
         $this->assertAuthenticated();
+    }
+
+    public function test_registration_requires_the_ownership_attestation(): void
+    {
+        $this->post('/register', [
+            'name' => 'Test User',
+            'email' => 'noattest@example.com',
+            'password' => 'correct horse battery staple',
+            'password_confirmation' => 'correct horse battery staple',
+        ])->assertSessionHasErrors('ownership');
+
+        $this->assertGuest();
     }
 }

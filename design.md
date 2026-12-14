@@ -1,6 +1,6 @@
 # AEGIS: Design System dan Panduan UI
 
-Dokumen acuan desain untuk AEGIS, platform SIEM + AI untuk pemilik server kecil. Ditulis dari mockup yang sudah difiksasi di kanvas desain [AEGIS mockup baseline](https://claude.ai/artifact/RiRRq8ugdCRPzZN9qWz5tA). Kalau mockup dan dokumen ini berbeda, mockup yang benar, lalu dokumen ini diperbarui.
+Dokumen acuan desain untuk AEGIS, platform SIEM + AI untuk pemilik server kecil. Ditulis dari mockup AEGIS baseline yang sudah difiksasi. Kalau mockup dan dokumen ini berbeda, mockup yang benar, lalu dokumen ini diperbarui.
 
 Pemilik: Fayza Lathifah Humam (UI/UX), Kelompok 6 PBKK, Teknik Informatika ITS.
 

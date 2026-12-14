@@ -1,9 +1,10 @@
 @php
     $firstName = \Illuminate\Support\Str::before(trim(preg_replace('/\s*\(.*\)/', '', auth()->user()->name)), ' ');
-    // Arriving from "Tanya AI" on another page: the question plus what it is about, sent on load.
-    $ask = trim((string) request('tanya'));
-    $ask = mb_strlen($ask) >= 2 ? mb_substr(trim($ask."\n\n".trim((string) request('konteks'))), 0, 4000) : '';
-    $askMode = array_key_exists((string) request('mode'), \App\Support\ChatModes::all()) ? (string) request('mode') : null;
+    // Arriving from "Tanya AI" on another page (ChatSessionController::ask, POST then flashed):
+    // the question plus what it is about, sent on load. Never read from the query string.
+    $flash = session('ask');
+    $ask = is_array($flash) && is_string($flash['question'] ?? null) ? $flash['question'] : '';
+    $askMode = is_array($flash) && is_string($flash['mode'] ?? null) ? $flash['mode'] : null;
 @endphp
 <x-console-layout :wide="true">
     <x-slot name="title">Chat baru</x-slot>

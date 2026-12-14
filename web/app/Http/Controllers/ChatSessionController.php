@@ -7,6 +7,8 @@ use App\Agent\ApprovalLedger;
 use App\Models\ChatMessage;
 use App\Models\ChatSession;
 use App\Models\ToolExecutionLog;
+use App\Support\ChatModes;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
@@ -24,6 +26,23 @@ class ChatSessionController extends Controller
     public function index(Request $request): View
     {
         return view('chat.index', ['sidebarSessions' => $this->sidebarSessions($request)]);
+    }
+
+    /**
+     * "Tanya AI" from another page. The question arrives by POST (CSRF-checked) and is handed to
+     * the new chat through the session, so a link from another site can never start an AI turn.
+     */
+    public function ask(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'tanya' => ['required', 'string', 'min:2', 'max:3000'],
+            'konteks' => ['nullable', 'string', 'max:1000'],
+            'mode' => ['nullable', 'string'],
+        ]);
+        $question = mb_substr(trim(trim($validated['tanya'])."\n\n".trim((string) ($validated['konteks'] ?? ''))), 0, 4000);
+        $mode = array_key_exists((string) ($validated['mode'] ?? ''), ChatModes::all()) ? $validated['mode'] : null;
+
+        return redirect()->route('chat.index')->with('ask', ['question' => $question, 'mode' => $mode]);
     }
 
     public function show(Request $request, int $id): View

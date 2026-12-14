@@ -18,8 +18,11 @@
     ])->filter(fn ($i) => Route::has($i['route']));
     $settings = ['route' => 'profile.edit', 'match' => 'profile.*', 'label' => 'Pengaturan', 'icon' => 'i-gear'];
 
-    // The bell's dot: anything still waiting for the owner.
-    $hasOpen = SecurityAlert::whereBelongsTo($user)->get()
+    // The bell's dot: anything still waiting for the owner. Resolved alerts are skipped in SQL and
+    // the rest are read in chunks only until the first open one.
+    $hasOpen = SecurityAlert::whereBelongsTo($user)
+        ->where(fn ($q) => $q->whereNull('owner_resolution')->orWhere('owner_resolution', SecurityAlert::MARKED_THREAT))
+        ->lazyById(100)
         ->contains(fn ($a) => AlertPresenter::for($a)->needsAction());
 @endphp
 <!DOCTYPE html>

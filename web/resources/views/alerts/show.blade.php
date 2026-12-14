@@ -16,6 +16,7 @@
 
     $severityLevel = fn (?string $s) => match ($s) { 'critical', 'high' => 'tinggi', 'medium' => 'sedang', default => 'rendah' };
     $provider = fn (string $prov) => match (true) {
+        $prov === '' => 'Sumber tidak tercatat',
         str_ends_with($prov, ':logfile') => 'Log',
         str_ends_with($prov, ':nmap') => 'Scan port',
         str_contains($prov, 'nvd') || str_contains($prov, 'cve') => 'Data CVE',
@@ -33,9 +34,13 @@
     $relation = ['agreement' => 'Sumber sepakat', 'conflict' => 'Sumber bertentangan', 'corroboration' => 'Saling menguatkan'];
 
     // Back to the list the owner came from, filters and page included; otherwise the plain list.
+    // Same scheme, host and port as this app, compared part by part (a string prefix would let
+    // http://<host>.evil.test through).
     $previous = url()->previous();
-    $backUrl = parse_url($previous, PHP_URL_PATH) === parse_url(route('alerts.index'), PHP_URL_PATH)
-        && str_starts_with($previous, url('/')) ? $previous : route('alerts.index');
+    $prev = parse_url($previous) ?: [];
+    $list = parse_url(route('alerts.index')) ?: [];
+    $sameOrigin = collect(['scheme', 'host', 'port'])->every(fn ($k) => ($prev[$k] ?? null) === ($list[$k] ?? null));
+    $backUrl = $sameOrigin && ($prev['path'] ?? null) === ($list['path'] ?? null) ? $previous : route('alerts.index');
     $when = \Illuminate\Support\Str::lcfirst($p->timeLabel());
     $meta = collect([
         $p->dispositionLabel() ? 'Kesimpulan AI: '.$p->dispositionLabel() : null,
@@ -86,7 +91,7 @@
 
     <x-ai-summary :text="$p->summary()" :meta="$meta ?: null">
         <x-ai-composer
-            :context="'Tentang alert \u{201C}'.$p->title().'\u{201D} di '.$p->host().' ('.$p->timeLabel().', ID '.$p->alert->alert_id.').'"
+            :context="'Tentang alert “'.$p->title().'” di '.$p->host().' ('.$p->timeLabel().', ID '.$p->alert->alert_id.').'"
             :placeholder="'Tanya AI soal kejadian ini, misalnya: apa yang harus aku lakukan dulu?'"
             :chips="['Kenapa ini berbahaya?', 'Apa yang harus aku lakukan dulu?', 'Buatkan laporan singkat']" />
     </x-ai-summary>
@@ -197,18 +202,18 @@
                     @else Tidak ada yang perlu diperbaiki untuk kejadian ini. @endif
                 </p>
             @else
-                <ul class="items">
-                    @foreach ($actions as $a)
-                        @php([$stateText, $stateAction] = $actionState($a))
-                        <li class="item">
-                            <div>
-                                <span class="item-title">{{ $a['title'] }}</span>
-                                <span class="item-text">{{ $a['execution_result']['output_summary'] ?? $a['rationale'] }}</span>
-                            </div>
-                            <span @class(['item-state', 'is-action' => $stateAction])>{{ $stateText }}</span>
-                        </li>
-                    @endforeach
-                </ul>
+                <div @if ($pending > 0) x-data="approveAction" data-resolve-url="{{ str_replace(['ALERT-PLACEHOLDER', 'ACTION-PLACEHOLDER'], ['__ALERT__', '__ACTION__'], route('api.v1.alerts.actions.resolve', ['alert_id' => 'ALERT-PLACEHOLDER', 'action_id' => 'ACTION-PLACEHOLDER'])) }}"
+                     data-alert-id="{{ $alert->alert_id }}" data-server-id="{{ $alert->server_id }}" @endif>
+                    <ul class="items">
+                        @foreach ($actions as $a)
+                            @php([$stateText, $stateAction] = $actionState($a))
+                            @include('alerts.partials.action-card')
+                        @endforeach
+                    </ul>
+                    @if ($pending > 0)
+                        @include('alerts.partials.approve-dialog')
+                    @endif
+                </div>
             @endif
         </section>
     </div>
@@ -223,9 +228,11 @@
                 </div>
                 <dl class="facts">
                     <dt>Sidik SHA-256</dt><dd class="digest">{{ $ev['artifact_sha256'] }}</dd>
-                    <dt>Sumber</dt><dd class="mono">{{ $ev['provider'] }}</dd>
+                    <dt>Sumber</dt><dd class="mono">{{ $ev['provider'] !== '' ? $ev['provider'] : 'Tidak tercatat' }}</dd>
                     @if (! empty($ev['media_type']))<dt>Jenis isi</dt><dd class="mono">{{ $ev['media_type'] }}</dd>@endif
-                    <dt>Rentang byte</dt><dd>{{ number_format($ev['byte_start'], 0, ',', '.') }} sampai {{ number_format($ev['byte_end'], 0, ',', '.') }}</dd>
+                    @if (is_numeric($ev['byte_start']) && is_numeric($ev['byte_end']))
+                        <dt>Rentang byte</dt><dd>{{ number_format((int) $ev['byte_start'], 0, ',', '.') }} sampai {{ number_format((int) $ev['byte_end'], 0, ',', '.') }}</dd>
+                    @endif
                     <dt>Mendukung</dt><dd>{{ implode(', ', $ev['findings']) }}</dd>
                 </dl>
                 <pre class="codeblock">{{ $ev['excerpt'] ?? 'Isi tidak disertakan di hasil pemeriksaan.' }}</pre>

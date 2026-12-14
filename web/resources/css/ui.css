@@ -1,5 +1,5 @@
 /* AEGIS console UI. Implements design.md (the mockup baseline): tokens §3, components §4.
- * Loaded only by <x-console-layout>; the older pages keep aegis.css. */
+ * The only stylesheet: every page (console, landing, auth, profile) loads it through Vite. */
 @import '@fontsource-variable/inter';
 @import '@fontsource/jetbrains-mono/400.css';
 
@@ -266,6 +266,21 @@ a.kpi-chip:hover { background:rgba(0,0,0,.45) }
 .item-text { display:block; margin-top:3px; color:var(--text-muted); font-size:13px }
 .item-state { flex:none; font-size:13px; color:var(--text-muted); text-align:right }
 .item-state.is-action { color:var(--teal-300) }
+/* Langkah perbaikan cards (#46): approval (Tier 1/2) and advisory (Tier 3) */
+.action-card { display:flex; flex-direction:column; gap:12px; padding:16px 18px; border-radius:var(--radius-md); background:var(--surface-2); border:1px solid var(--border-strong) }
+.action-card.is-approval { border-color:var(--teal-900) }
+.action-card.is-advisory { border-color:rgba(247,144,9,.35) }
+.action-card-head { display:flex; align-items:flex-start; justify-content:space-between; gap:14px }
+.action-card .item-text { margin:0 }
+.action-facts { margin:0; font-size:13px }
+.action-facts .digest { font:12px/1.5 var(--mono); color:var(--text-muted); overflow-wrap:anywhere }
+.action-note { margin:0; font-size:12px }
+.action-card .decision { display:flex; justify-content:flex-end; gap:10px }
+.quoted { color:var(--text-2) }
+.quoted-data { font:13px/1.5 var(--mono); color:var(--text-2); background:var(--bg); border-radius:6px; padding:1px 6px }
+pre.quoted-data { background:none; padding:6px 0 }
+.action-warn { display:flex; gap:10px; align-items:flex-start; padding:10px 14px; border-radius:var(--radius-md); background:var(--amber-bg); color:var(--amber-text); font-size:13px }
+.action-warn .ico { flex:none; width:18px; height:18px; margin-top:1px }
 .integrity { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px }
 
 .decision { display:inline }

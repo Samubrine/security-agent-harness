@@ -78,6 +78,8 @@ class ServerPageTest extends TestCase
         $post(['alias' => 'server-lab', 'address' => '10.0.0.2'])->assertSessionHasErrors('alias');
         $post(['alias' => 'baru', 'address' => 'http://x.test/'])->assertSessionHasErrors('address');
         $post(['alias' => 'baru', 'address' => '169.254.169.254'])->assertSessionHasErrors('address');
+        $post(['alias' => 'baru', 'address' => '10.0.0.2:99999'])->assertSessionHasErrors('address');
+        $post(['alias' => 'baru', 'address' => 'example.com:0'])->assertSessionHasErrors('address');
         $this->assertSame(1, Server::where('user_id', $user->id)->count());
     }
 

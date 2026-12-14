@@ -311,7 +311,7 @@ final class Ed25519ScopeSigner
         // Resolve the nearest existing ancestor and re-append the missing tail, so a path under a
         // directory that does not exist yet is spelled the same way as its existing root
         // (Windows 8.3 short names, symlinks).
-        $path = str_replace('\\', '/', $path);
+        $path = self::collapseDotSegments(str_replace('\\', '/', $path));
         $tail = [];
         $current = $path;
         while (($resolved = realpath($current)) === false) {
@@ -326,6 +326,45 @@ final class Ed25519ScopeSigner
         $resolved = rtrim(str_replace('\\', '/', $resolved), '/');
 
         return $tail === [] ? $resolved : $resolved.'/'.implode('/', $tail);
+    }
+
+    /**
+     * Resolve "." and ".." lexically, so a tail under a directory that does not exist yet cannot
+     * climb out of it ("<root>/missing/../public/key" is "<root>/public/key").
+     */
+    private static function collapseDotSegments(string $path): string
+    {
+        $prefix = '';
+        if (str_starts_with($path, '//')) {
+            // UNC share (\\server\share): keep the double slash.
+            $prefix = '//';
+            $path = ltrim($path, '/');
+        } elseif (preg_match('#^([A-Za-z]:)?/+#', $path, $m) === 1) {
+            $prefix = ($m[1] ?? '').'/';
+            $path = substr($path, strlen($m[0]));
+        } elseif (preg_match('#^[A-Za-z]:#', $path, $m) === 1) {
+            $prefix = $m[0];
+            $path = substr($path, 2);
+        }
+
+        $parts = [];
+        foreach (explode('/', $path) as $segment) {
+            if ($segment === '' || $segment === '.') {
+                continue;
+            }
+            if ($segment === '..') {
+                if ($parts !== [] && end($parts) !== '..') {
+                    array_pop($parts);
+                } elseif ($prefix === '') {
+                    $parts[] = '..';
+                }
+
+                continue;
+            }
+            $parts[] = $segment;
+        }
+
+        return $prefix.implode('/', $parts);
     }
 
     private function rawPublicKeyBase64FromPrivate(string $privateKeyPath): string

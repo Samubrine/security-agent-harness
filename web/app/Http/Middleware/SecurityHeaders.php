@@ -58,10 +58,24 @@ class SecurityHeaders
         }
         $url = trim((string) @file_get_contents(Vite::hotFile()));
         $parts = parse_url($url);
-        if (! isset($parts['scheme'], $parts['host']) || ! in_array($parts['scheme'], ['http', 'https'], true)) {
+        if (! is_array($parts) || ! isset($parts['scheme'], $parts['host']) || ! in_array($parts['scheme'], ['http', 'https'], true)) {
             return ['', ''];
         }
-        $origin = $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '');
+        // The hot file is interpolated into a response header: accept only a loopback host and an
+        // integer port in range, so nothing else can be smuggled into the policy.
+        $host = strtolower($parts['host']);
+        if (! in_array($host, ['127.0.0.1', 'localhost', '[::1]'], true)) {
+            return ['', ''];
+        }
+        $port = '';
+        if (isset($parts['port'])) {
+            $number = (int) $parts['port'];
+            if ($number < 1 || $number > 65535) {
+                return ['', ''];
+            }
+            $port = ':'.$number;
+        }
+        $origin = $parts['scheme'].'://'.$host.$port;
         $socket = ($parts['scheme'] === 'https' ? 'wss' : 'ws').substr($origin, strlen($parts['scheme']));
 
         return [' '.$origin, ' '.$socket];

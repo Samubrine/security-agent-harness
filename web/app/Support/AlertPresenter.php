@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Carbon;
@@ -244,7 +245,8 @@ class AlertPresenter
         foreach ($this->findings() as $finding) {
             foreach ($finding['evidence_refs'] ?? [] as $ref) {
                 $key = ($ref['artifact_sha256'] ?? '').':'.($ref['byte_start'] ?? '').'-'.($ref['byte_end'] ?? '');
-                $rows[$key] ??= $ref + ['findings' => []];
+                // Optional keys default here, so the page renders a partial evidence reference.
+                $rows[$key] ??= $ref + ['artifact_sha256' => '', 'provider' => '', 'byte_start' => null, 'byte_end' => null, 'findings' => []];
                 $rows[$key]['findings'][] = $finding['title'] ?? $finding['id'] ?? '';
             }
         }
@@ -262,6 +264,59 @@ class AlertPresenter
     public function pendingActions(): array
     {
         return array_values(array_filter($this->actions(), fn ($a) => ($a['approval_status'] ?? null) === 'pending'));
+    }
+
+    /**
+     * Tier 3: a step the owner runs themselves. It has no execution path, so the page never offers
+     * an approve or execute button for it (UI-01, GOV-01).
+     *
+     * @param  array<string, mixed>  $action
+     */
+    public static function isAdvisory(array $action): bool
+    {
+        return ($action['approval_status'] ?? null) === 'advisory'
+            || ($action['risk_level'] ?? null) === 'HIGH'
+            || ($action['policy_verdict'] ?? null) === 'deny';
+    }
+
+    /**
+     * Tier 1/2 action waiting for the owner: the only kind that gets Izinkan / Tolak.
+     *
+     * @param  array<string, mixed>  $action
+     */
+    public static function awaitsApproval(array $action): bool
+    {
+        return ($action['approval_status'] ?? null) === 'pending' && ! self::isAdvisory($action);
+    }
+
+    /**
+     * The SHA-256 the approval is bound to (APR-02): the same canonical hash the resolve endpoint
+     * recomputes, so a parameter changed after the page was rendered is refused.
+     *
+     * @param  array<string, mixed>  $action
+     */
+    public function argsHash(array $action): string
+    {
+        return ActionApproval::computeArgsHash(
+            (string) ($action['action_type'] ?? ''),
+            (string) ($action['target_alias'] ?? $this->alert->host_alias),
+            is_array($action['parameters'] ?? null) ? $action['parameters'] : [],
+        );
+    }
+
+    /**
+     * Minutes until a temporary block is rolled back automatically, or null when the action has no
+     * automatic rollback (mirrors ActionApprovalService::resolveRollbackTtlSeconds()).
+     *
+     * @param  array<string, mixed>  $action
+     */
+    public static function rollbackMinutes(array $action): ?int
+    {
+        if (($action['action_type'] ?? null) !== 'block_source_ip') {
+            return null;
+        }
+
+        return (int) ($action['parameters']['duration_minutes'] ?? 60);
     }
 
     /** @return list<array<string, mixed>> */

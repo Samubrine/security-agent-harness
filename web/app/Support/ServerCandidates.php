@@ -42,7 +42,11 @@ final class ServerCandidates
             $add(self::GROUP_LAB, $alias, $ip, 'docker_local', $alias.' · '.$ip);
         }
 
-        $host = Str::slug((string) gethostname()) ?: 'server-ini';
+        // A valid alias: not digits only and at most 64 characters (ServerController::store).
+        $host = rtrim(Str::limit(Str::slug((string) gethostname()), 56, ''), '-');
+        if ($host === '' || ctype_digit($host)) {
+            $host = 'server-ini';
+        }
         $primary = self::primaryAddress();
         $ips = array_values(array_filter(gethostbynamel((string) gethostname()) ?: [], fn ($ip) => ! str_starts_with($ip, '127.')));
         usort($ips, fn ($a, $b) => ($b === $primary) <=> ($a === $primary));
@@ -65,6 +69,8 @@ final class ServerCandidates
                 $alias = $c['alias'].'-'.$n;
             }
             $out[$i]['alias'] = $alias;
+            // Taken from here on, so two addresses of the same host get distinct names.
+            $takenAliases[] = $alias;
         }
 
         return $out;

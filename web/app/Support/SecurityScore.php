@@ -6,6 +6,7 @@ use App\Models\IngestToken;
 use App\Models\SecurityAlert;
 use App\Models\User;
 use Carbon\CarbonInterface;
+use Illuminate\Support\Collection;
 
 /**
  * Skor keamanan on Beranda: how safe the owner's servers are right now, 0 to 100.
@@ -48,6 +49,8 @@ final class SecurityScore
     private function __construct(
         public readonly ?int $value,
         public readonly array $deductions,
+        private readonly ?Collection $alerts = null,
+        private readonly bool $connected = false,
     ) {}
 
     /**
@@ -55,10 +58,20 @@ final class SecurityScore
      */
     public static function for(User $user, ?CarbonInterface $now = null, array $assumeHandled = []): self
     {
-        $now ??= now();
-        $alerts = SecurityAlert::whereBelongsTo($user)->get();
+        return self::compute(
+            SecurityAlert::whereBelongsTo($user)->get(),
+            IngestToken::where('user_id', $user->id)->whereNull('revoked_at')->exists(),
+            $now ?? now(),
+            $assumeHandled,
+        );
+    }
 
-        $connected = IngestToken::where('user_id', $user->id)->whereNull('revoked_at')->exists();
+    /**
+     * @param  Collection<int, SecurityAlert>  $alerts
+     * @param  list<int>  $assumeHandled
+     */
+    private static function compute(Collection $alerts, bool $connected, CarbonInterface $now, array $assumeHandled): self
+    {
         if ($alerts->isEmpty() && ! $connected) {
             return new self(null, []);
         }
@@ -86,7 +99,7 @@ final class SecurityScore
             $deductions[] = ['label' => $recent.' alert dalam 7 hari terakhir', 'points' => $pressure];
         }
 
-        return new self(max(0, 100 - array_sum(array_column($deductions, 'points'))), $deductions);
+        return new self(max(0, 100 - array_sum(array_column($deductions, 'points'))), $deductions, $alerts, $connected);
     }
 
     /**
@@ -101,7 +114,12 @@ final class SecurityScore
             return 0;
         }
 
-        return max(0, (int) self::for($user, $now, $alertIds)->value - $this->value);
+        // Reuses the alerts this score was computed from, so each task costs no extra query.
+        $after = $this->alerts !== null
+            ? self::compute($this->alerts, $this->connected, $now ?? now(), $alertIds)
+            : self::for($user, $now, $alertIds);
+
+        return max(0, (int) $after->value - $this->value);
     }
 
     public function hasValue(): bool

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\ActionApproval;
 use App\Models\SecurityAlert;
 use App\Models\User;
 use App\Support\AlertPresenter;
@@ -193,6 +194,21 @@ class AlertPagesTest extends TestCase
             ->assertSee('Celah bukti: CVE match is unverified');
     }
 
+    public function test_detail_renders_evidence_with_optional_keys_missing(): void
+    {
+        $user = User::factory()->create();
+        $alert = $this->alert($user, 'confirmed_threat_tier3_advisory');
+        $payload = $alert->result_payload;
+        $payload['investigation']['findings'][0]['evidence_refs'] = [['artifact_sha256' => str_repeat('a', 64)]];
+        $alert->update(['result_payload' => $payload]);
+
+        $this->actingAs($user)->get('/alerts/'.$alert->id)
+            ->assertOk()
+            ->assertSee(str_repeat('a', 64))
+            ->assertSee('Sumber tidak tercatat')
+            ->assertDontSee('Rentang byte');
+    }
+
     public function test_queued_alert_shows_raw_siem_lines_until_the_ai_is_done(): void
     {
         $user = User::factory()->create();
@@ -245,5 +261,65 @@ class AlertPagesTest extends TestCase
         $this->actingAs($user)->post('/alerts/'.$filtered->id.'/resolution', ['resolution' => SecurityAlert::MARKED_THREAT])
             ->assertRedirect('/alerts/'.$filtered->id);
         $this->assertSame(SecurityAlert::MARKED_THREAT, $filtered->fresh()->owner_resolution);
+    }
+
+    public function test_triage_decisions_are_audited(): void
+    {
+        $user = User::factory()->create();
+        $filtered = $this->alert($user, 'false_positive');
+
+        $this->actingAs($user)->post('/alerts/'.$filtered->id.'/resolution', ['resolution' => SecurityAlert::MARKED_THREAT])
+            ->assertRedirect('/alerts/'.$filtered->id);
+
+        $this->assertDatabaseHas('audit_logs', [
+            'user_id' => $user->id,
+            'event_type' => 'alert.resolution.updated',
+            'subject_type' => SecurityAlert::class,
+            'subject_id' => (string) $filtered->id,
+        ]);
+    }
+
+    public function test_another_owners_alert_cannot_be_resolved(): void
+    {
+        $owner = User::factory()->create();
+        $alert = $this->alert($owner, 'false_positive');
+
+        $this->actingAs(User::factory()->create())
+            ->post('/alerts/'.$alert->id.'/resolution', ['resolution' => 'resolved'])
+            ->assertNotFound();
+        $this->assertNull($alert->fresh()->owner_resolution);
+    }
+
+    public function test_pending_tier2_actions_get_approve_and_decline_bound_to_their_sha256(): void
+    {
+        $user = User::factory()->create();
+        $alert = $this->alert($user, 'confirmed_threat_awaiting_approval');
+        $action = collect($alert->result_payload['escalation']['proposed_actions'])->firstWhere('action_id', 'act-blk-0042-02');
+        $hash = ActionApproval::computeArgsHash($action['action_type'], $action['target_alias'], $action['parameters']);
+
+        $this->actingAs($user)->get('/alerts/'.$alert->id)->assertOk()
+            ->assertSee('x-data="approveAction"', false)
+            ->assertSee(route('api.v1.alerts.actions.resolve', ['alert_id' => '__ALERT__', 'action_id' => '__ACTION__']), false)
+            ->assertSee('Izinkan')
+            ->assertSee('Tolak')
+            ->assertSee($hash)
+            ->assertSee('198.51.100.44')
+            ->assertSee('setelah 60 menit')
+            ->assertSee('Password akunmu');
+    }
+
+    public function test_tier3_advisory_is_a_copyable_step_with_a_lockout_warning_and_no_execute_button(): void
+    {
+        $user = User::factory()->create();
+        $alert = $this->alert($user, 'confirmed_threat_tier3_advisory');
+
+        $this->actingAs($user)->get('/alerts/'.$alert->id)->assertOk()
+            ->assertSee('Saran, kerjakan sendiri')
+            ->assertSee('Bisa memutus aksesmu ke server.')
+            ->assertSee('Verify key-based login in a separate session before restarting sshd.')
+            ->assertSee('Salin')
+            ->assertDontSee('Izinkan')
+            ->assertDontSee('x-data="approveAction"', false)
+            ->assertDontSee('Password akunmu');
     }
 }
