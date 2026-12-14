@@ -18,6 +18,8 @@ name: sah-app
 
 x-app: &app
   image: sah-app:local
+  # So `docker compose exec web php artisan ...` works as-is.
+  working_dir: /app/web
   build:
     context: .
     dockerfile: docker/Dockerfile

@@ -137,6 +137,28 @@ jobs:
       - name: Run PHPUnit
         run: php artisan test
 
+  # The app image (compose.yaml, #69). Not a required check: it proves the Dockerfile still builds
+  # and the compose file still parses; the safety properties are asserted in test_app_compose.py.
+  docker-image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Validate compose.yaml
+        run: docker compose -f compose.yaml config --quiet
+
+      - name: Build the app image
+        run: docker build -f docker/Dockerfile -t sah-app:ci .
+
+      - name: Smoke-test the image
+        run: |
+          docker run --rm --entrypoint php sah-app:ci /app/web/artisan --version
+          docker run --rm --entrypoint /app/harness/.venv/bin/harness sah-app:ci --help >/dev/null
+          docker run --rm --entrypoint nmap sah-app:ci --version | head -n 1
+          test "$(docker run --rm --entrypoint id sah-app:ci -u)" != 0
+
   package:
     name: Package
     runs-on: ubuntu-latest
