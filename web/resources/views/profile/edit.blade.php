@@ -88,7 +88,7 @@
             {{-- Model AI (#46): the endpoints and keys are set on the server; the owner picks one. Moving
                  from this machine to a remote gateway asks for the password (UI-07, GOV-09). --}}
             <section class="panel" id="model-ai" aria-labelledby="model-ai-title"
-                     x-data="{ chosen: @js($llmChosen), remote: @js($llmRemote), currentRemote: @js($llmProfiles[$llmCurrent]['remote'] ?? true) }">
+                     x-data="{ chosen: @js($llmChosen), remote: @js($llmRemote), currentRemote: @js(\App\Support\LlmProfiles::remote($llmCurrent)) }">
                 <h2 id="model-ai-title">Model AI</h2>
                 <p class="panel-sub">Model yang dipakai Asisten AI, Investigasi, dan pemeriksaan alert milikmu.</p>
                 <form method="POST" action="{{ route('profile.llm') }}">

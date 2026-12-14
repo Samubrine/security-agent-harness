@@ -40,7 +40,7 @@ export default () => ({
         this.error = this.problem(r);
     },
     problem(r) {
-        const code = r.data.error ?? '';
+        const code = r.data?.error ?? '';
         if (code === 'password_confirmation_required') return 'Password salah.';
         if (code === 'password_attempts_exceeded' || r.status === 429) return 'Terlalu sering mencoba. Tunggu sebentar, lalu coba lagi.';
         if (code === 'approval_expired') return 'Permintaan izin ini sudah lewat 15 menit. Minta AI memeriksa ulang kejadian ini.';
@@ -52,6 +52,14 @@ export default () => ({
         if (code === 'invalid_ttl' || code === 'invalid_action_parameters') return 'Isi tindakan ini tidak valid, jadi AEGIS menolak menjalankannya.';
         if (r.status === 419) return 'Sesi sudah habis. Muat ulang halaman ini.';
         if (r.status === 404) return 'Tindakan ini tidak ditemukan. Muat ulang halaman ini.';
+        if (r.status === 422) {
+            const firstFieldError = r.data?.errors && typeof r.data.errors === 'object'
+                ? Object.values(r.data.errors).flat().find((msg) => typeof msg === 'string' && msg.trim() !== '')
+                : null;
+            if (firstFieldError) return firstFieldError;
+            if (typeof r.data?.message === 'string' && r.data.message.trim() !== '') return r.data.message.trim();
+            return 'Permintaan ditolak oleh server AEGIS karena data tidak valid.';
+        }
         if (r.status >= 500) return 'Terjadi kesalahan di server AEGIS. Coba lagi sebentar lagi; kalau tetap gagal, minta pengelola AEGIS memeriksa log-nya.';
         return 'Gagal tersambung ke AEGIS. Periksa koneksimu, lalu coba lagi.';
     },
