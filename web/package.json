@@ -22,7 +22,7 @@
         "@rolldown/binding-win32-x64-msvc": "^1.4.0"
     },
     "dependencies": {
-        "@fontsource-variable/geist": "^5.3.0",
-        "@fontsource-variable/geist-mono": "^5.3.0"
+        "@fontsource-variable/geist": "^5.3.1",
+        "@fontsource-variable/geist-mono": "^5.3.1"
     }
 }
