@@ -1,0 +1,130 @@
+# The app stack: Laravel web UI, queue worker (runs investigations), scheduler, and the Layer 1
+# SIEM collector, all from one image (docker/Dockerfile). Issue #69.
+#
+#   make lab-up                                   # the targets first: this stack joins their network
+#   make app-up                                   # build + start web, queue, scheduler, siem
+#   docker compose exec web bootstrap-lab         # register the lab + issue the collector's tokens
+#   open http://127.0.0.1:8000                    # demo login: test@example.com / password
+#
+# The lab (lab/docker-compose.yml) is deliberately left untouched and started on its own: its
+# guarantees - `internal: true`, no published ports - are asserted by test_eval_metrics.py and are
+# not something an app deployment should be able to loosen.
+#
+# Settings: anything Laravel reads (LLM_API_KEY, LLM_BASE_URL, LLM_MODEL, ...) goes in
+# docker/app.env (see docker/app.env.example). The SAH_* variables below come from the shell or a
+# root .env file.
+
+name: sah-app
+
+x-app: &app
+  image: sah-app:local
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  env_file:
+    - path: docker/app.env
+      required: false
+  environment: &app-env
+    APP_ENV: ${APP_ENV:-local}
+    APP_DEBUG: ${APP_DEBUG:-false}
+    APP_URL: ${APP_URL:-http://127.0.0.1:8000}
+    LOG_CHANNEL: stderr
+    DB_CONNECTION: sqlite
+    DB_DATABASE: /app/web/storage/app/database.sqlite
+    SESSION_DRIVER: database
+    QUEUE_CONNECTION: database
+    CACHE_STORE: database
+    # The deterministic planner works with no model configured; once an LLM is, run with
+    # HARNESS_PLANNER=llm in the shell or root .env (values under `environment:` beat env_file).
+    HARNESS_PLANNER: ${HARNESS_PLANNER:-scripted}
+    # Per-account scopes are signed with the same key the harness verifies against.
+    HARNESS_PRIVATE_KEY: /home/app/.config/security-agent-harness/scope_ed25519_private.pem
+    # Layer 1 event store written by `siem`, read by `log.query` during investigations.
+    HARNESS_EVENTS_DB: /app/harness/runs/siem/events.sqlite
+  restart: unless-stopped
+
+services:
+  web:
+    <<: *app
+    command: ["web"]
+    environment:
+      <<: *app-env
+      SAH_SEED_DEMO: ${SAH_SEED_DEMO:-true}
+    ports:
+      # Loopback by default. A deliberately vulnerable lab is behind this UI: expose it wider
+      # (SAH_WEB_BIND=0.0.0.0) only behind a firewall or VPN you control.
+      - "${SAH_WEB_BIND:-127.0.0.1}:${SAH_WEB_PORT:-8000}:8000"
+    volumes: &app-volumes
+      - storage:/app/web/storage
+      - authority:/home/app/.config/security-agent-harness
+      - siem-data:/app/harness/runs/siem
+      - ./runs/lab-logs:/app/runs/lab-logs:ro
+    networks: &app-networks
+      - default
+      # Live nmap and banner reads need a route to the targets. labnet stays internal: Docker adds
+      # no NAT for it, so joining it gives these containers no new way off the host.
+      - labnet
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/up"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+  queue:
+    <<: *app
+    command: ["queue"]
+    volumes: *app-volumes
+    networks: *app-networks
+    depends_on:
+      web:
+        condition: service_healthy
+
+  scheduler:
+    <<: *app
+    command: ["scheduler"]
+    volumes: *app-volumes
+    networks: *app-networks
+    depends_on:
+      web:
+        condition: service_healthy
+
+  siem:
+    <<: *app
+    command: ["siem"]
+    # The collector watches the *host*: `listen_ports` reads the host's sockets and the drift
+    # rules describe the lab host, so it shares the host network namespace (as the collector did
+    # when it ran directly on the host). It reaches Laravel on the host loopback because the
+    # ingest client only allows plain HTTP to a loopback/RFC 1918 address, never a service name.
+    network_mode: host
+    environment:
+      <<: *app-env
+      SAH_INGEST_URL: ${SAH_INGEST_URL:-http://127.0.0.1:${SAH_WEB_PORT:-8000}/api/v1/alerts/ingest}
+    # `docker logs` / `docker ps` for the lab containers. Mounting the socket read-only does not
+    # restrict the API: this container can do anything the docker group can, which is why it
+    # runs nothing but the read-only collector. DOCKER_GID defaults to `nogroup` (no access);
+    # `make app-up` sets it from the socket.
+    group_add:
+      - "${DOCKER_GID:-65534}"
+    volumes:
+      - authority:/home/app/.config/security-agent-harness:ro
+      - siem-data:/app/harness/runs/siem
+      - ./runs/lab-logs:/app/runs/lab-logs:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  # Laravel storage: SQLite database, generated APP_KEY / approval HMAC secret, run artifacts.
+  storage:
+  # Scope signing keypair and signed lab scope - outside the app tree, as `make scope` keeps them.
+  authority:
+  # Layer 1 SQLite event store.
+  siem-data:
+
+networks:
+  default:
+  labnet:
+    external: true
+    name: sah-lab_labnet

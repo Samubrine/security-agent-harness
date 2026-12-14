@@ -1,0 +1,38 @@
+# Build context for docker/Dockerfile (the app image). Keep secrets, local state and anything the
+# image builds itself out of the context.
+.git
+.github
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/.mypy_cache
+
+# Local state and output: never baked into an image.
+runs
+harness/runs
+harness/.venv
+harness/memory/long_term
+harness/memory/archive
+harness/eval/results
+**/*.sqlite
+**/*.sqlite-journal
+
+# Keys and environment files: the image generates or receives these at run time.
+**/*.pem
+**/*.key
+**/.env
+**/.env.*
+!web/.env.example
+docker/app.env
+
+# Laravel dependencies and build output are produced inside the image.
+web/vendor
+web/node_modules
+web/public/build
+web/public/hot
+web/storage/logs/*
+web/storage/framework/cache/*
+web/storage/framework/sessions/*
+web/storage/framework/views/*
+web/storage/app/*
