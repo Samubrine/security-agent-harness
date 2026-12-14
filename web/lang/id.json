@@ -1,0 +1,5 @@
+{
+    "That question has already been answered.": "Pertanyaan ini sudah dijawab.",
+    "That question is out of date: the conversation has moved on.": "Pertanyaan ini sudah usang karena percakapan sudah berlanjut. Jawab pertanyaan AI yang paling baru.",
+    "The agent stopped with an error. Please try again; details are in the application log.": "Asisten berhenti karena kesalahan. Coba lagi; detailnya ada di log AEGIS."
+}

@@ -255,4 +255,33 @@ class AuthGovernanceHardeningTest extends TestCase
     {
         $this->assertSame(0, Artisan::call('aegis:servers-reverify'));
     }
+
+    public function test_vite_dev_origin_in_csp_is_limited_to_loopback_hosts(): void
+    {
+        $hotFile = storage_path('app/test-vite-csp-hot-host');
+        $this->app['env'] = 'local';
+
+        try {
+            $this->withVite();
+            Vite::useHotFile($hotFile);
+
+            file_put_contents($hotFile, 'http://127.0.0.1:5173');
+            $csp = (string) $this->get('/')->headers->get('Content-Security-Policy');
+            $this->assertStringContainsString('http://127.0.0.1:5173', $csp);
+            $this->assertStringContainsString('ws://127.0.0.1:5173', $csp);
+
+            foreach (['http://evil.test:5173', 'http://127.0.0.1:99999'] as $hot) {
+                file_put_contents($hotFile, $hot);
+                $csp = (string) $this->get('/')->headers->get('Content-Security-Policy');
+                $this->assertStringNotContainsString('evil.test', $csp);
+                $this->assertStringNotContainsString('127.0.0.1', $csp);
+            }
+
+            file_put_contents($hotFile, 'http://127.0.0.1:5173; script-src *');
+            $this->assertStringNotContainsString('script-src *', (string) $this->get('/')->headers->get('Content-Security-Policy'));
+        } finally {
+            $this->app['env'] = 'testing';
+            @unlink($hotFile);
+        }
+    }
 }

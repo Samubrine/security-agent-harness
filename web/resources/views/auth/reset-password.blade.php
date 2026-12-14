@@ -1,43 +1,27 @@
-<x-guest-layout>
-    <x-slot name="title">Choose a new password</x-slot>
-    <x-slot name="heading">Choose a new password</x-slot>
-    <x-slot name="lead">Use a long, unique password.</x-slot>
+<x-auth-layout title="Password baru">
+    <h1>Password baru</h1>
+    <p class="sub">Pakai password yang belum pernah kamu pakai di tempat lain.</p>
 
-    <form method="POST" action="{{ route('password.store') }}" data-validate data-pending="Saving new password">
+    <form method="POST" action="{{ route('password.store') }}">
         @csrf
-
-        <!-- Password Reset Token -->
         <input type="hidden" name="token" value="{{ $request->route('token') }}">
-
-        <!-- Email Address -->
-        <div>
-            <x-input-label for="email" :value="__('Email')" />
-            <x-text-input id="email" class="block mt-1 w-full" type="email" name="email" :value="old('email', $request->email)" required autofocus autocomplete="username" />
-            <x-input-error :messages="$errors->get('email')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="email">Email</label>
+            <input id="email" class="input" type="email" name="email" value="{{ old('email', $request->email) }}" required autocomplete="username"
+                   @error('email') aria-invalid="true" aria-describedby="email-error" @enderror>
+            <x-field-error name="email" />
         </div>
-
-        <!-- Password -->
-        <div class="mt-4">
-            <x-input-label for="password" :value="__('Password')" />
-            <x-text-input id="password" class="block mt-1 w-full" type="password" data-reveal-toggle name="password" required autocomplete="new-password" />
-            <x-input-error :messages="$errors->get('password')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="password">Password baru</label>
+            <x-password-input id="password" name="password" autocomplete="new-password" placeholder="Minimal 15 karakter" autofocus />
+            <p class="muted" style="margin:0;font-size:13px">Minimal 15 karakter. Boleh berupa kalimat; password yang pernah bocor ditolak.</p>
+            <x-field-error name="password" />
         </div>
-
-        <!-- Confirm Password -->
-        <div class="mt-4">
-            <x-input-label for="password_confirmation" :value="__('Confirm Password')" />
-
-            <x-text-input id="password_confirmation" class="block mt-1 w-full"
-                                type="password"
-                                name="password_confirmation" required autocomplete="new-password" />
-
-            <x-input-error :messages="$errors->get('password_confirmation')" class="mt-2" />
+        <div class="field" style="margin-bottom:28px">
+            <label class="label" for="password_confirmation">Ulangi password baru</label>
+            <x-password-input id="password_confirmation" name="password_confirmation" autocomplete="new-password" placeholder="Tulis sekali lagi" />
+            <x-field-error name="password_confirmation" />
         </div>
-
-        <div class="flex items-center justify-end mt-4">
-            <x-primary-button>
-                {{ __('Reset Password') }}
-            </x-primary-button>
-        </div>
+        <button type="submit" class="btn btn-primary btn-block">Simpan password</button>
     </form>
-</x-guest-layout>
+</x-auth-layout>

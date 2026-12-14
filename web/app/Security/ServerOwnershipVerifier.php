@@ -330,8 +330,8 @@ final class ServerOwnershipVerifier
      */
     public static function isLocalOrDockerAddress(string $address): bool
     {
-        [$host] = self::splitHostPort(strtolower(trim($address)), 80);
-        if ($host === '') {
+        [$host, $port] = self::splitHostPort(strtolower(trim($address)), 80);
+        if ($host === '' || $port < 1 || $port > 65535) {
             return false;
         }
 
@@ -352,8 +352,8 @@ final class ServerOwnershipVerifier
      */
     public static function isAllowedExternalAddress(string $address): bool
     {
-        [$host] = self::splitHostPort(strtolower(trim($address)), 443);
-        if ($host === '') {
+        [$host, $port] = self::splitHostPort(strtolower(trim($address)), 443);
+        if ($host === '' || $port < 1 || $port > 65535) {
             return false;
         }
 

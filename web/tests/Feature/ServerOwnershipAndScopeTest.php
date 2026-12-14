@@ -537,4 +537,15 @@ class ServerOwnershipAndScopeTest extends TestCase
         $this->expectException(HarnessException::class);
         HarnessRunner::fromConfig()->scopePath();
     }
+
+    public function test_dot_segments_through_a_missing_directory_cannot_escape_key_isolation(): void
+    {
+        // A key path that walks through a folder that does not exist yet and back out with ".."
+        // still lands inside public/, so it must be refused (PR #65 review). Windows realpath()
+        // already collapses ".." lexically; on Linux (CI) only collapseDotSegments() catches it.
+        $this->expectException(RuntimeException::class);
+        app(Ed25519ScopeSigner::class)->assertPrivateKeyOutsideWebRoot(
+            base_path('does-not-exist-'.uniqid().'/../public/scope_private.pem')
+        );
+    }
 }
