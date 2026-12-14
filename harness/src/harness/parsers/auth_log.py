@@ -37,13 +37,15 @@ _SYSDLOG = re.compile(
 )
 #: An IPv4 or IPv6 address as sshd prints it (``::1``, ``2001:db8::5``, ``::ffff:10.0.0.1``).
 _ADDR = r"\d{1,3}(?:\.\d{1,3}){3}|(?=[0-9A-Fa-f.]*:)[0-9A-Fa-f:.]+"
-#: A user name may contain spaces, so it is matched lazily up to `` from <address> port <n>``.
+#: A user name may contain spaces (or even ``from <ip> port <n>``), so match it greedily and
+#: anchor the real client IP/port to the end of the sshd message.
 _FAILED = re.compile(
-    rf"Failed password for (?:invalid user )?(?P<user>.+?) from (?P<ip>{_ADDR}) port (\d+)"
+    rf"Failed password for (?:invalid user )?(?P<user>.+) from (?P<ip>{_ADDR}) port (?P<port>\d+)"
+    r"(?: ssh\d*(?::.*|\s+\[preauth\])?)?\s*$"
 )
 _ACCEPTED = re.compile(
-    rf"Accepted (?P<method>password|publickey|keyboard-interactive) for (?P<user>.+?) from "
-    rf"(?P<ip>{_ADDR}) port (\d+)"
+    rf"Accepted (?P<method>password|publickey|keyboard-interactive) for (?P<user>.+) from "
+    rf"(?P<ip>{_ADDR}) port (?P<port>\d+)(?: ssh\d*(?::.*|\s+\[preauth\])?)?\s*$"
 )
 
 _MONTHS = {

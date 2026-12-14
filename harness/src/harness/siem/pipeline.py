@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from harness.models import EvidenceGap
-from harness.siem.alerts import build_payload
+from harness.siem.alerts import MAX_EXCERPT_LINES, build_payload
 from harness.siem.collectors import FileTailer, overflow_record
 from harness.siem.events import RawRecord, SiemEvent, iso
 from harness.siem.normalize import decode
@@ -123,7 +123,9 @@ class Pipeline:
                     alerts_new.append(row)
                     result.alerts_new.append(row.alert_id)
                 else:
-                    alerts_update[row.alert_id] = row
+                    alerts_update[row.alert_id] = _merge_update_row(
+                        alerts_update.get(row.alert_id), row
+                    )
         result.alerts_updated = len(alerts_update)
         state[ENGINE_STATE_KEY] = self.engine.snapshot()
         result.stored = self.store.commit(
@@ -160,6 +162,37 @@ class Pipeline:
             event_ids=list(alert.event_ids),
             payload=payload,
         )
+
+
+def _merge_update_row(prev: AlertRow | None, row: AlertRow) -> AlertRow:
+    """Keep excerpt lines from every folded update of an alert within one batch."""
+    if prev is None:
+        return row
+    prev_excerpt = list(prev.payload.get("evidence_context", {}).get("raw_excerpt", []))
+    new_excerpt = list(row.payload.get("evidence_context", {}).get("raw_excerpt", []))
+    payload = dict(row.payload)
+    ctx = dict(payload.get("evidence_context", {}))
+    ctx["raw_excerpt"] = (prev_excerpt + new_excerpt)[-MAX_EXCERPT_LINES:]
+    payload["evidence_context"] = ctx
+    return AlertRow(
+        alert_id=row.alert_id,
+        rule_id=row.rule_id,
+        rule_name=row.rule_name,
+        category=row.category,
+        severity=row.severity,
+        host=row.host,
+        entity=row.entity,
+        first_seen=row.first_seen,
+        last_seen=row.last_seen,
+        event_count=row.event_count,
+        status=row.status,
+        event_ids=row.event_ids,
+        payload=payload,
+        sent_at=row.sent_at,
+        send_attempts=row.send_attempts,
+        last_status=row.last_status,
+        last_error=row.last_error,
+    )
 
 
 def replay_file(

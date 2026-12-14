@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from harness.siem.collectors import (
     BoundedQueue,
@@ -24,6 +24,7 @@ from harness.siem.collectors import (
     _Snapshotter,
 )
 from harness.siem.config import SiemConfig, SourceConfig
+from harness.siem.events import RawRecord
 from harness.siem.ingest import IngestClient, IngestRouter, IngestSender
 from harness.siem.pipeline import Pipeline
 from harness.siem.rules import load_rules
@@ -141,25 +142,45 @@ class Monitor:
     def _collect_loop(self, source: SourceConfig, collector: Collector) -> None:
         while not self.stop_event.is_set():
             try:
-                before = collector.position()
-                records = collector.poll()
-                for index, record in enumerate(records):
-                    if not self.queue.try_put(record):
-                        # Full: rewind to just after the last record that was queued, so the
-                        # next poll reads this one and the rest again instead of skipping them.
-                        queued = records[index - 1].cursor if index else before
-                        if isinstance(collector, _Snapshotter):
-                            queued = before  # a diff is all-or-nothing
-                        collector.rewind(queued)
-                        log.warning("%s: queue full, will re-read from the saved cursor",
-                                    source.id)
-                        break
-                notes = getattr(collector, "notes", None)
-                while notes:
-                    log.warning("%s: %s", source.id, notes.pop(0))
+                self._poll_once(source, collector)
             except Exception:  # noqa: BLE001 - a broken source must not stop the others
                 log.exception("collector %s failed", source.id)
             self.stop_event.wait(source.poll_seconds)
+
+    def _poll_once(self, source: SourceConfig, collector: Collector) -> None:
+        before = collector.position()
+        records = collector.poll()
+        for index, record in enumerate(records):
+            if not self.queue.try_put(record):
+                # Full: rewind to just after the last record that was queued, so the next poll
+                # reads this one and the rest again instead of skipping them.
+                queued = self._rewind_cursor(collector, before, records, index)
+                collector.rewind(queued)
+                log.warning("%s: queue full, will re-read from the saved cursor", source.id)
+                break
+        notes = getattr(collector, "notes", None)
+        while notes:
+            log.warning("%s: %s", source.id, notes.pop(0))
+
+    @staticmethod
+    def _rewind_cursor(collector: Collector, before: Any,
+                       records: list[RawRecord], index: int) -> Any:
+        if isinstance(collector, _Snapshotter):
+            if index == 0:
+                return before
+            prev_cursor = records[index - 1].cursor
+            if isinstance(prev_cursor, dict) and "previous" in prev_cursor:
+                return prev_cursor["previous"]
+            return before
+        if (
+            isinstance(collector, DockerLogCollector)
+            and index == 0
+            and (before is None or "ts_ns" not in before)
+        ):
+            first_cursor = records[0].cursor
+            if isinstance(first_cursor, dict) and "ts" in first_cursor and "ts_ns" in first_cursor:
+                return {"ts": first_cursor["ts"], "ts_ns": first_cursor["ts_ns"], "seen": 0}
+        return records[index - 1].cursor if index else before
 
     def _pipeline_loop(self) -> None:
         last_prune = 0.0

@@ -238,10 +238,14 @@ class DetectionEngine:
         self.suppressions = list(suppressions)
         self._windows: dict[tuple[str, str, str], deque[Hit]] = {}
         self._open: dict[tuple[str, str, str], OpenAlert] = {}
+        self._window_source: dict[tuple[str, str, str], str] = {}
+        self._open_source: dict[tuple[str, str, str], str] = {}
         #: Baselines are per (rule, host): one host's ports must not teach another host's.
         self._baseline: dict[tuple[str, str], set[str]] = {}
         self._learn_start: dict[tuple[str, str], float] = {}
         self._rules_by_id = {r.id: r for r in self.rules}
+        self._stream_watermarks: dict[tuple[str, str], float] = {}
+        self._stream_last_gc: dict[tuple[str, str], float] = {}
         self._last_gc = 0.0
         self.watermark = 0.0
         self.suppressed = 0
@@ -249,7 +253,13 @@ class DetectionEngine:
     # ---------------------------------------------------------------- evaluation
     def evaluate(self, event: SiemEvent) -> list[AlertChange]:
         self.watermark = max(self.watermark, event.epoch)
-        if self.watermark - self._last_gc >= GC_INTERVAL_S:
+        stream_key = (event.source_id, event.host)
+        stream_wm = max(self._stream_watermarks.get(stream_key, 0.0), event.epoch)
+        self._stream_watermarks[stream_key] = stream_wm
+        if (
+            self.watermark - self._last_gc >= GC_INTERVAL_S
+            or stream_wm - self._stream_last_gc.get(stream_key, 0.0) >= GC_INTERVAL_S
+        ):
             self._evict_expired()
         changes: list[AlertChange] = []
         for rule in self.rules:
@@ -270,7 +280,7 @@ class DetectionEngine:
         if not matches(rule.selection, event):
             return None
         entity, fields = _entity(rule.group_by, event)
-        hits = self._slide(rule, event.host, entity, event.epoch)
+        hits = self._slide(rule, event.host, entity, event.epoch, source_id=event.source_id)
         hits.append(Hit.of(event))
         key = (rule.id, event.host, entity)
         if self._is_open(rule, key, event.epoch) or len(hits) >= rule.threshold:
@@ -280,7 +290,9 @@ class DetectionEngine:
     def _eval_sequence(self, rule: Rule, event: SiemEvent) -> AlertChange | None:
         if matches(rule.selection, event):
             entity, _ = _entity(rule.group_by, event)
-            self._slide(rule, event.host, entity, event.epoch).append(Hit.of(event))
+            self._slide(rule, event.host, entity, event.epoch, source_id=event.source_id).append(
+                Hit.of(event)
+            )
             return None
         if not matches(rule.followed_by, event):
             return None
@@ -292,19 +304,21 @@ class DetectionEngine:
 
     def _eval_baseline(self, rule: Rule, event: SiemEvent) -> AlertChange | None:
         is_selected = matches(rule.selection, event)
-        if not is_selected and not matches(rule.learn, event):
+        is_learn = matches(rule.learn, event)
+        if not is_selected and not is_learn:
             return None
         entity, fields = _entity(rule.key, event)
         scope = (rule.id, event.host)
         known = self._baseline.setdefault(scope, set())
         start = self._learn_start.setdefault(scope, event.epoch)
-        if matches(rule.learn, event):
-            # Only observations of the *learn* shape teach the baseline. A selected (alerting)
-            # event never does, so an alerted or suppressed value stays "new" until it is seen
-            # as a normal member of the inventory.
+        in_learning = event.epoch < start + rule.learning_seconds
+        if is_learn or (is_selected and in_learning):
+            # Inventory (`learn`) events always teach the baseline; selected (`*_opened` /
+            # `*_started`) events only teach it during the initial learning window so post-learning
+            # alerts stay unlearned until confirmed by an inventory observation.
             known.add(entity)
             return None
-        fire = is_selected and entity not in known and event.epoch >= start + rule.learning_seconds
+        fire = is_selected and entity not in known
         if not fire:
             return None
         return self._raise(rule, event, entity, fields, [Hit.of(event)])
@@ -329,6 +343,7 @@ class DetectionEngine:
             open_alert.count += 1
             if len(open_alert.event_ids) < MAX_ALERT_EVENT_IDS:
                 open_alert.event_ids.append(event.event_id)
+            self._open_source[key] = event.source_id
             return AlertChange("update", rule, open_alert, [Hit.of(event)], fields, event)
         first = min(h.epoch for h in hits)
         ids: list[str] = []
@@ -346,36 +361,59 @@ class DetectionEngine:
             event_ids=ids[:MAX_ALERT_EVENT_IDS],
         )
         self._open[key] = open_alert
+        self._open_source[key] = event.source_id
         return AlertChange("new", rule, open_alert, hits, fields, event)
 
     def _is_open(self, rule: Rule, key: tuple[str, str, str], epoch: float) -> bool:
         current = self._open.get(key)
         return current is not None and epoch - current.last_seen <= rule.dedup_seconds
 
-    def _slide(self, rule: Rule, host: str, entity: str, epoch: float) -> deque[Hit]:
+    def _slide(self, rule: Rule, host: str, entity: str, epoch: float, *,
+               source_id: str | None = None) -> deque[Hit]:
         key = (rule.id, host, entity)
         hits = self._windows.get(key)
         if hits is None:
             hits = self._windows[key] = deque(maxlen=MAX_HITS)
+        if source_id is not None:
+            self._window_source[key] = source_id
         while hits and hits[0].epoch < epoch - rule.window_seconds:
             hits.popleft()
         return hits
 
+    def _watermark_for(self, source_id: str | None, host: str) -> float:
+        if source_id is not None:
+            return self._stream_watermarks.get((source_id, host), self.watermark)
+        return self.watermark
+
     def _evict_expired(self) -> None:
         """Drop windows and open alerts that can no longer influence a decision."""
         self._last_gc = self.watermark
-        for key in [k for k, hits in self._windows.items()
-                    if not hits or self._expired(k[0], hits[-1].epoch, "window_seconds")]:
+        for sk, wm in self._stream_watermarks.items():
+            self._stream_last_gc[sk] = wm
+        for key in [
+            k for k, hits in self._windows.items()
+            if not hits or self._expired(
+                k[0], hits[-1].epoch, "window_seconds",
+                self._watermark_for(self._window_source.get(k), k[1]),
+            )
+        ]:
             del self._windows[key]
-        for key in [k for k, a in self._open.items()
-                    if self._expired(a.rule_id, a.last_seen, "dedup_seconds")]:
+            self._window_source.pop(key, None)
+        for key in [
+            k for k, a in self._open.items()
+            if self._expired(
+                a.rule_id, a.last_seen, "dedup_seconds",
+                self._watermark_for(self._open_source.get(k), a.host),
+            )
+        ]:
             del self._open[key]
+            self._open_source.pop(key, None)
 
-    def _expired(self, rule_id: str, last_epoch: float, attr: str) -> bool:
+    def _expired(self, rule_id: str, last_epoch: float, attr: str, watermark: float) -> bool:
         rule = self._rules_by_id.get(rule_id)
         if rule is None:
             return True
-        return self.watermark - last_epoch > getattr(rule, attr)
+        return watermark - last_epoch > getattr(rule, attr)
 
     # ---------------------------------------------------------------- checkpoint
     def snapshot(self) -> dict[str, Any]:
@@ -384,16 +422,27 @@ class DetectionEngine:
         windows = [
             [rid, host, entity, [[h.epoch, h.event_id, h.raw, h.fields] for h in hits]]
             for (rid, host, entity), hits in self._windows.items()
-            if hits and self.watermark - hits[-1].epoch <= horizon.get(rid, 0)
+            if hits
+            and self._watermark_for(self._window_source.get((rid, host, entity)), host)
+            - hits[-1].epoch <= horizon.get(rid, 0)
         ]
         open_alerts = [
             [a.alert_id, a.rule_id, a.host, a.entity, a.first_seen, a.last_seen, a.count,
              a.event_ids]
-            for a in self._open.values()
-            if self.watermark - a.last_seen <= horizon.get(a.rule_id, 0)
+            for k, a in self._open.items()
+            if self._watermark_for(self._open_source.get(k), a.host) - a.last_seen
+            <= horizon.get(a.rule_id, 0)
         ]
         return {
             "watermark": self.watermark,
+            "stream_watermarks": [[src, host, wm]
+                                  for (src, host), wm in sorted(self._stream_watermarks.items())],
+            "window_sources": [[rid, host, entity, src]
+                               for (rid, host, entity), src in sorted(self._window_source.items())
+                               if (rid, host, entity) in self._windows],
+            "open_sources": [[rid, host, entity, src]
+                             for (rid, host, entity), src in sorted(self._open_source.items())
+                             if (rid, host, entity) in self._open],
             "windows": windows,
             "open": open_alerts,
             "baseline": [[rid, host, sorted(keys)]
@@ -408,6 +457,12 @@ class DetectionEngine:
             return
         self.watermark = float(data.get("watermark", 0.0))
         self.suppressed = int(data.get("suppressed", 0))
+        for src, host, wm in data.get("stream_watermarks", []):
+            self._stream_watermarks[(str(src), str(host))] = float(wm)
+        for rid, host, entity, src in data.get("window_sources", []):
+            self._window_source[(str(rid), str(host), str(entity))] = str(src)
+        for rid, host, entity, src in data.get("open_sources", []):
+            self._open_source[(str(rid), str(host), str(entity))] = str(src)
         for rid, host, entity, hits in data.get("windows", []):
             window: deque[Hit] = deque(maxlen=MAX_HITS)
             window.extend(Hit(float(e), str(i), str(r), dict(f)) for e, i, r, f in hits)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,12 +12,15 @@ from harness.escalation.router import LAYER1_RULE_ROUTES
 from harness.parsers import auth_log
 from harness.siem.collectors import (
     BoundedQueue,
+    DockerLogCollector,
     DockerPsSnapshotter,
     FileTailer,
     ListenPortSnapshotter,
 )
+from harness.siem.config import SiemConfig, SourceConfig
 from harness.siem.events import RawRecord
 from harness.siem.ingest import _is_local
+from harness.siem.monitor import Monitor
 from harness.siem.normalize import decode
 from harness.siem.pipeline import Pipeline
 from harness.siem.rules import DEFAULT_RULES_FILE, DetectionEngine, load_rules
@@ -200,4 +202,215 @@ def test_folded_update_refreshes_the_undelivered_payload(tmp_path: Path) -> None
         (alert,) = store.alerts()
         assert alert.event_count == 12
         assert alert.payload["evidence_context"]["event_count"] == 12
-        assert re.search(r"port 1011", alert.payload["evidence_context"]["raw_excerpt"][-1])
+        excerpt = "\n".join(alert.payload["evidence_context"]["raw_excerpt"])
+        for port in range(1008, 1012):
+            assert f"port {port}" in excerpt
+
+
+def test_folded_updates_in_single_batch_keep_all_excerpts(tmp_path: Path) -> None:
+    rules = [r for r in load_rules() if r.id == "SIEM-SSH-001"]
+    with EventStore(tmp_path / "e.sqlite") as store:
+        pipeline = Pipeline(store, rules=rules)
+        records = [
+            RawRecord(source_id="s", host="h", fmt="auth", origin=f"o{i}",
+                      line=f"Sep 15 08:00:{i:02d} h sshd[1]: Failed password for root from "
+                           f"10.0.0.9 port {1000 + i} ssh2")
+            for i in range(12)
+        ]
+        pipeline.process(records)
+        (alert,) = store.alerts()
+        assert alert.event_count == 12
+        assert len(alert.payload["evidence_context"]["raw_excerpt"]) == 12
+        excerpt = "\n".join(alert.payload["evidence_context"]["raw_excerpt"])
+        for port in range(1000, 1012):
+            assert f"port {port}" in excerpt
+
+
+@pytest.mark.parametrize("line,expected_user,expected_ip,expected_port", [
+    (
+        "Sep 15 08:01:02 h sshd[1]: Failed password for invalid user x from 203.0.113.7 port 1 "
+        "from 10.77.0.44 port 51234 ssh2",
+        "x from 203.0.113.7 port 1",
+        "10.77.0.44",
+        51234,
+    ),
+    (
+        "Sep 15 08:01:02 h sshd[1]: Failed password for x from 203.0.113.7 port 1 "
+        "from 10.77.0.44 port 51235",
+        "x from 203.0.113.7 port 1",
+        "10.77.0.44",
+        51235,
+    ),
+    (
+        "Sep 15 08:01:03 h sshd[2]: Accepted password for x from 203.0.113.7 port 1 "
+        "from 10.77.0.44 port 51330 ssh2",
+        "x from 203.0.113.7 port 1",
+        "10.77.0.44",
+        51330,
+    ),
+    (
+        "Sep 15 08:01:04 h sshd[3]: Accepted publickey for x from 203.0.113.7 port 1 "
+        "from 10.77.0.10 port 40122 ssh2: RSA SHA256:9xK2mZq1",
+        "x from 203.0.113.7 port 1",
+        "10.77.0.10",
+        40122,
+    ),
+])
+def test_auth_regexes_cannot_be_spoofed_by_username_containing_from_ip_port(
+    line: str, expected_user: str, expected_ip: str, expected_port: int
+) -> None:
+    msg = line.split("]: ", 1)[1]
+    match = auth_log._FAILED.search(msg) or auth_log._ACCEPTED.search(msg)
+    assert match is not None
+    assert match.group("user") == expected_user
+    assert match.group("ip") == expected_ip
+    assert int(match.group("port")) == expected_port
+    event = decode(RawRecord(source_id="s", host="h", fmt="auth", line=line))
+    assert event.get("user.name") == expected_user
+    assert event.get("source.ip") == expected_ip
+    assert event.get("source.port") == expected_port
+
+
+def test_baseline_learns_selected_diffs_within_learning_window(tmp_path: Path) -> None:
+    states = [
+        "c1\tweb\tnginx:1\t80/tcp\n",
+        "c1\tweb\tnginx:1\t80/tcp\nc2\tapi\tapp:1\t8080/tcp\n",
+        "c1\tweb\tnginx:1\t80/tcp\n",
+        "c1\tweb\tnginx:1\t80/tcp\nc2\tapi\tapp:1\t8080/tcp\n",
+        "c1\tweb\tnginx:1\t80/tcp\nc2\tapi\tapp:1\t8080/tcp\nc3\trogue\talpine\t\n",
+    ]
+    snap = DockerPsSnapshotter("ps", "docker-host",
+                               runner=lambda argv, t: (0, states.pop(0), ""))
+    rules = [r for r in load_rules() if r.id == "SIEM-DRIFT-002"]
+    engine = DetectionEngine(rules)
+    t0 = datetime(2026, 9, 15, 8, 0, tzinfo=UTC)
+
+    def poll_at(minutes: int) -> list[str]:
+        recs = snap.poll()
+        changes = []
+        for rec in recs:
+            preset = dict(rec.preset or {})
+            preset["@timestamp"] = t0 + timedelta(minutes=minutes)
+            ev = decode(RawRecord(
+                source_id=rec.source_id, line=rec.line, fmt=rec.fmt, host=rec.host,
+                received_at=t0 + timedelta(minutes=minutes), preset=preset,
+            ))
+            changes.extend(engine.evaluate(ev))
+        return [c.alert.entity for c in changes]
+
+    assert poll_at(0) == []  # initial inventory: c1 (container_running)
+    assert poll_at(2) == []  # c2 starts inside 600s learning window (container_started) -> learned
+    assert poll_at(15) == []  # c2 stopped after learning window
+    assert poll_at(16) == []  # c2 restarted after learning window -> already learned, no alert
+    assert poll_at(17) == ["container.name=rogue|container.image.name=alpine"]
+
+
+def test_lagging_or_replaying_source_is_not_evicted_by_live_source() -> None:
+    rules = [r for r in load_rules() if r.id == "SIEM-SSH-001"]
+    engine = DetectionEngine(rules)
+
+    def ssh_fail(source: str, host: str, at: datetime, ip: str, idx: int) -> object:
+        return decode(RawRecord(
+            source_id=source, host=host, fmt="auth", origin=f"{source}:{idx}", received_at=at,
+            line=f"{at.strftime('%b %d %H:%M:%S')} {host} sshd[1]: Failed password for root "
+                 f"from {ip} port {2000 + idx} ssh2",
+        ))
+
+    live_base = datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC)
+    replay_base = datetime(2026, 9, 15, 8, 0, 0, tzinfo=UTC)
+
+    # Live source advances global watermark and triggers GC.
+    engine.evaluate(ssh_fail("live", "h", live_base, "10.0.0.1", 0))
+    # Replaying source on same host starts an 8-event burst 4 hours behind live.
+    for i in range(4):
+        assert engine.evaluate(ssh_fail("replay", "h", replay_base + timedelta(seconds=i),
+                                        "10.0.0.9", i)) == []
+    # Live source triggers GC again mid-burst; replay's window must survive.
+    engine.evaluate(ssh_fail("live", "h", live_base + timedelta(minutes=2), "10.0.0.1", 1))
+    for i in range(4, 7):
+        assert engine.evaluate(ssh_fail("replay", "h", replay_base + timedelta(seconds=i),
+                                        "10.0.0.9", i)) == []
+    fired = engine.evaluate(ssh_fail("replay", "h", replay_base + timedelta(seconds=7),
+                                     "10.0.0.9", 7))
+    assert [c.kind for c in fired] == ["new"]
+    # Live source triggers GC again; replay's open alert still folds.
+    engine.evaluate(ssh_fail("live", "h", live_base + timedelta(minutes=4), "10.0.0.1", 2))
+    folded = engine.evaluate(ssh_fail("replay", "h", replay_base + timedelta(seconds=8),
+                                      "10.0.0.9", 8))
+    assert [c.kind for c in folded] == ["update"]
+    # When replay itself advances past dedup_seconds + window_seconds, its state is evicted.
+    engine.evaluate(ssh_fail("replay", "h", replay_base + timedelta(hours=1), "10.0.0.2", 99))
+    assert ("SIEM-SSH-001", "h", "source.ip=10.0.0.9") not in engine._windows
+    assert ("SIEM-SSH-001", "h", "source.ip=10.0.0.9") not in engine._open
+
+
+def test_monitor_snapshotter_overflow_at_nonzero_index_does_not_reemit_queued_diffs(
+    tmp_path: Path,
+) -> None:
+    states = [
+        "c1\ta\timg\t\n",
+        "c1\ta\timg\t\nc2\tb\timg\t\nc3\tc\timg\t\n",
+        "c1\ta\timg\t\nc2\tb\timg\t\nc3\tc\timg\t\n",
+    ]
+    snap = DockerPsSnapshotter("ps", "h", runner=lambda argv, t: (0, states.pop(0), ""))
+    snap.poll()  # initial inventory: {c1}
+
+    config = SiemConfig(db_path=str(tmp_path / "e.sqlite"))
+    monitor = Monitor(config)
+    try:
+        monitor.queue = BoundedQueue(maxsize=1, put_timeout_s=0.0)
+        src = SourceConfig(id="ps", type="docker_ps", host_alias="h")
+        # Poll 2 produces [c2, c3]: c2 fits in queue (maxsize=1), c3 overflows at index=1.
+        monitor._poll_once(src, snap)
+        assert monitor.queue.qsize() == 1
+        assert snap.position() is not None
+        assert set(snap.position()) == {"c1", "c2"}  # type: ignore[arg-type]
+
+        # Drain c2 and poll again: only c3 is emitted (c2 is not re-emitted).
+        first_batch = monitor.queue.get_batch(10, 0.01)
+        assert [r.preset["container.name"] for r in first_batch] == ["b"]  # type: ignore[index]
+        monitor._poll_once(src, snap)
+        second_batch = monitor.queue.get_batch(10, 0.01)
+        assert [r.preset["container.name"] for r in second_batch] == ["c"]  # type: ignore[index]
+        assert set(snap.position()) == {"c1", "c2", "c3"}  # type: ignore[arg-type]
+    finally:
+        monitor.store.close()
+
+
+def test_monitor_docker_logs_first_poll_overflow_at_zero_rewinds_to_since_cursor(
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+    outputs = [
+        "2026-12-13T08:31:01.5Z line-a\n2026-12-13T08:31:02.5Z line-b\n",
+        "2026-12-13T08:31:01.5Z line-a\n2026-12-13T08:31:02.5Z line-b\n"
+        "2026-12-13T08:31:03.0Z line-c\n",
+    ]
+
+    def runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+        calls.append(argv)
+        return 0, outputs[len(calls) - 1], ""
+
+    collector = DockerLogCollector("d", "app", "h", runner=runner)
+    config = SiemConfig(db_path=str(tmp_path / "e.sqlite"))
+    monitor = Monitor(config)
+    try:
+        monitor.queue = BoundedQueue(maxsize=1, put_timeout_s=0.0)
+        # Fill the queue so index=0 overflows on the first poll (before is None).
+        assert monitor.queue.try_put(RawRecord("other", "pad", "raw", "h"))
+        src = SourceConfig(id="d", type="docker_logs", container="app", host_alias="h")
+        monitor._poll_once(src, collector)
+        assert collector.cursor == {
+            "ts": "2026-12-13T08:31:01.5Z",
+            "ts_ns": collector.cursor["ts_ns"],  # type: ignore[index]
+            "seen": 0,
+        }
+        monitor.queue.get_batch(10, 0.01)
+        monitor.queue = BoundedQueue(maxsize=10, put_timeout_s=0.01)
+        monitor._poll_once(src, collector)
+        # Second poll used --since instead of --tail and replayed line-a, line-b, and line-c.
+        assert "--since" in calls[1] and "--tail" not in calls[1]
+        drained = monitor.queue.get_batch(10, 0.01)
+        assert [r.line.split()[-1] for r in drained] == ["line-a", "line-b", "line-c"]
+    finally:
+        monitor.store.close()

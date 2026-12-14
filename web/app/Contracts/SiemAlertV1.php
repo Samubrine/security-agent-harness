@@ -104,8 +104,8 @@ final readonly class SiemAlertV1
             throw new InvalidArgumentException('evidence_context.raw_excerpt must contain 1..20 lines.');
         }
         foreach ($excerpt as $line) {
-            if (! is_string($line) || strlen($line) > 2048) {
-                throw new InvalidArgumentException('evidence_context.raw_excerpt lines must be strings of at most 2048 bytes.');
+            if (! is_string($line) || mb_strlen($line, 'UTF-8') > 2048) {
+                throw new InvalidArgumentException('evidence_context.raw_excerpt lines must be strings of at most 2048 characters.');
             }
         }
 
@@ -114,7 +114,7 @@ final readonly class SiemAlertV1
             throw new InvalidArgumentException('actor must be an object or null.');
         }
         $metadata = $payload['metadata'] ?? null;
-        if ($metadata !== null && ! is_array($metadata)) {
+        if ($metadata !== null && (! is_array($metadata) || ($metadata !== [] && array_is_list($metadata)))) {
             throw new InvalidArgumentException('metadata must be an object or null.');
         }
 

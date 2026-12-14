@@ -41,7 +41,7 @@ jobs:
           sha256sum --check --strict SHA256SUMS.txt
           # Nothing may ship that the checksum file does not cover.
           for f in *; do
-            [ "$f" = SHA256SUMS.txt ] || grep -q " \*\?${f}\$" SHA256SUMS.txt || { echo "::error::$f is not covered by SHA256SUMS.txt"; exit 1; }
+            [ "$f" = SHA256SUMS.txt ] || awk '{sub(/^\*/, "", $2); print $2}' SHA256SUMS.txt | grep -Fxq -- "$f" || { echo "::error::$f is not covered by SHA256SUMS.txt"; exit 1; }
           done
 
       - name: Create or update the GitHub release

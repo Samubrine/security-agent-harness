@@ -400,17 +400,25 @@ class _Snapshotter:
         now = datetime.now(UTC)
         out: list[RawRecord] = []
         if self.previous is None:
-            for _key, fields in sorted(current.items()):
-                out.append(self._record(self.inventory_action, fields, now, kind="state"))
+            running: dict[str, dict[str, Any]] = {}
+            for key, fields in sorted(current.items()):
+                running[key] = fields
+                out.append(self._record(self.inventory_action, fields, now, kind="state",
+                                        cursor={"previous": dict(running)}))
         else:
+            running = dict(self.previous)
             for key in sorted(set(current) - set(self.previous)):
-                out.append(self._record(self.added_action, current[key], now))
+                running[key] = current[key]
+                out.append(self._record(self.added_action, current[key], now,
+                                        cursor={"previous": dict(running)}))
             for key in sorted(set(self.previous) - set(current)):
-                out.append(self._record(self.removed_action, self.previous[key], now))
+                running.pop(key, None)
+                out.append(self._record(self.removed_action, self.previous[key], now,
+                                        cursor={"previous": dict(running)}))
         self.previous = current
         if out:
-            # The last record carries the inventory as its cursor, so the pipeline persists it in
-            # the same transaction as the events it produced.
+            # The last record carries the full current inventory as its cursor, so the pipeline
+            # persists it in the same transaction as the events it produced.
             last = out[-1]
             out[-1] = RawRecord(
                 source_id=last.source_id, line=last.line, fmt=last.fmt, host=last.host,
@@ -432,13 +440,14 @@ class _Snapshotter:
     category = "host"
 
     def _record(self, action: str, fields: dict[str, Any], now: datetime, *,
-                kind: str = "event") -> RawRecord:
+                kind: str = "event", cursor: dict[str, Any] | None = None) -> RawRecord:
         message = f"{action} " + " ".join(f"{k}={v}" for k, v in sorted(fields.items()))
         return RawRecord(
             source_id=self.source_id,
             line=message,
             fmt="event",
             host=self.host,
+            cursor=cursor,
             received_at=now,
             preset={
                 "@timestamp": now,
