@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Security\ActionApprovalService;
 use App\Services\ActionExecutionService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Process;
 use RuntimeException;
 use Tests\TestCase;
@@ -697,6 +698,134 @@ class ActionExecutionTest extends TestCase
         Process::assertNothingRan();
         $this->assertSame('denied', $receipt['status']);
         $this->assertContains('approval_hmac_secret_missing', $receipt['policy_reasons']);
+        // #60: Missing HMAC secret must refuse BEFORE claiming so the approval is not burned.
+        $this->assertNull($approval->fresh()->execution_result);
+    }
+
+    public function test_user_scope_missing_does_not_leak_temp_files(): void
+    {
+        Process::fake();
+        config()->set('agent.harness.allow_shared_lab_scope_fallback', false);
+        config()->set('agent.harness.user_scopes_dir', storage_path('app/test-empty-scopes-60'));
+
+        $workDir = storage_path('app/harness-actions');
+        if (is_dir($workDir)) {
+            foreach (glob($workDir.DIRECTORY_SEPARATOR.'*.json') ?: [] as $stale) {
+                @unlink($stale);
+            }
+        }
+
+        $alert = $this->createAlertWithTier2AndTier3Actions();
+        $approval = ActionApproval::create([
+            'user_id' => $alert->user_id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'action_id' => 'act-blk-0001',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+            'args_hash' => str_repeat('a', 64),
+            'prompt_shown' => 'Block 198.51.100.44',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now(),
+            'password_confirmed_at' => now(),
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $receipt = app(ActionExecutionService::class)->executeApproved($alert, 'act-blk-0001', $approval, dryRun: true);
+
+        Process::assertNothingRan();
+        $this->assertSame('denied', $receipt['status']);
+        $this->assertContains('user_scope_missing', $receipt['policy_reasons']);
+        $this->assertSame([], glob($workDir.DIRECTORY_SEPARATOR.'*.json') ?: []);
+    }
+
+    public function test_reap_stale_approval_claims_command_recovers_stuck_executing_and_rolling_back_claims(): void
+    {
+        $alert = $this->createAlertWithTier2AndTier3Actions();
+
+        $staleApproval = ActionApproval::create([
+            'user_id' => $alert->user_id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'action_id' => 'act-blk-0001',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+            'args_hash' => str_repeat('a', 64),
+            'prompt_shown' => 'Stale claim',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now()->subMinutes(20),
+            'password_confirmed_at' => now()->subMinutes(20),
+            'expires_at' => now()->subMinutes(5),
+            'execution_result' => [
+                'status' => 'executing',
+                'claimed_at' => now()->utc()->subMinutes(15)->toIso8601String(),
+            ],
+        ]);
+
+        $freshApproval = ActionApproval::create([
+            'user_id' => $alert->user_id,
+            'security_alert_id' => $alert->id,
+            'alert_id' => $alert->alert_id,
+            'action_id' => 'act-blk-0002',
+            'action_type' => 'block_source_ip',
+            'target_alias' => 'lab-web-01',
+            'parameters' => $alert->result_payload['escalation']['proposed_actions'][0]['parameters'],
+            'args_hash' => str_repeat('b', 64),
+            'prompt_shown' => 'Fresh claim',
+            'rollback_ttl_seconds' => 3600,
+            'decision' => 'approved',
+            'decided_at' => now()->subMinutes(2),
+            'password_confirmed_at' => now()->subMinutes(2),
+            'expires_at' => now()->addMinutes(13),
+            'execution_result' => [
+                'status' => 'executing',
+                'claimed_at' => now()->utc()->subMinutes(2)->toIso8601String(),
+            ],
+        ]);
+
+        $alert->update([
+            'action_receipts' => [
+                [
+                    'rollback_id' => 'rbk-claim-stale001',
+                    'receipt_id' => 'rcpt-stale-01',
+                    'action_id' => 'act-blk-0001',
+                    'target_alias' => 'lab-web-01',
+                    'rollback_action' => 'unblock_ip_nftables',
+                    'status' => 'rolling_back',
+                    'claimed_at' => now()->utc()->subMinutes(15)->toIso8601String(),
+                    'dry_run' => true,
+                ],
+                [
+                    'rollback_id' => 'rbk-claim-fresh002',
+                    'receipt_id' => 'rcpt-fresh-02',
+                    'action_id' => 'act-blk-0002',
+                    'target_alias' => 'lab-web-01',
+                    'rollback_action' => 'unblock_ip_nftables',
+                    'status' => 'rolling_back',
+                    'claimed_at' => now()->utc()->subMinutes(2)->toIso8601String(),
+                    'dry_run' => true,
+                ],
+            ],
+        ]);
+
+        $exitCode = Artisan::call('aegis:approvals-reap-stale', ['--minutes' => 10]);
+        $this->assertSame(0, $exitCode);
+
+        $this->assertSame('failed', $staleApproval->fresh()->execution_result['status']);
+        $this->assertContains('worker_claim_stale', $staleApproval->fresh()->execution_result['policy_reasons']);
+        $this->assertSame('executing', $freshApproval->fresh()->execution_result['status']);
+
+        $receipts = $alert->fresh()->action_receipts;
+        $this->assertSame('failed', $receipts[0]['status']);
+        $this->assertContains('worker_rollback_claim_stale', $receipts[0]['policy_reasons']);
+        $this->assertSame('rolling_back', $receipts[1]['status']);
+
+        $this->assertDatabaseHas('audit_logs', ['event_type' => 'action.execution.stale_failed']);
+        $this->assertDatabaseHas('audit_logs', ['event_type' => 'action.rollback.stale_failed']);
     }
 
     public function test_failed_password_attempts_throttle_independently_of_per_alert_resolve_bucket(): void
