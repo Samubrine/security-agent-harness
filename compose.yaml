@@ -30,6 +30,9 @@ x-app: &app
     APP_ENV: ${APP_ENV:-local}
     APP_DEBUG: ${APP_DEBUG:-false}
     APP_URL: ${APP_URL:-http://127.0.0.1:8000}
+    # Behind a reverse proxy (HTTPS domain -> this port) set APP_URL to the public URL and
+    # APP_FORCE_URL=true, so assets, forms and redirects use it instead of the upstream address.
+    APP_FORCE_URL: ${APP_FORCE_URL:-false}
     LOG_CHANNEL: stderr
     DB_CONNECTION: sqlite
     DB_DATABASE: /app/web/storage/app/database.sqlite

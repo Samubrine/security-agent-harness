@@ -155,7 +155,8 @@ the database; all of it persists in named volumes. The UI binds to loopback unle
 socket (it runs in the host network namespace to watch the host's ports). LLM settings go in
 `docker/app.env` (copy `docker/app.env.example`). The stack never changes the lab: it attaches to
 `sah-lab_labnet` as an external network, so the targets keep `internal: true` and no published
-ports.
+ports. Behind an HTTPS reverse proxy, set `APP_URL=https://your.domain` and `APP_FORCE_URL=true`
+(root `.env`) so assets, forms and redirects use the public URL rather than the upstream address.
 
 #### Manual setup
 

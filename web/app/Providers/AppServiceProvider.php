@@ -38,6 +38,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Validation\Rules\Password;
 
@@ -92,6 +93,7 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         $this->bootSecurityBaseline();
+        $this->applyForcedRootUrl();
 
         // PHP on Windows often ships without a CA bundle (cURL error 60). the root scripts/setup.py downloads
         // one and sets AGENT_CA_BUNDLE, so teammates never have to edit php.ini.
@@ -119,6 +121,22 @@ class AppServiceProvider extends ServiceProvider
     /**
      * Authentication, rate-limit and audit defaults from docs/design/auth-and-ai-governance.md.
      */
+    /**
+     * APP_FORCE_URL: build every URL from APP_URL rather than the incoming request, for a reverse
+     * proxy that rewrites Host to its upstream (see config/app.php `force_url`).
+     */
+    public function applyForcedRootUrl(): void
+    {
+        if (! config('app.force_url')) {
+            return;
+        }
+        $root = rtrim((string) config('app.url'), '/');
+        URL::forceRootUrl($root);
+        if (str_starts_with($root, 'https://')) {
+            URL::forceScheme('https');
+        }
+    }
+
     private function bootSecurityBaseline(): void
     {
         // AUTHN-01..03: length over composition, no rotation, breached-password check (NIST SP 800-63B-4).
