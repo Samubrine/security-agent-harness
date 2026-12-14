@@ -4,6 +4,8 @@ and serial deduplicated alert triage queue (D28, D31, Issue #11).
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -13,7 +15,7 @@ from typing import Literal
 from harness.analysers.rules import corroboration_rules_for
 from harness.escalation.models import SiemAlertPayload
 from harness.models import ScopeFile
-from harness.util import clamp_text, strip_control_chars, utcnow
+from harness.util import strip_control_chars, utcnow
 
 SkillName = Literal["port_scan", "log_analysis", "version_check", "entry_point"]
 
@@ -67,11 +69,36 @@ class RouteDecision:
     corroboration_rules: tuple[str, ...] = field(default_factory=tuple)
 
 
+_UNTRUSTED_TAG_RE = re.compile(r"</?untrusted[-A-Za-z0-9_]*\s*/?>", re.IGNORECASE)
+
+
+def _bound_inline(text: str, limit: int) -> str:
+    """Bound single-line text strictly to `limit` characters without inserting newlines."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3].rstrip() + "..."
+
+
+def _valid_ip_literal(value: str | None) -> str | None:
+    """Return a normalised IP literal if `value` parses as IPv4/IPv6, else None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return str(ipaddress.ip_address(value.strip()))
+    except ValueError:
+        return None
+
+
 def _sanitise(text: str, limit: int = 120) -> str:
     cleaned = strip_control_chars(text)
     for tag in ("<run_digest>", "</run_digest>", "<capability_catalogue>", "</capability_catalogue>"):
         cleaned = cleaned.replace(tag, "")
-    return clamp_text(" ".join(cleaned.split()), limit)
+    cleaned = _UNTRUSTED_TAG_RE.sub("", cleaned)
+    return _bound_inline(" ".join(cleaned.split()), limit)
 
 
 def _fs_aliases(scope: ScopeFile) -> list[str]:
@@ -206,10 +233,12 @@ def route_alert(alert: SiemAlertPayload, scope: ScopeFile) -> RouteDecision:
 
     rule_id = _sanitise(alert.rule.id, 48)
     rule_name = _sanitise(alert.rule.name, 100)
-    src_part = f" from {_sanitise(alert.actor.src_ip, 48)}" if alert.actor and alert.actor.src_ip else ""
+    safe_host = _sanitise(host_alias, 64)
+    src_ip = _valid_ip_literal(alert.actor.src_ip) if alert.actor else None
+    src_part = f" from {src_ip}" if src_ip else ""
     log_part = f" in {_sanitise(alert.evidence_context.log_file, 64)}" if alert.evidence_context.log_file else ""
-    objective = clamp_text(
-        f"Investigate {rule_id} ({rule_name}) on {host_alias}{src_part}{log_part} and verify with artifacts.",
+    objective = _bound_inline(
+        f"Investigate {rule_id} ({rule_name}) on {safe_host}{src_part}{log_part} and verify with artifacts.",
         300,
     )
 

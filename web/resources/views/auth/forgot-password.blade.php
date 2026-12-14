@@ -1,29 +1,18 @@
-<x-guest-layout>
-    <x-slot name="title">Reset your password</x-slot>
-    <x-slot name="heading">Reset your password</x-slot>
-    <x-slot name="lead">Enter your email and we will send a reset link.</x-slot>
+<x-auth-layout title="Lupa password">
+    <h1>Lupa password</h1>
+    <p class="sub">Tulis emailmu. Kami kirim tautan untuk membuat password baru.</p>
 
-    <div class="hint" style="margin-bottom:16px">
-        {{ __('Forgot your password? No problem. Just let us know your email address and we will email you a password reset link that will allow you to choose a new one.') }}
-    </div>
+    @if (session('status'))<p class="notice" role="status">{{ session('status') }}</p>@endif
 
-    <!-- Session Status -->
-    <x-auth-session-status class="mb-4" :status="session('status')" />
-
-    <form method="POST" action="{{ route('password.email') }}" data-validate data-pending="Sending reset link">
+    <form method="POST" action="{{ route('password.email') }}">
         @csrf
-
-        <!-- Email Address -->
-        <div>
-            <x-input-label for="email" :value="__('Email')" />
-            <x-text-input id="email" class="block mt-1 w-full" type="email" name="email" :value="old('email')" required autofocus />
-            <x-input-error :messages="$errors->get('email')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="email">Email</label>
+            <input id="email" class="input" type="email" name="email" value="{{ old('email') }}" required autofocus autocomplete="username"
+                   placeholder="nama@email.com" @error('email') aria-invalid="true" aria-describedby="email-error" @enderror>
+            <x-field-error name="email" />
         </div>
-
-        <div class="flex items-center justify-end mt-4">
-            <x-primary-button>
-                {{ __('Email Password Reset Link') }}
-            </x-primary-button>
-        </div>
+        <button type="submit" class="btn btn-primary btn-block">Kirim tautan</button>
     </form>
-</x-guest-layout>
+    <p class="auth-alt">Sudah ingat? <a class="link" href="{{ route('login') }}">Masuk</a></p>
+</x-auth-layout>

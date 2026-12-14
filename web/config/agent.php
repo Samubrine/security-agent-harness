@@ -43,6 +43,30 @@ return [
         'tool_mode' => env('LLM_TOOL_MODE', 'auto'),
     ],
 
+    // Models the owner can pick in Pengaturan, Model AI (#46). Endpoints and keys stay here; a user
+    // stores only the profile name. A profile without its own base_url, api_key or model takes it
+    // from the 'llm' block above, so an install that sets only LLM_* behaves as before. A remote profile is offered once its API key is set.
+    'llm_default_profile' => env('LLM_PROFILE', 'byok'),
+    'llm_profiles' => [
+        'ollama' => [
+            'label' => 'Lokal (Ollama)',
+            'base_url' => env('LLM_OLLAMA_BASE_URL', 'http://127.0.0.1:11434/v1'),
+            // Ollama ignores the key; a placeholder lets the harness plan with it.
+            'api_key' => env('LLM_OLLAMA_API_KEY', 'ollama'),
+            'model' => env('LLM_OLLAMA_MODEL', 'qwen3:8b'),
+        ],
+        'senopati' => [
+            'label' => 'Senopati (ITS)',
+            'base_url' => env('LLM_SENOPATI_BASE_URL', 'https://senopati.its.ac.id/llm-gateway/v1'),
+            'api_key' => env('LLM_SENOPATI_API_KEY'),
+            'model' => env('LLM_SENOPATI_MODEL', 'qwen3:14b'),
+        ],
+        // No endpoint of its own: BYOK is the 'llm' block above (LLM_BASE_URL, LLM_API_KEY, LLM_MODEL).
+        'byok' => [
+            'label' => env('LLM_LABEL', 'BYOK (OpenAI-compatible)'),
+        ],
+    ],
+
     // Optional CA bundle (PEM) for outgoing HTTPS. Set by the root scripts/setup.py when PHP has none.
     // Automatically falls back to storage/app/cacert.pem without requiring modifications to .env.
     'ca_bundle' => env('AGENT_CA_BUNDLE') ?: (file_exists(storage_path('app/cacert.pem')) ? storage_path('app/cacert.pem') : null),

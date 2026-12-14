@@ -33,7 +33,10 @@ class RegisteredUserController extends Controller
         $request->validate([
             'name' => ['required', 'string', 'max:255'],
             'email' => ['required', 'string', 'lowercase', 'email', 'max:255', 'unique:'.User::class],
-            'password' => ['required', 'confirmed', Rules\Password::defaults()],
+            // Length over composition, plus the breached-password check (AUTHN-01..03, AppServiceProvider).
+            'password' => ['required', Rules\Password::defaults()],
+            // The owner attests they own or administer the servers they will connect.
+            'ownership' => ['accepted'],
         ]);
 
         $user = User::create([

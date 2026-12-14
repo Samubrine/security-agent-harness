@@ -21,11 +21,11 @@ class ChatControllerTest extends TestCase
 
         $this->actingAs($user)->get(route('chat.index'))
             ->assertOk()
-            ->assertSee('Hello, Fayza')
+            ->assertSee('Halo, Fayza')
             ->assertSee('action="'.route('chat.store').'"', false)
             ->assertSee('name="agent_mode"', false)
             ->assertSee('Earlier web server check')
-            ->assertSee('New chat')
+            ->assertSee('Chat baru')
             ->assertDontSee('Is your lab safe?');
     }
 
@@ -35,8 +35,8 @@ class ChatControllerTest extends TestCase
 
         $this->actingAs($user)->get(route('chat.index'))
             ->assertOk()
-            ->assertSee('Hello, Adi')
-            ->assertSee('No chats yet');
+            ->assertSee('Halo, Adi')
+            ->assertSee('Belum ada chat');
     }
 
     public function test_chat_show_lists_own_chats_in_the_sidebar_and_marks_the_open_one(): void
@@ -51,7 +51,7 @@ class ChatControllerTest extends TestCase
             ->assertSee('Other chat')
             ->assertDontSee('Someone else chat')
             ->assertSee('class="sidebar-item active" href="'.route('chat.show', $open->id).'"', false)
-            ->assertDontSee('Hello,');
+            ->assertDontSee('Halo,');
     }
 
     public function test_first_message_starts_a_chat_titled_from_it_and_runs_the_agent(): void
@@ -114,13 +114,13 @@ class ChatControllerTest extends TestCase
 
         $this->actingAs($user)->get(route('chat.show', $session->id))
             ->assertOk()
-            ->assertSee('Suggested questions');
+            ->assertSee('Saran pertanyaan');
 
         ChatMessage::create(['chat_session_id' => $session->id, 'role' => 'user', 'content' => 'Scan the web server.', 'token_count' => 4, 'sequence_number' => 1]);
 
         $this->actingAs($user)->get(route('chat.show', $session->id))
             ->assertOk()
-            ->assertDontSee('Suggested questions');
+            ->assertDontSee('Saran pertanyaan');
     }
 
     public function test_agent_progress_renders_in_the_conversation_not_the_composer(): void

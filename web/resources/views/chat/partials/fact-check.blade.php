@@ -2,9 +2,9 @@
     @php $issues = $check['issues'] ?? []; @endphp
     <div class="fact-check {{ $issues ? 'warn' : 'ok' }}">
         @if ($issues === [])
-            <strong>✓ Fact check:</strong> all {{ $check['checked'] }} checkable {{ \Illuminate\Support\Str::plural('fact', $check['checked']) }} in this answer (CVE ids, CVSS scores, run ids, exploitation claims) match the evidence from {{ $check['artifacts'] }} tool {{ \Illuminate\Support\Str::plural('result', $check['artifacts']) }}.
+            <strong>✓ Cek fakta:</strong> semua {{ $check['checked'] }} fakta yang bisa dicek di jawaban ini (ID CVE, skor CVSS, ID run, klaim eksploitasi) cocok dengan bukti dari {{ $check['artifacts'] }} hasil alat.
         @else
-            <strong>⚠ Fact check:</strong> {{ $check['supported'] }} of {{ $check['checked'] }} checkable facts match the evidence. Not supported:
+            <strong>⚠ Cek fakta:</strong> {{ $check['supported'] }} dari {{ $check['checked'] }} fakta yang bisa dicek cocok dengan bukti. Yang tidak didukung bukti:
             <ul>
                 @foreach ($issues as $issue)
                     <li><code>{{ $issue['claim'] }}</code>: {{ $issue['problem'] }}</li>

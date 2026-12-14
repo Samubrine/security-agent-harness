@@ -11,7 +11,9 @@ judgement rather than sequencing, it is in the wrong file.
 
 from __future__ import annotations
 
+import glob
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -147,6 +149,25 @@ def _sanitise_alert_context(alert_context: Mapping[str, Any] | None) -> dict[str
             actor["src_ip"] = None
         clean["actor"] = actor
     return clean
+
+
+_COMPRESSED_LOG_SUFFIXES = frozenset({".gz", ".bz2", ".xz", ".zst", ".zip"})
+_DATE_IN_NAME = re.compile(r"(\d{4})-?(\d{2})-?(\d{2})")
+
+
+def _is_compressed_log(path: Path) -> bool:
+    return path.suffix.lower() in _COMPRESSED_LOG_SUFFIXES
+
+
+def _rotated_log_sort_key(path: Path) -> tuple[str, float, str]:
+    """Order rotated logs by the date embedded in the name, then mtime (never raw string order)."""
+    match = _DATE_IN_NAME.search(path.name)
+    date = "".join(match.groups()) if match else ""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (date, mtime, path.name)
 
 
 @dataclass
@@ -467,11 +488,11 @@ class InvestigationLoop:
         except ModelClientError as exc:
             # A malformed turn is a failure of this step, not of the run: the model gets another
             # chance, and the budget is what stops a model that never produces valid output.
-            self.budgets.failure()
             self.state.consecutive_failures += 1
             self.events.append("VALIDATION_FAILED", {"scope": "agent_turn", "reason": str(exc)})
-            self._turn_errors = [*self._turn_errors, str(exc)[:300]][-3:]
-            return None if self._failures_exhausted() else {"stop": False, "retry": True, "proposal": None}
+            self._record_turn_error(str(exc))
+            self.budgets.failure()
+            return {"stop": False, "retry": True, "proposal": None}
 
         self.events.append(
             "PLAN_PROPOSED",
@@ -524,8 +545,8 @@ class InvestigationLoop:
             "cite only a hypothesis the model already stated"
         )
 
-    def _failures_exhausted(self) -> bool:
-        return self.state.consecutive_failures >= self.config.budgets.max_consecutive_failures
+    def _record_turn_error(self, message: str) -> None:
+        self._turn_errors = [*self._turn_errors, message[:300]][-3:]
 
     # -- validation ------------------------------------------------------------------------
 
@@ -574,8 +595,9 @@ class InvestigationLoop:
                 "VALIDATION_FAILED",
                 {"scope": "capability_proposal", "capability": proposal.capability, "reason": reason},
             )
-            self.budgets.failure()
+            self._record_turn_error(f"proposal rejected ({proposal.capability}): {reason}")
             self.state.consecutive_failures += 1
+            self.budgets.failure()
             return False
 
         self.budgets.success()
@@ -1271,13 +1293,30 @@ class InvestigationLoop:
         discovered: list[str] = []
         if self.log_files:
             for name in self.log_files:
+                candidate_name = name
                 if root is not None:
                     try:
-                        safe_relpath(root, name)
+                        resolved = safe_relpath(root, name)
                     except ValueError:
                         continue
-                if name not in discovered:
-                    discovered.append(name)
+                    # Dated/rotated logs such as Juice Shop's `access.log.YYYY-MM-DD` are
+                    # reported by Layer 1 FileTailer under the stem `access.log`; resolve to
+                    # the newest matching sibling inside `root` when the bare stem is absent.
+                    if root.is_dir() and not resolved.exists() and "*" not in name:
+                        dated = [
+                            p
+                            for p in resolved.parent.glob(f"{glob.escape(resolved.name)}.*")
+                            if p.is_file() and not p.is_symlink() and not _is_compressed_log(p)
+                        ]
+                        if dated:
+                            rel = max(dated, key=_rotated_log_sort_key).relative_to(root).as_posix()
+                            try:
+                                safe_relpath(root, rel)
+                                candidate_name = rel
+                            except ValueError:
+                                pass
+                if candidate_name not in discovered:
+                    discovered.append(candidate_name)
             if discovered:
                 return tuple(discovered)
 
@@ -1285,7 +1324,9 @@ class InvestigationLoop:
             for path in sorted(root.iterdir()):
                 if not path.is_file() or path.is_symlink():
                     continue
-                if path.suffix.lower() not in {".log", ".txt"}:
+                if _is_compressed_log(path):
+                    continue
+                if path.suffix.lower() not in {".log", ".txt"} and ".log." not in path.name.lower():
                     continue
                 try:
                     safe_relpath(root, path.name)
@@ -1477,6 +1518,8 @@ class InvestigationLoop:
                 "denied": not bad_arguments,
             }
         )
+        if bad_arguments:
+            self._record_turn_error(f"bad arguments ({proposal.capability}): {reason}")
         self.events.append(
             "PROVIDER_REJECTED",
             {"provider": provider_id, "capability": proposal.capability, "reason": reason},

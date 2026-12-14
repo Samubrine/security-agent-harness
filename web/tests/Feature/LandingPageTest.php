@@ -14,28 +14,28 @@ class LandingPageTest extends TestCase
     {
         $this->get('/')
             ->assertOk()
-            ->assertSee('Is your lab safe?')
-            ->assertSee('Port scan')
-            ->assertSee('Log analysis')
-            ->assertSee('Version check')
+            ->assertSee('Server kecil, dijaga seperti punya tim keamanan.')
+            ->assertSee('SIEM mengumpulkan')
+            ->assertSee('AI mengeskalasi')
+            ->assertSee('AI menginvestigasi')
             ->assertSee('href="'.route('login').'"', false)
             ->assertSee('href="'.route('register').'"', false);
     }
 
-    public function test_signed_in_users_get_a_button_into_the_agent_instead(): void
+    public function test_signed_in_users_get_a_button_into_their_alerts_instead(): void
     {
         $this->actingAs(User::factory()->create())->get('/')
             ->assertOk()
-            ->assertSee('href="'.route('chat.index').'"', false)
+            ->assertSee('href="'.route('alerts.index').'"', false)
             ->assertDontSee('href="'.route('register').'"', false);
     }
 
-    public function test_logging_in_goes_straight_to_the_agent(): void
+    public function test_logging_in_lands_on_beranda(): void
     {
         $user = User::factory()->create();
 
         $this->post('/login', ['email' => $user->email, 'password' => 'password'])
             ->assertRedirect(route('dashboard', absolute: false));
-        $this->get(route('dashboard'))->assertRedirect(route('chat.index'));
+        $this->get(route('dashboard'))->assertOk()->assertSee('Selamat');
     }
 }

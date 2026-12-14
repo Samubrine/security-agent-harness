@@ -7,7 +7,10 @@ use App\Agent\ApprovalLedger;
 use App\Models\ChatMessage;
 use App\Models\ChatSession;
 use App\Models\ToolExecutionLog;
+use App\Support\ChatModes;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
@@ -23,6 +26,23 @@ class ChatSessionController extends Controller
     public function index(Request $request): View
     {
         return view('chat.index', ['sidebarSessions' => $this->sidebarSessions($request)]);
+    }
+
+    /**
+     * "Tanya AI" from another page. The question arrives by POST (CSRF-checked) and is handed to
+     * the new chat through the session, so a link from another site can never start an AI turn.
+     */
+    public function ask(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'tanya' => ['required', 'string', 'min:2', 'max:3000'],
+            'konteks' => ['nullable', 'string', 'max:1000'],
+            'mode' => ['nullable', 'string'],
+        ]);
+        $question = mb_substr(trim(trim($validated['tanya'])."\n\n".trim((string) ($validated['konteks'] ?? ''))), 0, 4000);
+        $mode = array_key_exists((string) ($validated['mode'] ?? ''), ChatModes::all()) ? $validated['mode'] : null;
+
+        return redirect()->route('chat.index')->with('ask', ['question' => $question, 'mode' => $mode]);
     }
 
     public function show(Request $request, int $id): View
@@ -93,10 +113,22 @@ class ChatSessionController extends Controller
     public function resolveAction(Request $request, int $id, int $message, AgentRunner $agent, ApprovalLedger $ledger): Response
     {
         $session = $this->ownedSession($request, $id);
-        $assistant = $session->chatMessages()->where('role', 'assistant')->findOrFail($message);
-        $action = $assistant->pending_action;
-        if (! is_array($action) || isset($action['resolved'])) {
-            return redirect()->to(route('chat.show', $session->id).'#latest')->with('error', 'That question has already been answered.');
+
+        // Claim the question atomically: lock the message row, re-check it is unanswered and is
+        // still the latest message of the conversation, and mark it resolved before anything
+        // else happens. A double-submit or a stale tab cannot grant an approval twice (M-8).
+        $claimed = DB::transaction(function () use ($session, $message): array {
+            $assistant = $session->chatMessages()->where('role', 'assistant')->lockForUpdate()->findOrFail($message);
+            [$action, $refusal] = $this->checkActionClaimable($session, $assistant);
+            if ($refusal !== null) {
+                return [null, null, $refusal];
+            }
+
+            return [$assistant, $action, null];
+        });
+        [$assistant, $action, $refusal] = $claimed;
+        if ($refusal !== null) {
+            return redirect()->to(route('chat.show', $session->id).'#latest')->with('error', $refusal);
         }
 
         $skill = str_replace('_', ' ', (string) ($action['skill'] ?? 'investigation'));
@@ -104,8 +136,7 @@ class ChatSessionController extends Controller
             $decision = $request->validate(['decision' => 'required|in:approve,decline'])['decision'];
             $tools = collect($action['requests'] ?? [])->pluck('provider')->unique()->implode(' and ');
             if ($decision === 'approve') {
-                // One "yes" per request the operator saw; anything new in the rerun is still declined.
-                $ledger->grant((string) $action['skill'], $action['target'] ?? null, array_fill(0, count($action['requests'] ?? []), true));
+                // One "yes" per request the operator saw is granted below, once the claim is won.
                 $text = "I approve using {$tools} for the {$skill}".(! empty($action['target']) ? " on {$action['target']}" : '').'. Run it again with my approval and tell me what it finds.';
             } else {
                 $text = "I decline: do not use {$tools}. Continue without it and tell me what that leaves unknown.";
@@ -118,10 +149,46 @@ class ChatSessionController extends Controller
             $resolution = $value;
         }
 
-        $assistant->update(['pending_action' => $action + ['resolved' => $resolution, 'resolved_at' => now()->toIso8601String()]]);
+        $claimError = DB::transaction(function () use ($session, $assistant, $resolution): ?string {
+            $fresh = ChatMessage::whereKey($assistant->id)->lockForUpdate()->first();
+            [$current, $refusal] = $this->checkActionClaimable($session, $fresh);
+            if ($refusal !== null) {
+                return $refusal;
+            }
+            $fresh->update(['pending_action' => $current + ['resolved' => $resolution, 'resolved_at' => now()->toIso8601String()]]);
+
+            return null;
+        });
+        if ($claimError !== null) {
+            return redirect()->to(route('chat.show', $session->id).'#latest')->with('error', $claimError);
+        }
+        if ($action['type'] === 'approval' && $resolution === 'approve') {
+            // Granted only after this request won the claim, and keyed to the signed-in operator.
+            $ledger->grant((string) $action['skill'], $action['target'] ?? null, array_fill(0, count($action['requests'] ?? []), true), (int) $request->user()->id);
+        }
         $this->addUserMessage($session, $text);
 
         return $this->answer($request, $session, $agent);
+    }
+
+    /**
+     * Re-verify under lock that the assistant message still holds an unanswered pending_action
+     * and remains the latest message in the conversation.
+     *
+     * @return array{0: ?array<string, mixed>, 1: ?string}
+     */
+    private function checkActionClaimable(ChatSession $session, ?ChatMessage $assistant): array
+    {
+        $action = $assistant?->pending_action;
+        if (! is_array($action) || isset($action['resolved'])) {
+            return [null, 'That question has already been answered.'];
+        }
+        $latestId = $session->chatMessages()->orderByDesc('sequence_number')->orderByDesc('id')->lockForUpdate()->value('id');
+        if ((int) $latestId !== (int) $assistant->id) {
+            return [null, 'That question is out of date: the conversation has moved on.'];
+        }
+
+        return [$action, null];
     }
 
     /** The signed-in user's chats for the sidebar, most recently used first. */
@@ -181,7 +248,7 @@ class ChatSessionController extends Controller
                 $send(['type' => 'done', 'url' => route('chat.show', ['id' => $session->id, 'reply' => $reply->id]).'#latest']);
             } catch (Throwable $e) {
                 report($e);
-                $send(['type' => 'error', 'message' => 'The agent stopped with an error: '.Str::limit($e->getMessage(), 200)]);
+                $send(['type' => 'error', 'message' => __('The agent stopped with an error. Please try again; details are in the application log.')]);
             }
         }, 200, [
             'Content-Type' => 'application/x-ndjson; charset=utf-8',

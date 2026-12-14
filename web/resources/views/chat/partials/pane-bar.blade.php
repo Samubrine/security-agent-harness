@@ -2,15 +2,15 @@
 <header class="pane-bar">
     {{-- Shown while the chat list is closed; slides in as the list slides out. --}}
     <div class="pane-reveal" :inert="open">
-        <button type="button" class="icon-btn" @click="toggle()" aria-controls="chat-sidebar" :aria-expanded="open" aria-label="Show chat list" title="Show chat list">
-            <svg class="icon" aria-hidden="true"><use href="#i-sidebar"/></svg>
+        <button type="button" class="round-btn" @click="toggle()" aria-controls="chat-sidebar" :aria-expanded="open" aria-label="Tampilkan daftar chat" title="Tampilkan daftar chat">
+            <svg class="ico" aria-hidden="true"><use href="#i-sidebar"/></svg>
         </button>
-        <a class="icon-btn" href="{{ route('chat.index') }}" aria-label="New chat" title="New chat">
-            <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>
+        <a class="round-btn" href="{{ route('chat.index') }}" aria-label="Chat baru" title="Chat baru">
+            <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
         </a>
     </div>
     @isset($chatSession)
         <h1 class="pane-title">{{ $chatSession->title }}</h1>
-        <span class="badge" title="{{ \App\Models\ChatSession::MODES[$chatSession->agent_mode][1] ?? '' }}">{{ \App\Models\ChatSession::MODES[$chatSession->agent_mode][0] ?? $chatSession->agent_mode }}</span>
+        <span class="badge" title="{{ \App\Support\ChatModes::hint($chatSession->agent_mode) }}">{{ \App\Support\ChatModes::label($chatSession->agent_mode) }}</span>
     @endisset
 </header>

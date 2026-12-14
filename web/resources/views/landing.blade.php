@@ -1,121 +1,161 @@
-@php
-    $signedIn = auth()->check();
-    $skills = [
-        ['Port scan', 'i-scan', 'Finds open services on a lab host and checks their versions against known CVEs.', ['One host at a time', 'Versions matched against NVD data', 'Signed scope only']],
-        ['Log analysis', 'i-log', 'Reads a log source for brute force, unusual sign-ins and reconnaissance.', ['Failed-login bursts', 'Suspicious sign-ins', 'Evidence kept per line']],
-        ['Version check', 'i-link', 'Compares what the scan sees with what the asset inventory says is installed.', ['Two independent sources', 'Conflicts are flagged', 'Inventory call needs your approval']],
-    ];
-    $steps = [
-        ['Ask in your own words', 'Type a question like "Is lab-web-01 safe?" in English or Indonesian. No commands to learn.'],
-        ['The agent picks the checks', 'It decides which scans and lookups it needs. The harness only runs what the signed lab scope allows, and asks you before anything risky.'],
-        ['You get answers with evidence', 'Every tool call is logged with its output, and the answer is checked against that evidence before you see it.'],
-    ];
-@endphp
+@php($signedIn = auth()->check())
 <!DOCTYPE html>
-<html lang="{{ str_replace('_', '-', app()->getLocale()) }}">
+<html lang="id">
 <head>
-    @include('layouts.partials.head', ['title' => 'Agentic security investigation'])
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>AEGIS: server kecil, dijaga seperti punya tim keamanan</title>
+    <meta name="description" content="AEGIS membaca log servermu, AI menyaring yang aman, dan kamu cuma diberi tahu yang benar-benar perlu diurus.">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    @include('partials.head-js')
+    @vite(['resources/css/ui.css', 'resources/js/app.js'])
 </head>
-<body class="landing">
-@include('layouts.partials.icons')
+<body class="ui landing">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4.5" width="16" height="6.5" rx="2"/><rect x="4" y="13" width="16" height="6.5" rx="2"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v10H9l-4 4z"/><path d="M9 9h6M9 12h4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 2.8v5.7c0 4.3-3 7.6-7.5 9.5-4.5-1.9-7.5-5.2-7.5-9.5V5.8z"/><path d="M9.5 12h5"/></symbol>
+</svg>
+<a class="skip-link" href="#main">Langsung ke isi</a>
 
-<header class="topnav">
-    <div class="topnav-inner">
-        <a class="brand" href="{{ route('home') }}" aria-label="AEGIS home">
-            <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l8 3v6.2c0 4.4-3.1 8-8 9.8-4.9-1.8-8-5.4-8-9.8V5.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8.5 12l2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<div class="wrap">
+    <header class="lnav">
+        <a class="logo" href="{{ route('home') }}">
+            <svg class="logo-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7.5 2.8v5.7c0 4.3-3 7.6-7.5 9.5-4.5-1.9-7.5-5.2-7.5-9.5V5.8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
             <span>AEGIS</span>
         </a>
-        <nav class="topnav-links" aria-label="Sections">
-            <a class="toplink" href="#how">How it works</a>
-            <a class="toplink" href="#skills">What it checks</a>
+        <nav aria-label="Bagian halaman">
+            <a href="#cara-kerja">Cara kerja</a>
+            <a href="#keamanan">Keamanan</a>
+            <a href="#untuk-siapa">Untuk siapa</a>
         </nav>
-        <div class="topnav-actions">
-            <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme" title="Switch theme">
-                <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"/></svg>
-                <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"/></svg>
-            </button>
+        <div class="actions">
             @if ($signedIn)
-                <a class="button primary small" href="{{ route('chat.index') }}">Open the agent</a>
+                <a class="btn btn-primary btn-sm" href="{{ route('alerts.index') }}">Buka daftar alert</a>
             @else
-                <a class="button small" href="{{ route('login') }}">Log in</a>
-                <a class="button primary small" href="{{ route('register') }}">Sign up</a>
+                <a class="btn btn-ghost btn-sm" href="{{ route('login') }}">Masuk</a>
+                <a class="btn btn-primary btn-sm" href="{{ route('register') }}">Daftarkan server</a>
             @endif
         </div>
-    </div>
-</header>
+    </header>
 
-<div class="frame">
     <main id="main">
-        <section class="hero" aria-labelledby="hero-title">
-            <div class="hero-copy">
-                <p class="eyebrow">Agentic security investigation</p>
-                <h1 id="hero-title">Is your lab safe?</h1>
-                <p class="lead">Ask in your own words. The AEGIS agent picks the right checks, runs only what the signed lab scope allows, and answers from the evidence it collected.</p>
-                <div class="actions">
+        <section class="hero">
+            <div>
+                <h1>Server kecil, dijaga seperti punya tim keamanan.</h1>
+                <p class="lead">AEGIS membaca log servermu, AI menyaring yang aman, dan kamu cuma diberi tahu yang benar-benar perlu diurus. Dengan bahasa biasa, bukan istilah analis.</p>
+                <div class="ctas">
                     @if ($signedIn)
-                        <a class="button primary" href="{{ route('chat.index') }}">Open the agent</a>
-                        <a class="button" href="{{ route('investigations.index') }}">Investigations</a>
+                        <a class="btn btn-primary" href="{{ route('alerts.index') }}">Buka daftar alert</a>
                     @else
-                        <a class="button primary" href="{{ route('register') }}">Get started</a>
-                        <a class="button" href="{{ route('login') }}">Log in</a>
+                        <a class="btn btn-primary" href="{{ route('register') }}">Daftarkan server</a>
                     @endif
+                    <a class="btn btn-ghost" href="#cara-kerja">Lihat cara kerja</a>
                 </div>
+                <p class="fine">Siap dalam sekitar 5 menit.</p>
             </div>
-            <div class="hero-visual" aria-hidden="true">
-                @include('partials.shield-art')
+            <div class="framed hero-art"><span class="corner-b"></span>@include('partials.iso-art')</div>
+        </section>
+
+        <section class="section" aria-labelledby="masalah">
+            <div class="section-head">
+                <h2 id="masalah">Keamanan server itu melelahkan kalau dikerjakan sendiri.</h2>
+                <p>Pemilik server kecil jarang punya waktu membaca log, apalagi memahami alat yang dibuat untuk analis keamanan.</p>
+            </div>
+            <div class="bento">
+                <article class="card">
+                    <pre class="logs" aria-hidden="true">13:40:12 sshd Failed password for root from 198.51.100.23
+13:40:12 sshd Failed password for root from 198.51.100.23
+13:40:13 sshd Invalid user admin from 198.51.100.23
+13:40:13 nginx GET /wp-login.php 404
+13:40:14 sshd Failed password for root from 198.51.100.23
+13:40:14 nginx GET /.env 404
+13:40:15 sshd Failed password for root from 198.51.100.23</pre>
+                    <h3>Ribuan baris log tiap hari</h3>
+                    <p>Serangan sungguhan tenggelam di antara ribuan percobaan biasa yang tidak berbahaya.</p>
+                </article>
+                <article class="card">
+                    <div class="jargon" aria-hidden="true"><span>MITRE T1110</span><span>CVSS 7.5</span><span>IOC</span><span>SIGMA rule</span><span>TTP</span><span>EPSS</span><span>YARA</span><span>SOAR playbook</span><span>correlation id</span></div>
+                    <h3>Alat yang bicara bahasa analis</h3>
+                    <p>SIEM biasa mengandaikan kamu punya tim SOC. Kebanyakan pemilik server tidak punya.</p>
+                </article>
+                <article class="card is-teal">
+                    <span class="big-num">99%</span>
+                    <h3>event disaring otomatis</h3>
+                    <p>Dari 8.912 event di server demo minggu ini, hanya 2 yang perlu dicek manusia. Sisanya disaring AI, lengkap dengan alasannya.</p>
+                </article>
             </div>
         </section>
 
-        <section class="landing-section" id="how" aria-labelledby="how-title">
-            <div class="section-intro">
-                <p class="eyebrow">How it works</p>
-                <h2 id="how-title">The model decides what it needs. The harness decides what is allowed.</h2>
+        <section class="section" id="cara-kerja" aria-labelledby="lapis">
+            <div class="section-head">
+                <h2 id="lapis">Tiga lapis yang bekerja, kamu yang memutuskan.</h2>
+                <a class="btn btn-ghost" href="{{ $signedIn ? route('alerts.index') : route('register') }}">{{ $signedIn ? 'Buka daftar alert' : 'Coba sekarang' }}</a>
             </div>
-            <ol class="how-steps">
-                @foreach ($steps as [$stepTitle, $stepText])
-                    <li>
-                        <span class="how-num" aria-hidden="true">{{ $loop->iteration }}</span>
-                        <h3>{{ $stepTitle }}</h3>
-                        <p>{{ $stepText }}</p>
-                    </li>
-                @endforeach
-            </ol>
-        </section>
-
-        <section class="landing-section" id="skills" aria-labelledby="skills-title">
-            <div class="section-intro">
-                <p class="eyebrow">What it checks</p>
-                <h2 id="skills-title">Three investigation skills, run inside a signed lab scope</h2>
-            </div>
-            <div class="cells">
-                @foreach ($skills as [$skillTitle, $skillIcon, $skillText, $skillPoints])
-                    <article class="cell">
-                        <span class="icon-tile"><svg class="icon" aria-hidden="true"><use href="#{{ $skillIcon }}"/></svg></span>
-                        <h3>{{ $skillTitle }}</h3>
-                        <p>{{ $skillText }}</p>
-                        <ul class="checklist">
-                            @foreach ($skillPoints as $point)<li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>{{ $point }}</li>@endforeach
-                        </ul>
-                    </article>
-                @endforeach
+            <div class="layers">
+                <article class="layer framed"><span class="corner-b"></span>
+                    <small>Lapis 1</small>
+                    <h3>SIEM mengumpulkan</h3>
+                    <p>Log SSH, web, dan sistem dari semua servermu masuk ke satu tempat dan dibaca terus-menerus.</p>
+                    <div class="snip mono" aria-hidden="true">auth.log <span class="up">+610</span> baris / 5 menit<br>access.log <span class="up">+84</span> baris / 5 menit<br>syslog <span class="up">+12</span> baris / 5 menit</div>
+                </article>
+                <article class="layer framed"><span class="corner-b"></span>
+                    <small>Lapis 2</small>
+                    <h3>AI mengeskalasi</h3>
+                    <p>AI memisahkan pola berbahaya dari keramaian biasa, lalu memberi tingkat risiko.</p>
+                    <div class="snip" aria-hidden="true">
+                        <div class="snip-row"><x-badge level="tinggi" /> Brute force SSH</div>
+                        <div class="snip-row"><x-badge level="rendah" label="Disaring" /> Scan port biasa</div>
+                    </div>
+                </article>
+                <article class="layer framed"><span class="corner-b"></span>
+                    <small>Lapis 3</small>
+                    <h3>AI menginvestigasi</h3>
+                    <p>AI memeriksa server dengan izinmu, lalu menjelaskan apa yang terjadi dan apa yang harus dilakukan.</p>
+                    <div class="snip ai" aria-hidden="true">Login password masih aktif di server-lab. Matikan dulu, lalu blokir IP penyerang.
+                        <div style="margin-top:12px"><span class="btn btn-primary btn-sm">Tangani</span></div></div>
+                </article>
             </div>
         </section>
 
-        <section class="landing-cta" aria-labelledby="cta-title">
-            <h2 id="cta-title">Ask your first question</h2>
-            <p class="lead">Checks only ever run against the signed lab scope.</p>
-            <div class="actions">
-                @if ($signedIn)
-                    <a class="button primary" href="{{ route('chat.index') }}">Open the agent</a>
-                @else
-                    <a class="button primary" href="{{ route('register') }}">Create an account</a>
-                    <a class="button" href="{{ route('login') }}">Log in</a>
-                @endif
+        <section class="section" id="keamanan" aria-labelledby="batas">
+            <div class="principles">
+                <div>
+                    <h2 id="batas">AI yang tahu batasnya.</h2>
+                    <p>Alat keamanan yang ceroboh bisa jadi masalah baru. AEGIS dibuat dengan batasan yang jelas.</p>
+                </div>
+                <ul>
+                    <li><svg class="ico" aria-hidden="true"><use href="#i-lock"/></svg><strong>Tidak memindai tanpa izin</strong><span>Setiap scan aktif menunggu persetujuanmu, lengkap dengan alasan dan durasinya.</span></li>
+                    <li><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg><strong>Hanya server milikmu</strong><span>Kepemilikan dibuktikan dulu, supaya AEGIS tidak bisa dipakai memindai server orang lain.</span></li>
+                    <li><svg class="ico" aria-hidden="true"><use href="#i-chat"/></svg><strong>Setiap keputusan ada alasannya</strong><span>Yang disaring AI tetap bisa kamu lihat dan koreksi kalau menurutmu salah.</span></li>
+                    <li><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg><strong>Log bisa tetap di servermu</strong><span>Pilih model AI yang jalan di servermu sendiri kalau tidak ingin data keluar.</span></li>
+                </ul>
             </div>
         </section>
 
-        <footer class="legal"><span>AEGIS · Agentic Security Investigation System</span><span>Kelompok 6 · PBKK</span></footer>
+        <section class="section" id="untuk-siapa" aria-labelledby="siapa">
+            <h2 class="big" id="siapa">Dibuat untuk yang mengurus server sendirian.</h2>
+            <div class="audience">
+                <div><strong>Admin lab kampus</strong><span>Beberapa server praktikum yang sering jadi sasaran scan dari luar.</span></div>
+                <div><strong>Pemilik VPS</strong><span>Satu atau dua VPS untuk web, bot, atau proyek pribadi.</span></div>
+                <div><strong>Tim kecil tanpa ahli keamanan</strong><span>Startup atau UMKM yang servernya diurus satu developer.</span></div>
+            </div>
+        </section>
+
+        <section class="section" aria-labelledby="mulai" style="padding-top:20px">
+            <div class="cta framed"><span class="corner-b"></span>
+                <div>
+                    <h2 id="mulai">Daftarkan server pertamamu.</h2>
+                    <p>Sekitar 5 menit, lalu AEGIS mulai berjaga.</p>
+                </div>
+                <a class="btn btn-primary" href="{{ $signedIn ? route('alerts.index') : route('register') }}">{{ $signedIn ? 'Buka daftar alert' : 'Daftarkan server' }}</a>
+            </div>
+        </section>
     </main>
+
+    <footer class="lfoot"><span>AEGIS, proyek PBKK Kelompok 6, Teknik Informatika ITS</span><span>{{ now()->year }}</span></footer>
 </div>
 </body>
 </html>

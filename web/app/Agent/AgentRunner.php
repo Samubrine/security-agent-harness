@@ -133,7 +133,7 @@ class AgentRunner
             }
         } catch (LlmException $e) {
             Log::warning('Agent LLM call failed', ['session' => $session->id, 'error' => $e->getMessage()]);
-            $answer = "⚠️ **The language model could not be reached.**\n\n".$e->getMessage();
+            $answer = "⚠️ **The language model could not be reached.**\n\n".$e->userMessage();
         }
 
         $this->emit(['type' => 'thinking', 'label' => 'Checking the answer against the evidence']);
@@ -142,7 +142,7 @@ class AgentRunner
             'reasoning' => $reasoning ? implode("\n\n", $reasoning) : null,
             'token_count' => $completionTokens ?: (int) ceil(mb_strlen($answer) / 4),
             'pending_action' => $this->pendingAction($assistant),
-            'claim_check' => $this->claims?->check($answer, EvidenceArtifact::where('chat_session_id', $session->id)->get()),
+            'claim_check' => $this->claims?->check($answer, EvidenceArtifact::where('chat_session_id', $session->id)->latest('id')->limit(200)->get()),
         ]);
         $this->emit(['type' => 'answer', 'message' => $assistant->id]);
 
@@ -256,7 +256,7 @@ class AgentRunner
     private function assistantToolMessage(LlmReply $reply, array $calls, bool $textMode): array
     {
         if ($textMode) {
-            $text = collect($calls)->map(fn (ToolCall $c) => '<tool_call>'.json_encode(['name' => $c->name, 'arguments' => $c->arguments], JSON_UNESCAPED_SLASHES).'</tool_call>')->implode("\n");
+            $text = collect($calls)->map(fn (ToolCall $c) => '<tool_call>'.json_encode(['name' => $c->name, 'arguments' => $c->arguments], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG).'</tool_call>')->implode("\n");
 
             return ['role' => 'assistant', 'content' => trim($reply->content."\n".$text)];
         }
@@ -267,7 +267,7 @@ class AgentRunner
             'tool_calls' => array_map(fn (ToolCall $c) => [
                 'id' => $c->id,
                 'type' => 'function',
-                'function' => ['name' => $c->name, 'arguments' => json_encode((object) $c->arguments, JSON_UNESCAPED_SLASHES)],
+                'function' => ['name' => $c->name, 'arguments' => json_encode((object) $c->arguments, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG)],
             ], $calls),
         ];
     }
@@ -278,7 +278,7 @@ class AgentRunner
      */
     private function toolResultMessage(ToolCall $call, array $result, bool $textMode): array
     {
-        $json = json_encode($this->compactForModel($result), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?: '{}';
+        $json = json_encode($this->compactForModel($result), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_HEX_TAG) ?: '{}';
         if (strlen($json) > self::MAX_TOOL_RESULT_CHARS) {
             $json = substr($json, 0, self::MAX_TOOL_RESULT_CHARS).'… [truncated]';
         }
@@ -347,7 +347,7 @@ class AgentRunner
             $status = 'failed';
         } catch (Throwable $e) {
             report($e);
-            $result = ['error' => 'The tool crashed: '.Str::limit($e->getMessage(), 300)];
+            $result = ['error' => 'The tool crashed unexpectedly. See the application log for details.'];
             $status = 'failed';
         }
         $elapsed = (int) round((microtime(true) - $started) * 1000);

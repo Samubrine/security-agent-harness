@@ -8,6 +8,7 @@ use App\Models\AuditLog;
 use App\Models\SecurityAlert;
 use App\Security\ActionApprovalService;
 use App\Security\ScopeMinter;
+use App\Support\LlmProfiles;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
@@ -44,7 +45,8 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
         $alert->update(['pipeline_status' => 'investigating', 'error_message' => null]);
 
         $harness = config('agent.harness');
-        $llm = config('agent.llm');
+        // The alert owner's model (Pengaturan, Model AI); a queued job has no signed-in user.
+        $llm = LlmProfiles::configFor($alert->user);
 
         $alertsDir = storage_path('app/harness-alerts');
         if (! is_dir($alertsDir)) {

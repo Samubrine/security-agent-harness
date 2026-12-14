@@ -175,14 +175,12 @@ def parse_agent_turn(text: str) -> AgentTurn:
     if not candidate:
         raise ModelClientError("model returned an empty response")
 
-    payload: Any = None
-    fence = _FENCE.search(candidate)
-    if fence:
-        payload = _try_json(fence.group(1))
-    if payload is None:
-        payload = _try_json(candidate)
-    if payload is None:
-        payload = _try_json(_widest_json_object(candidate))
+    payload: dict[str, Any] | None = None
+    for raw in [*(m.group(1) for m in _FENCE.finditer(candidate)), candidate, _widest_json_object(candidate)]:
+        parsed = _try_json(raw)
+        if isinstance(parsed, dict):
+            payload = parsed
+            break
     if payload is None:
         preview = candidate[:200].replace("\n", " ")
         raise ModelClientError(f"could not find a JSON object in the model response: {preview!r}")

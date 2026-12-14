@@ -4,13 +4,17 @@ namespace Tests\Feature;
 
 use App\Models\ActionApproval;
 use App\Models\AuditLog;
+use App\Models\ChatMessage;
 use App\Models\ChatSession;
+use App\Models\IngestToken;
+use App\Models\InvestigationRun;
 use App\Models\SecurityAlert;
 use App\Models\Server;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Vite;
 use Tests\TestCase;
 
 /**
@@ -43,6 +47,31 @@ class AuthGovernanceHardeningTest extends TestCase
         $https = $this->get('https://aegis.test/');
         $https->assertOk()
             ->assertHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    public function test_vite_script_tags_carry_the_per_request_csp_nonce(): void
+    {
+        $hotFile = storage_path('app/test-vite-csp-hot');
+        file_put_contents($hotFile, 'http://127.0.0.1:5173');
+
+        try {
+            $this->withVite();
+            Vite::useHotFile($hotFile);
+
+            $response = $this->get('/');
+            $response->assertOk();
+            $csp = (string) $response->headers->get('Content-Security-Policy');
+            preg_match("/'nonce-([A-Za-z0-9+\/=]+)'/", $csp, $m);
+            $nonce = $m[1] ?? '';
+            $this->assertNotEmpty($nonce);
+
+            // Both the inline theme script and Vite-injected module scripts must carry the exact CSP nonce.
+            $html = $response->getContent();
+            $this->assertStringContainsString('<script nonce="'.$nonce.'">', $html);
+            $this->assertStringContainsString('src="http://127.0.0.1:5173/resources/js/app.js" nonce="'.$nonce.'"', $html);
+        } finally {
+            @unlink($hotFile);
+        }
     }
 
     public function test_per_server_token_api_enforces_password_confirmation_single_display_and_cross_account_404(): void
@@ -150,22 +179,59 @@ class AuthGovernanceHardeningTest extends TestCase
         $this->assertTrue(Gate::forUser($owner)->allows('decide', $approval));
         $this->assertFalse(Gate::forUser($other)->allows('decide', $approval));
 
-        // HTTP-level enforcement: cross-account requests to Policy-protected routes return 404.
+        // HTTP-level enforcement: cross-account requests to all Policy-protected routes return 404.
+        [$token] = IngestToken::issue($server, 'policy-test-token');
+        $message = ChatMessage::create([
+            'chat_session_id' => $session->id,
+            'role' => 'assistant',
+            'content' => 'Pending question',
+            'sequence_number' => 1,
+        ]);
+        $invRun = InvestigationRun::create([
+            'user_id' => $owner->id,
+            'run_id' => 'run-20261213T120000-abcd',
+            'source' => 'workspace',
+        ]);
+
         $this->actingAs($other)->postJson("/api/v1/servers/{$server->id}/verify")->assertNotFound();
         $this->actingAs($other)->getJson("/api/v1/servers/{$server->id}/tokens")->assertNotFound();
+        $this->actingAs($other)->postJson("/api/v1/servers/{$server->id}/tokens", [
+            'current_password' => 'password',
+        ])->assertNotFound();
+        $this->actingAs($other)->deleteJson("/api/v1/servers/{$server->id}/tokens/{$token->id}", [
+            'current_password' => 'password',
+        ])->assertNotFound();
         $this->actingAs($other)->getJson("/api/v1/alerts/{$alert->alert_id}")->assertNotFound();
         $this->actingAs($other)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/{$approval->action_id}/resolve", [
             'decision' => 'decline',
             'current_password' => 'password',
         ])->assertNotFound();
         $this->actingAs($other)->get("/chat/{$session->id}")->assertNotFound();
+        $this->actingAs($other)->post("/chat/{$session->id}/message", ['content' => 'hi there'])->assertNotFound();
+        $this->actingAs($other)->post("/chat/{$session->id}/messages/{$message->id}/resolve", ['decision' => 'decline'])->assertNotFound();
+        $this->actingAs($other)->getJson("/investigations/runs/{$invRun->run_id}")->assertNotFound();
 
-        // Proves controllers actually invoke Gate/Policies (denying via Gate::before blocks even the owner).
+        // Proves controllers actually invoke Gate/Policies across all 9 ID routes + audit-logs + investigations.
         Gate::before(fn () => false);
+        $this->actingAs($owner)->postJson("/api/v1/servers/{$server->id}/verify")->assertNotFound();
         $this->actingAs($owner)->getJson("/api/v1/servers/{$server->id}/tokens")->assertNotFound();
+        $this->actingAs($owner)->postJson("/api/v1/servers/{$server->id}/tokens", [
+            'current_password' => 'password',
+        ])->assertNotFound();
+        $this->actingAs($owner)->deleteJson("/api/v1/servers/{$server->id}/tokens/{$token->id}", [
+            'current_password' => 'password',
+        ])->assertNotFound();
         $this->actingAs($owner)->getJson("/api/v1/alerts/{$alert->alert_id}")->assertNotFound();
-        $this->actingAs($owner)->getJson('/api/v1/audit-logs')->assertForbidden();
+        $this->actingAs($owner)->postJson("/api/v1/alerts/{$alert->alert_id}/actions/{$approval->action_id}/resolve", [
+            'decision' => 'decline',
+            'current_password' => 'password',
+        ])->assertNotFound();
         $this->actingAs($owner)->get("/chat/{$session->id}")->assertNotFound();
+        $this->actingAs($owner)->post("/chat/{$session->id}/message", ['content' => 'hi there'])->assertNotFound();
+        $this->actingAs($owner)->post("/chat/{$session->id}/messages/{$message->id}/resolve", ['decision' => 'decline'])->assertNotFound();
+        $this->actingAs($owner)->getJson('/api/v1/audit-logs')->assertForbidden();
+        $this->actingAs($owner)->getJson('/investigations/runs')->assertForbidden();
+        $this->actingAs($owner)->getJson("/investigations/runs/{$invRun->run_id}")->assertNotFound();
     }
 
     public function test_audit_log_api_is_read_only_and_isolated_per_user(): void
@@ -188,5 +254,34 @@ class AuthGovernanceHardeningTest extends TestCase
     public function test_reverify_due_servers_command_runs_cleanly(): void
     {
         $this->assertSame(0, Artisan::call('aegis:servers-reverify'));
+    }
+
+    public function test_vite_dev_origin_in_csp_is_limited_to_loopback_hosts(): void
+    {
+        $hotFile = storage_path('app/test-vite-csp-hot-host');
+        $this->app['env'] = 'local';
+
+        try {
+            $this->withVite();
+            Vite::useHotFile($hotFile);
+
+            file_put_contents($hotFile, 'http://127.0.0.1:5173');
+            $csp = (string) $this->get('/')->headers->get('Content-Security-Policy');
+            $this->assertStringContainsString('http://127.0.0.1:5173', $csp);
+            $this->assertStringContainsString('ws://127.0.0.1:5173', $csp);
+
+            foreach (['http://evil.test:5173', 'http://127.0.0.1:99999'] as $hot) {
+                file_put_contents($hotFile, $hot);
+                $csp = (string) $this->get('/')->headers->get('Content-Security-Policy');
+                $this->assertStringNotContainsString('evil.test', $csp);
+                $this->assertStringNotContainsString('127.0.0.1', $csp);
+            }
+
+            file_put_contents($hotFile, 'http://127.0.0.1:5173; script-src *');
+            $this->assertStringNotContainsString('script-src *', (string) $this->get('/')->headers->get('Content-Security-Policy'));
+        } finally {
+            $this->app['env'] = 'testing';
+            @unlink($hotFile);
+        }
     }
 }

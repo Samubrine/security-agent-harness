@@ -1,56 +1,49 @@
-<x-guest-layout>
-    <x-slot name="title">Create your account</x-slot>
-    <x-slot name="heading">Create your account</x-slot>
-    <x-slot name="lead">Accounts are private. Conversations and runs stay with you.</x-slot>
+<x-auth-layout title="Buat akun">
+    <h1>Buat akun</h1>
+    <p class="sub">Setelah ini kamu langsung mendaftarkan server pertama.</p>
 
-    <form method="POST" action="{{ route('register') }}" data-validate data-pending="Creating account">
+    <form method="POST" action="{{ route('register') }}" x-data="{ pw: '' }">
         @csrf
-
-        <!-- Name -->
-        <div>
-            <x-input-label for="name" :value="__('Name')" />
-            <x-text-input id="name" class="block mt-1 w-full" type="text" name="name" :value="old('name')" required autofocus autocomplete="name" />
-            <x-input-error :messages="$errors->get('name')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="name">Nama</label>
+            <input id="name" class="input" type="text" name="name" value="{{ old('name') }}" required autofocus autocomplete="name"
+                   placeholder="Nama kamu" @error('name') aria-invalid="true" aria-describedby="name-error" @enderror>
+            <x-field-error name="name" />
         </div>
-
-        <!-- Email Address -->
-        <div class="mt-4">
-            <x-input-label for="email" :value="__('Email')" />
-            <x-text-input id="email" class="block mt-1 w-full" type="email" name="email" :value="old('email')" required autocomplete="username" />
-            <x-input-error :messages="$errors->get('email')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="email">Email</label>
+            <input id="email" class="input" type="email" name="email" value="{{ old('email') }}" required autocomplete="username"
+                   placeholder="nama@email.com" @error('email') aria-invalid="true" aria-describedby="email-error" @enderror>
+            <x-field-error name="email" />
         </div>
-
-        <!-- Password -->
-        <div class="mt-4">
-            <x-input-label for="password" :value="__('Password')" />
-
-            <x-text-input id="password" class="block mt-1 w-full"
-                            type="password" data-reveal-toggle
-                            name="password" minlength="8"
-                            required autocomplete="new-password" />
-
-            <x-input-error :messages="$errors->get('password')" class="mt-2" />
+        <div class="field">
+            <label class="label" for="password">Password</label>
+            <x-password-input id="password" name="password" autocomplete="new-password" placeholder="Buat password" model="pw" />
+            <ul class="reqs" aria-label="Syarat password">
+                <li :class="{ 'is-met': pw.length >= 15 }">Minimal 15 karakter</li>
+                <li>Boleh berupa kalimat, tidak perlu huruf besar, angka, atau simbol</li>
+                <li>Belum pernah bocor di internet (kami cek saat kamu daftar)</li>
+            </ul>
+            <x-field-error name="password" />
         </div>
-
-        <!-- Confirm Password -->
-        <div class="mt-4">
-            <x-input-label for="password_confirmation" :value="__('Confirm Password')" />
-
-            <x-text-input id="password_confirmation" class="block mt-1 w-full"
-                            type="password" data-matches="password"
-                            name="password_confirmation" required autocomplete="new-password" />
-
-            <x-input-error :messages="$errors->get('password_confirmation')" class="mt-2" />
+        <div class="field" style="margin-bottom:28px">
+            <label class="check"><input type="checkbox" name="ownership" value="1" required @checked(old('ownership')) @error('ownership') aria-invalid="true" aria-describedby="ownership-error" @enderror>
+                Aku hanya akan mendaftarkan server milikku sendiri atau yang aku punya izin untuk menjaganya.</label>
+            <x-field-error name="ownership" />
         </div>
-
-        <div class="flex items-center justify-end mt-4">
-            <a class="text-button" href="{{ route('login') }}">
-                {{ __('Already registered?') }}
-            </a>
-
-            <x-primary-button class="ms-4">
-                {{ __('Register') }}
-            </x-primary-button>
-        </div>
+        <button type="submit" class="btn btn-primary btn-block">Buat akun</button>
     </form>
-</x-guest-layout>
+    <p class="auth-alt">Sudah punya akun? <a class="link" href="{{ route('login') }}">Masuk</a></p>
+
+    <x-slot:art>
+        <div style="max-width:620px">
+            <h2>Siap dalam sekitar 5 menit</h2>
+            <p class="lead">Tiga langkah, lalu AEGIS mulai berjaga.</p>
+            <ol class="steps">
+                <li class="is-now"><span class="num">1</span><div><strong>Buat akun</strong><span>Nama, email, dan password.</span></div><em>sekarang</em></li>
+                <li><span class="num">2</span><div><strong>Daftarkan dan buktikan servermu</strong><span>Supaya AEGIS tidak dipakai memindai server orang lain.</span></div></li>
+                <li><span class="num">3</span><div><strong>Jalankan scan pertama</strong><span>AI memeriksa port yang terbuka dan menjelaskan risikonya.</span></div></li>
+            </ol>
+        </div>
+    </x-slot:art>
+</x-auth-layout>
