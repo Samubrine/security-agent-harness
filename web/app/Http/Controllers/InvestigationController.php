@@ -9,9 +9,11 @@ use App\Agent\Harness\RunArchive;
 use App\Agent\Harness\Scope;
 use App\Agent\Tools\RunInvestigationTool;
 use App\Agent\Tools\ToolException;
+use App\Models\InvestigationRun;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\View\View;
 
 /**
@@ -33,13 +35,20 @@ class InvestigationController extends Controller
         return view('investigations.index', compact('scope', 'scopeError'));
     }
 
-    public function runs(RunArchive $archive): JsonResponse
+    public function runs(Request $request, RunArchive $archive): JsonResponse
     {
+        Gate::forUser($request->user())->authorize('viewAny', InvestigationRun::class);
+
         return response()->json($archive->records());
     }
 
-    public function show(RunArchive $archive, string $run): JsonResponse
+    public function show(Request $request, RunArchive $archive, string $run): JsonResponse
     {
+        $record = InvestigationRun::where('run_id', $run)->first();
+        if ($record === null || ! Gate::forUser($request->user())->allows('view', $record)) {
+            abort(404);
+        }
+
         try {
             return response()->json($archive->full($run));
         } catch (HarnessException) {

@@ -69,6 +69,11 @@ class ActionExecutionService
     /**
      * Execute an Owner-approved Tier 2 action and persist its immutable audit receipt.
      *
+     * Each persisted ActionApproval is strictly single-use across both dry-run and live modes
+     * (fail-closed): running in dry-run consumes the DB approval, so switching to live execution
+     * requires a fresh Owner approval (#60). Configuration refusals such as a missing
+     * `HARNESS_APPROVAL_HMAC_SECRET` are checked before claiming so they do not burn the approval.
+     *
      * @param  ActionApproval|array<string, mixed>  $approvalRecord
      * @return array<string, mixed>
      */
@@ -106,6 +111,24 @@ class ActionExecutionService
                     status: 'denied',
                     reasons: ['approval_ownership_or_decision_invalid'],
                     summary: 'Approval model does not match this alert, owner, action ID, or approved state.',
+                    approvalId: (string) $approvalModel->id,
+                    dryRun: $dryRun,
+                );
+            }
+
+            // #60: Fail closed before claiming the approval row if live HMAC secret is missing,
+            // so a worker misconfiguration does not burn the Owner's approval.
+            if (! $dryRun && trim((string) (config('agent.harness.approval_hmac_secret') ?? '')) === '') {
+                return $this->recordLocalRefusal(
+                    $alert,
+                    actionId: $actionId,
+                    actionType: (string) ($approvalModel->action_type ?? 'unknown'),
+                    templateId: (string) ($approvalModel->parameters['template_id'] ?? 'unknown'),
+                    tier: 2,
+                    targetAlias: (string) ($approvalModel->target_alias ?? $alert->host_alias),
+                    status: 'denied',
+                    reasons: ['approval_hmac_secret_missing'],
+                    summary: 'Refusing non-dry-run Tier 2 execution without dedicated HARNESS_APPROVAL_HMAC_SECRET (#49 H-01).',
                     approvalId: (string) $approvalModel->id,
                     dryRun: $dryRun,
                 );
@@ -619,14 +642,6 @@ class ActionExecutionService
             $approvalRecord['approval_hmac'] = self::computeApprovalHmac($approvalRecord, $hmacSecret);
         }
 
-        $stateDir = (string) ($harness['actions_state_dir'] ?? storage_path('app/harness-actions-state'));
-        if (! is_dir($stateDir)) {
-            mkdir($stateDir, 0775, true);
-        }
-
-        file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
-        file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
-
         $scopePath = $this->resolveScopePath($alert);
         if ($scopePath === null) {
             return $this->makeLocalReceipt(
@@ -644,7 +659,18 @@ class ActionExecutionService
             );
         }
 
+        $stateDir = (string) ($harness['actions_state_dir'] ?? storage_path('app/harness-actions-state'));
+        if (! is_dir($stateDir)) {
+            mkdir($stateDir, 0775, true);
+        }
+
+        if (! is_dir($workDir)) {
+            mkdir($workDir, 0775, true);
+        }
+
         try {
+            file_put_contents($actionFile, json_encode($action, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
+            file_put_contents($approvalFile, json_encode($approvalRecord, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'execute-action',
@@ -724,9 +750,6 @@ class ActionExecutionService
             mkdir($workDir, 0775, true);
         }
 
-        $receiptFile = $workDir.DIRECTORY_SEPARATOR.'receipt-'.Str::lower(Str::random(8)).'.json';
-        file_put_contents($receiptFile, json_encode($receipt, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
-
         $scopePath = $this->resolveScopePath($alert);
         if ($scopePath === null) {
             return $this->makeLocalRollbackReceipt(
@@ -746,7 +769,14 @@ class ActionExecutionService
             mkdir($stateDir, 0775, true);
         }
 
+        if (! is_dir($workDir)) {
+            mkdir($workDir, 0775, true);
+        }
+
+        $receiptFile = $workDir.DIRECTORY_SEPARATOR.'receipt-'.Str::lower(Str::random(8)).'.json';
+
         try {
+            file_put_contents($receiptFile, json_encode($receipt, JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT));
             $command = [
                 (string) ($harness['python'] ?? 'python'),
                 '-m', 'harness.cli', 'rollback-action',
