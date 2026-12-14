@@ -34,9 +34,10 @@ OBJECTIVE ?= enumerate the services on the authorised lab hosts and map observed
 RUN       ?= $(HARNESS_DIR)/runs/latest
 # `make eval EVAL_ARGS="--dry-run"` renders the eval commands without executing a run.
 EVAL_ARGS ?=
+E2E_ARGS  ?= --llm scripted
 
 .DEFAULT_GOAL := help
-.PHONY: help install test test-web lint lab-up lab-down scope run replay eval doctor
+.PHONY: help install test test-web lint lab-up lab-down scope run replay eval e2e doctor
 
 help:
 	@echo "make install    - install the package and dev dependencies into .venv"
@@ -49,6 +50,7 @@ help:
 	@echo "make run        - run one investigation (SKILL= OBJECTIVE= RUN=)"
 	@echo "make replay     - replay a recorded run (RUN=)"
 	@echo "make eval       - execute every scenario and write the metrics table"
+	@echo "make e2e        - run the 6 live E2E demo scenarios against the Docker lab"
 	@echo "make doctor     - check the local environment (model endpoint, lab, keys)"
 
 install:
@@ -99,6 +101,9 @@ eval:
 	# rather than referenced from a scenario file.
 	cd $(HARNESS_DIR) && $(PY) -m eval.runner --repo-root $(HARNESS_DIR) --scope $(SCOPE_SIGNED) \
 		--public-key $(SCOPE_PUBLIC_KEY) $(EVAL_ARGS)
+
+e2e:
+	$(PY) $(REPO_ROOT)/scripts/e2e_demo.py $(E2E_ARGS)
 
 doctor:
 	cd $(HARNESS_DIR) && $(HARNESS) doctor
