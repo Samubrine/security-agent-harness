@@ -248,7 +248,7 @@ class ChatSessionController extends Controller
                 $send(['type' => 'done', 'url' => route('chat.show', ['id' => $session->id, 'reply' => $reply->id]).'#latest']);
             } catch (Throwable $e) {
                 report($e);
-                $send(['type' => 'error', 'message' => 'The agent stopped with an error. Please try again; details are in the application log.']);
+                $send(['type' => 'error', 'message' => __('The agent stopped with an error. Please try again; details are in the application log.')]);
             }
         }, 200, [
             'Content-Type' => 'application/x-ndjson; charset=utf-8',

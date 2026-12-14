@@ -52,8 +52,9 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(Progress::class);
         // Stateless (cache-backed, keyed per user): a plain binding avoids sharing state across requests/workers (M-8).
         $this->app->bind(ApprovalLedger::class);
-        $this->app->singleton(LlmClient::class, fn () => LlmClient::fromConfig());
-        $this->app->singleton(HarnessRunner::class, fn () => HarnessRunner::fromConfig());
+        // Scoped: built for the signed-in owner's model and reset between requests and queued jobs.
+        $this->app->scoped(LlmClient::class, fn () => LlmClient::fromConfig());
+        $this->app->scoped(HarnessRunner::class, fn () => HarnessRunner::fromConfig());
         $this->app->singleton(RunOwnership::class);
         $this->app->singleton(RunArchive::class, fn (Application $app) => RunArchive::fromConfig($app->make(RunOwnership::class)));
         $this->app->singleton(IngestRequestVerifier::class, fn () => IngestRequestVerifier::fromConfig());

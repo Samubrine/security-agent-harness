@@ -102,4 +102,22 @@ class ChatUiTest extends TestCase
             ->assertSee('Kenapa ini berbahaya?')
             ->assertSee('ID '.$alert->alert_id);
     }
+
+    public function test_chat_refusals_from_the_backend_are_shown_in_indonesian(): void
+    {
+        [$user, $session] = $this->failedChat('x');
+
+        $this->actingAs($user)->withSession(['error' => 'That question is out of date: the conversation has moved on.'])
+            ->get(route('chat.show', $session->id))
+            ->assertSee('Pertanyaan ini sudah usang')
+            ->assertDontSee('the conversation has moved on');
+        $this->actingAs($user)->withSession(['error' => 'That question has already been answered.'])
+            ->get(route('chat.show', $session->id))
+            ->assertSee('Pertanyaan ini sudah dijawab.');
+    }
+
+    public function test_a_stream_failure_is_reported_in_indonesian(): void
+    {
+        $this->assertStringStartsWith('Asisten berhenti karena kesalahan.', __('The agent stopped with an error. Please try again; details are in the application log.'));
+    }
 }

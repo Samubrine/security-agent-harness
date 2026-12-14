@@ -4,6 +4,7 @@ namespace App\Agent\Harness;
 
 use App\Agent\Progress;
 use App\Models\InvestigationRun;
+use App\Support\LlmProfiles;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
@@ -20,7 +21,7 @@ class HarnessRunner
 
     /**
      * @param  array<string, mixed>  $config  config('agent.harness')
-     * @param  array<string, mixed>  $llm  config('agent.llm')
+     * @param  array<string, mixed>  $llm  config('agent.llm') with the owner's profile (LlmProfiles)
      */
     public function __construct(
         private readonly array $config,
@@ -30,7 +31,7 @@ class HarnessRunner
 
     public static function fromConfig(): self
     {
-        return new self(config('agent.harness'), config('agent.llm'), app(Progress::class));
+        return new self(config('agent.harness'), LlmProfiles::configFor(auth()->user()), app(Progress::class));
     }
 
     public function skills(): SkillCatalog

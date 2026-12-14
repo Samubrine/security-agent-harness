@@ -4,6 +4,7 @@
        bound to, and Izinkan / Tolak, which open the password dialog (UI-01, APR-01/02).
      - Tier 3 advisory: steps the owner runs themselves, never an execute button, with the
        lockout warning and prerequisite when there is one (UI-01, UI-02, GOV-06).
+     - Decided and run (or refused, failed, reaped): its outcome from the latest receipt.
      - Anything else: the one-line row it always was.
      Parameters and the rationale come from the AI and the logs it read (T3), so they are shown as
      quoted data, never as instructions (M-02). --}}
@@ -60,6 +61,23 @@
                         x-text="copied ? 'Tersalin' : 'Salin'">Salin</button>
             </div>
         @endif
+    </li>
+@elseif ($outcome = $p->outcome($a))
+    {{-- Decided and handed to AEGIS: the receipt, not the approval, says what happened. --}}
+    <li class="item">
+        <div>
+            <span class="item-title">{{ $a['title'] }}</span>
+            <span class="item-text">{{ $outcome['text'] }}
+                @if ($outcome['verify'] && Route::has('servers.index'))<a class="link" href="{{ route('servers.index') }}">Buka Server dan log ›</a>@endif
+            </span>
+            @if ($outcome['detail'] !== null)
+                <details class="llm-error-detail">
+                    <summary>Detail teknis</summary>
+                    <code>{{ $outcome['detail'] }}</code>
+                </details>
+            @endif
+        </div>
+        <span @class(['item-state', 'is-warn' => ! $outcome['ok']])>{{ $outcome['state'] }}</span>
     </li>
 @else
     <li class="item">

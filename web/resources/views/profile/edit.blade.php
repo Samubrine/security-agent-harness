@@ -1,7 +1,11 @@
 @php
     $saved = session('status');
     $savedAt = now()->setTimezone(config('app.timezone'))->format('H.i');
-    $sections = ['akun' => 'Akun dan akses', 'password' => 'Password', 'hapus' => 'Hapus akun'];
+    $sections = ['akun' => 'Akun dan akses', 'password' => 'Password', 'model-ai' => 'Model AI', 'hapus' => 'Hapus akun'];
+    $llmProfiles = \App\Support\LlmProfiles::all();
+    $llmCurrent = \App\Support\LlmProfiles::currentKey($user);
+    $llmChosen = old('llm_profile', $llmCurrent);
+    $llmRemote = collect($llmProfiles)->map(fn ($p) => $p['remote'])->all();
 @endphp
 <x-console-layout title="Pengaturan">
     <div class="page-head">
@@ -9,7 +13,7 @@
             <h1>Pengaturan</h1>
             <p class="sub">Data akunmu dan cara masuk ke AEGIS.</p>
         </div>
-        @if (in_array($saved, ['profile-updated', 'password-updated'], true))
+        @if (in_array($saved, ['profile-updated', 'password-updated', 'llm-updated'], true))
             <span class="saved" role="status"><svg class="ico" style="width:16px;height:16px" aria-hidden="true"><use href="#i-check"/></svg>Tersimpan {{ $savedAt }}</span>
         @endif
     </div>
@@ -77,6 +81,48 @@
                     <div class="form-foot">
                         <button type="submit" class="btn btn-primary">Ganti password</button>
                         @if ($saved === 'password-updated')<span class="saved">Password sudah diganti.</span>@endif
+                    </div>
+                </form>
+            </section>
+
+            {{-- Model AI (#46): the endpoints and keys are set on the server; the owner picks one. Moving
+                 from this machine to a remote gateway asks for the password (UI-07, GOV-09). --}}
+            <section class="panel" id="model-ai" aria-labelledby="model-ai-title"
+                     x-data="{ chosen: @js($llmChosen), remote: @js($llmRemote), currentRemote: @js($llmProfiles[$llmCurrent]['remote'] ?? true) }">
+                <h2 id="model-ai-title">Model AI</h2>
+                <p class="panel-sub">Model yang dipakai Asisten AI, Investigasi, dan pemeriksaan alert milikmu.</p>
+                <form method="POST" action="{{ route('profile.llm') }}">
+                    @csrf
+                    @method('patch')
+                    <div class="log-types llm-profiles" role="radiogroup" aria-labelledby="model-ai-title">
+                        @foreach ($llmProfiles as $key => $profile)
+                            <label @class(['log-type', 'is-disabled' => ! $profile['available']])>
+                                <input type="radio" name="llm_profile" value="{{ $key }}" @checked($llmChosen === $key) @disabled(! $profile['available']) x-model="chosen">
+                                <strong>{{ $profile['label'] }}</strong>
+                                <small class="mono">{{ $profile['model'] !== '' ? $profile['model'] : 'model belum diatur' }}</small>
+                                <small>
+                                    @if (! $profile['available'])
+                                        Belum diatur di server
+                                    @elseif ($profile['remote'])
+                                        Dikirim ke server AI di luar mesin ini, setelah data sensitif disamarkan
+                                    @else
+                                        Berjalan di mesin ini, tidak ada data yang keluar
+                                    @endif
+                                </small>
+                                @if ($key === $llmCurrent)<span class="tag llm-current">Dipakai sekarang</span>@endif
+                            </label>
+                        @endforeach
+                    </div>
+                    <x-field-error name="llm_profile" bag="updateLlm" />
+                    <div class="field" x-show="remote[chosen] && !currentRemote" @if (! ($errors->updateLlm->has('current_password'))) x-cloak @endif>
+                        <label class="label" for="llm_current_password">Password akunmu</label>
+                        <x-password-input id="llm_current_password" name="current_password" bag="updateLlm" placeholder="Untuk mengirim data ke luar mesin ini"
+                                          x-bind:required="remote[chosen] && !currentRemote" x-bind:disabled="!(remote[chosen] && !currentRemote)" />
+                        <x-field-error name="current_password" id="llm_current_password" bag="updateLlm" />
+                    </div>
+                    <div class="form-foot">
+                        <button type="submit" class="btn btn-primary">Simpan model</button>
+                        @if ($saved === 'llm-updated')<span class="saved">Model AI tersimpan.</span>@endif
                     </div>
                 </form>
             </section>

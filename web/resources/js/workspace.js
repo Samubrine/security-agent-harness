@@ -99,7 +99,10 @@ function renderMarkdown(source) {
   return output.join('\n');
 }
 async function request(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, { headers: { Accept: 'application/json' } });
+  // A run that is not yours, or no longer recorded, is a 404 (InvestigationRunPolicy).
+  if (response.status === 404) throw new Error('Investigasi ini tidak ditemukan atau bukan milikmu. Pilih investigasi lain dari daftar.');
+  if (response.status === 401 || response.status === 419) throw new Error('Sesi sudah habis. Muat ulang halaman ini, lalu masuk lagi.');
   if (!response.ok) throw new Error('Catatan investigasi tidak bisa dimuat. Pastikan server berjalan, lalu coba lagi.');
   return response.json();
 }

@@ -266,6 +266,8 @@ a.kpi-chip:hover { background:rgba(0,0,0,.45) }
 .item-text { display:block; margin-top:3px; color:var(--text-muted); font-size:13px }
 .item-state { flex:none; font-size:13px; color:var(--text-muted); text-align:right }
 .item-state.is-action { color:var(--teal-300) }
+.item-state.is-warn { color:var(--amber-text) }
+.item .llm-error-detail { margin-top:6px }
 /* Langkah perbaikan cards (#46): approval (Tier 1/2) and advisory (Tier 3) */
 .action-card { display:flex; flex-direction:column; gap:12px; padding:16px 18px; border-radius:var(--radius-md); background:var(--surface-2); border:1px solid var(--border-strong) }
 .action-card.is-approval { border-color:var(--teal-900) }
@@ -800,6 +802,9 @@ html[data-agent=busy] .agent-dot { animation:agent-pulse 1s ease-in-out infinite
 .log-type small { color:var(--text-muted); font-size:12.5px; line-height:1.4 }
 .log-type:has(input:checked) { border-color:var(--teal-500); background:var(--teal-deep) }
 .log-type:has(input:focus-visible) { outline:2px solid var(--teal-300); outline-offset:2px }
+.log-type.is-disabled { cursor:not-allowed; opacity:.55 }
+.llm-profiles { margin:0 0 14px }
+.llm-profiles .llm-current { align-self:flex-start; margin-top:4px }
 .os-toggle button { display:inline-flex; align-items:center; min-height:30px; padding:0 13px; border:0; border-radius:var(--radius-pill); background:none; color:var(--text-3); font-size:13px; transition:background var(--fast) var(--ease),color var(--fast) var(--ease) }
 .os-toggle button:hover { color:var(--text); background:var(--surface-2) }
 .os-toggle button.is-active { background:var(--text); color:#161418 }

@@ -260,6 +260,47 @@ class AlertPresenter
         return array_values($this->escalation()['proposed_actions'] ?? []);
     }
 
+    /**
+     * What became of an action once the owner decided, read from its latest execution receipt
+     * (ActionExecutionService, the stale-claim reaper). Null when nothing ran yet, so the plain
+     * approval state stands. `detail` is the backend's own summary, shown only under Detail teknis.
+     *
+     * @param  array<string, mixed>  $action
+     * @return array{state: string, text: string, detail: ?string, ok: bool, verify: bool}|null
+     */
+    public function outcome(array $action): ?array
+    {
+        $receipt = collect(is_array($this->alert->action_receipts) ? $this->alert->action_receipts : [])
+            ->filter(fn ($r) => is_array($r) && ($r['action_id'] ?? null) === ($action['action_id'] ?? false) && ! isset($r['rollback_id']))
+            ->last();
+        if ($receipt === null) {
+            return null;
+        }
+
+        $status = (string) ($receipt['status'] ?? '');
+        $reasons = array_values(array_filter((array) ($receipt['policy_reasons'] ?? []), 'is_string'));
+        $has = fn (string ...$r) => array_intersect($r, $reasons) !== [];
+        $detail = is_string($receipt['output_summary'] ?? null) && $receipt['output_summary'] !== '' ? $receipt['output_summary'] : null;
+
+        [$state, $text, $ok] = match (true) {
+            $status === 'executed' => [
+                'Sudah dijalankan',
+                ($action['approval_status'] ?? null) === 'approved' ? 'Kamu izinkan, dan AEGIS sudah menjalankannya.' : 'AEGIS sudah menjalankannya.',
+                true,
+            ],
+            in_array($status, ['executing', 'claimed'], true) => ['Sedang dijalankan', 'AEGIS sedang menjalankan tindakan ini. Muat ulang halaman sebentar lagi untuk melihat hasilnya.', true],
+            $has('approval_hmac_secret_missing') => ['Belum bisa dijalankan', 'AEGIS belum disiapkan untuk menjalankan tindakan: HARNESS_APPROVAL_HMAC_SECRET belum diatur. Minta pengelola AEGIS mengaturnya, lalu minta izin baru.', false],
+            $has('user_scope_missing') => ['Belum bisa dijalankan', 'Server ini belum terverifikasi, jadi AEGIS tidak boleh menjalankan tindakan di sana. Verifikasi server dulu, lalu minta izin baru.', false],
+            $has('worker_claim_stale') => ['Terhenti di tengah jalan', 'Proses AEGIS berhenti sebelum tindakan selesai. Cek kondisi server, lalu minta AI memeriksa ulang kejadian ini untuk minta izin baru.', false],
+            $status === 'expired' || $has('approval_expired', 'action_proposal_expired') => ['Izin kedaluwarsa', 'Izin hanya berlaku 15 menit, jadi tindakan ini tidak dijalankan. Minta AI memeriksa ulang kejadian ini.', false],
+            $has('approval_already_consumed', 'action_already_executed') => ['Sudah dipakai', 'Izin ini sudah dipakai sekali dan tidak bisa dipakai lagi. Minta izin baru kalau tindakan ini masih perlu.', false],
+            $status === 'failed' => ['Gagal dijalankan', 'AEGIS mencoba menjalankannya tetapi gagal. Cek kondisi server; detailnya ada di log AEGIS.', false],
+            default => ['Tidak dijalankan', 'Aturan AEGIS menolak menjalankan tindakan ini.', false],
+        };
+
+        return ['state' => $state, 'text' => $text, 'detail' => $ok ? null : $detail, 'ok' => $ok, 'verify' => $has('user_scope_missing')];
+    }
+
     /** @return list<array<string, mixed>> */
     public function pendingActions(): array
     {

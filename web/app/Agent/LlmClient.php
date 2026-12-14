@@ -2,6 +2,8 @@
 
 namespace App\Agent;
 
+use App\Models\User;
+use App\Support\LlmProfiles;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
@@ -32,9 +34,10 @@ class LlmClient
         private readonly int $timeout = 120,
     ) {}
 
-    public static function fromConfig(): self
+    /** The signed-in owner's model (Pengaturan, Model AI), or the server default. */
+    public static function fromConfig(?User $user = null): self
     {
-        $config = config('agent.llm');
+        $config = LlmProfiles::configFor($user ?? auth()->user());
 
         return new self(
             baseUrl: $config['base_url'],

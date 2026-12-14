@@ -308,6 +308,50 @@ class AlertPagesTest extends TestCase
             ->assertSee('Password akunmu');
     }
 
+    /**
+     * An approved action whose execution was refused, failed or reaped must not read as done:
+     * the latest receipt decides its state, in plain Indonesian.
+     *
+     * @return array<string, array{0: string, 1: list<string>, 2: string, 3: string}>
+     */
+    public static function receiptOutcomes(): array
+    {
+        return [
+            'executed' => ['executed', [], 'Sudah dijalankan', 'Kamu izinkan'],
+            'hmac secret missing' => ['denied', ['approval_hmac_secret_missing'], 'Belum bisa dijalankan', 'HARNESS_APPROVAL_HMAC_SECRET'],
+            'stale claim reaped' => ['failed', ['worker_claim_stale'], 'Terhenti di tengah jalan', 'minta izin baru'],
+            'harness failed' => ['failed', ['harness_process_failed'], 'Gagal dijalankan', 'log AEGIS'],
+            'approval expired' => ['expired', ['approval_expired'], 'Izin kedaluwarsa', '15 menit'],
+            'scope missing' => ['denied', ['user_scope_missing'], 'Belum bisa dijalankan', 'Verifikasi server'],
+        ];
+    }
+
+    #[DataProvider('receiptOutcomes')]
+    public function test_approved_action_shows_its_execution_outcome(string $status, array $reasons, string $state, string $text): void
+    {
+        $user = User::factory()->create();
+        $alert = $this->alert($user, 'confirmed_threat_awaiting_approval');
+        $payload = $alert->result_payload;
+        foreach ($payload['escalation']['proposed_actions'] as &$a) {
+            if ($a['action_id'] === 'act-blk-0042-02') {
+                $a['approval_status'] = 'approved';
+            }
+        }
+        unset($a);
+        $alert->update(['result_payload' => $payload, 'action_receipts' => [[
+            'receipt_id' => 'rcpt-1', 'action_id' => 'act-blk-0042-02', 'status' => $status,
+            'policy_reasons' => $reasons, 'output_summary' => 'Refusing non-dry-run Tier 2 execution (#49 H-01).',
+        ]]]);
+
+        $page = $this->actingAs($user)->get('/alerts/'.$alert->id)->assertOk()
+            ->assertSee($state)
+            ->assertSee($text);
+        if ($status !== 'executed') {
+            // The developer summary is folded under Detail teknis, never the main line.
+            $page->assertSeeInOrder(['Detail teknis', 'Refusing non-dry-run Tier 2 execution']);
+        }
+    }
+
     public function test_tier3_advisory_is_a_copyable_step_with_a_lockout_warning_and_no_execute_button(): void
     {
         $user = User::factory()->create();
