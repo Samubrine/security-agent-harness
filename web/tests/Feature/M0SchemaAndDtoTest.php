@@ -159,4 +159,29 @@ class M0SchemaAndDtoTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         SiemAlertV1::fromArray(['schema_version' => '2.0']);
     }
+
+    public function test_siem_alert_dto_counts_excerpt_utf8_characters_and_rejects_list_metadata(): void
+    {
+        $examplesDir = dirname(__DIR__, 3).'/docs/contracts/examples';
+        $valid = json_decode((string) file_get_contents($examplesDir.'/siem_alert_v1.sample.json'), true);
+
+        // 1500 two-byte UTF-8 characters = 3000 bytes, still well under 2048 characters.
+        $valid['evidence_context']['raw_excerpt'] = [str_repeat('é', 1500)];
+        $dto = SiemAlertV1::fromArray($valid);
+        $this->assertSame(1500, mb_strlen($dto->evidenceContext['raw_excerpt'][0], 'UTF-8'));
+
+        $tooLongChars = $valid;
+        $tooLongChars['evidence_context']['raw_excerpt'] = [str_repeat('é', 2049)];
+        try {
+            SiemAlertV1::fromArray($tooLongChars);
+            $this->fail('Expected InvalidArgumentException for >2048 UTF-8 characters.');
+        } catch (InvalidArgumentException $e) {
+            $this->assertStringContainsString('2048 characters', $e->getMessage());
+        }
+
+        $listMetadata = $valid;
+        $listMetadata['metadata'] = ['a', 'b'];
+        $this->expectException(InvalidArgumentException::class);
+        SiemAlertV1::fromArray($listMetadata);
+    }
 }

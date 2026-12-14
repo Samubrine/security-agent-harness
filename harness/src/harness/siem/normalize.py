@@ -23,8 +23,9 @@ from harness.siem.events import RAW_LIMIT, RawRecord, SiemEvent, derive_event_id
 from harness.util import clamp_text, detect_injection, strip_control_chars
 
 _IP = r"(?P<ip>[0-9A-Fa-f:.]+)"
-_INVALID_USER = re.compile(r"^Invalid user (?P<user>.*?) from " + _IP + r"(?: port (?P<port>\d+))?")
-_FAILED_PORT = re.compile(r" port (?P<port>\d+)")
+_INVALID_USER = re.compile(
+    r"^Invalid user (?P<user>.*) from " + _IP + r"(?: port (?P<port>\d+))?(?:\s+\[preauth\])?\s*$"
+)
 _SUDO = re.compile(
     r"^\s*(?P<user>\S+)\s*:\s*(?:(?P<failed>\d+ incorrect password attempts?|"
     r"user NOT in sudoers)\s*;\s*)?.*?COMMAND=(?P<cmd>.*)$"
@@ -150,13 +151,13 @@ def _decode_auth(line: str, record: RawRecord,
 
     if (failed := _auth._FAILED.search(message)) is not None:
         event.action, event.outcome = "failed_password", "failure"
-        _user_src(event, failed.group("user"), failed.group("ip"), _FAILED_PORT.search(message))
+        _user_src(event, failed.group("user"), failed.group("ip"), failed)
         if "invalid user" in message:
             event.tags.append("invalid_user")
         event.fields["destination.port"] = 22
     elif (accepted := _auth._ACCEPTED.search(message)) is not None:
         event.action, event.outcome = "accepted_login", "success"
-        _user_src(event, accepted.group("user"), accepted.group("ip"), _FAILED_PORT.search(message))
+        _user_src(event, accepted.group("user"), accepted.group("ip"), accepted)
         event.fields["auth.method"] = accepted.group("method")
         event.fields["destination.port"] = 22
     elif (invalid := _INVALID_USER.match(message)) is not None:
@@ -298,7 +299,7 @@ def _from_preset(record: RawRecord) -> SiemEvent:
 def _tag_injection(event: SiemEvent) -> None:
     """Instruction-shaped text in attacker-authored fields is recorded as a tag, never obeyed."""
     texts = [event.message]
-    for key in ("user.name", "url.original", "user_agent.original"):
+    for key in ("user.name", "url.original", "user_agent.original", "http.request.referrer"):
         value = event.fields.get(key)
         if isinstance(value, str):
             texts.append(value)

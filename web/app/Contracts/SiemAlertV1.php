@@ -55,41 +55,68 @@ final readonly class SiemAlertV1
             throw new InvalidArgumentException('alert_id does not match required pattern.');
         }
 
-        $detectedAt = (string) ($payload['detected_at'] ?? '');
-        $siemSource = (string) ($payload['siem_source'] ?? '');
-        if ($detectedAt === '' || $siemSource === '' || strlen($siemSource) > 64) {
-            throw new InvalidArgumentException('detected_at and siem_source are required.');
+        $detectedAt = $payload['detected_at'] ?? null;
+        $siemSource = $payload['siem_source'] ?? null;
+        if (! is_string($detectedAt) || ! is_string($siemSource) || $siemSource === '' || strlen($siemSource) > 64) {
+            throw new InvalidArgumentException('detected_at and siem_source are required strings.');
+        }
+        // RFC 3339 with an explicit offset: a naive timestamp is ambiguous evidence time.
+        if (! preg_match('/^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/', $detectedAt)
+            || date_create_immutable($detectedAt) === false) {
+            throw new InvalidArgumentException('detected_at must be a timezone-aware RFC 3339 date-time.');
         }
 
         $rule = $payload['rule'] ?? null;
         $target = $payload['target'] ?? null;
         $evidenceContext = $payload['evidence_context'] ?? null;
-        if (! is_array($rule) || ! is_array($target) || ! is_array($evidenceContext)) {
-            throw new InvalidArgumentException('rule, target, and evidence_context must be objects.');
+        foreach ([$rule, $target, $evidenceContext] as $object) {
+            if (! is_array($object) || ($object !== [] && array_is_list($object))) {
+                throw new InvalidArgumentException('rule, target, and evidence_context must be objects.');
+            }
         }
 
-        $severity = (string) ($rule['severity'] ?? '');
-        if (! in_array($severity, self::SEVERITIES, true) || empty($rule['id']) || empty($rule['name'])) {
+        $severity = $rule['severity'] ?? null;
+        $ruleId = $rule['id'] ?? null;
+        $ruleName = $rule['name'] ?? null;
+        if (! is_string($severity) || ! in_array($severity, self::SEVERITIES, true)
+            || ! is_string($ruleId) || $ruleId === '' || strlen($ruleId) > 64
+            || ! is_string($ruleName) || $ruleName === '' || strlen($ruleName) > 200) {
             throw new InvalidArgumentException('rule.id, rule.name, and valid rule.severity are required.');
         }
 
         $category = $rule['category'] ?? null;
-        if ($category !== null && ! in_array($category, self::CATEGORIES, true)) {
+        if ($category !== null && (! is_string($category) || ! in_array($category, self::CATEGORIES, true))) {
             throw new InvalidArgumentException('rule.category is invalid.');
         }
 
-        $hostAlias = (string) ($target['host_alias'] ?? '');
-        if (! preg_match('/^[A-Za-z0-9._-]{1,64}$/', $hostAlias)) {
+        $hostAlias = $target['host_alias'] ?? null;
+        if (! is_string($hostAlias) || ! preg_match('/^[A-Za-z0-9._-]{1,64}$/', $hostAlias)) {
             throw new InvalidArgumentException('target.host_alias does not match required pattern.');
         }
 
-        $excerpt = $evidenceContext['raw_excerpt'] ?? null;
-        if (! is_array($excerpt) || count($excerpt) < 1 || count($excerpt) > 20) {
-            throw new InvalidArgumentException('evidence_context.raw_excerpt must contain 1..20 lines.');
+        $portHint = $target['port_hint'] ?? null;
+        if ($portHint !== null && (! is_int($portHint) || $portHint < 1 || $portHint > 65535)) {
+            throw new InvalidArgumentException('target.port_hint must be an integer 1..65535.');
         }
 
-        $actor = isset($payload['actor']) && is_array($payload['actor']) ? $payload['actor'] : null;
-        $metadata = isset($payload['metadata']) && is_array($payload['metadata']) ? $payload['metadata'] : null;
+        $excerpt = $evidenceContext['raw_excerpt'] ?? null;
+        if (! is_array($excerpt) || ! array_is_list($excerpt) || count($excerpt) < 1 || count($excerpt) > 20) {
+            throw new InvalidArgumentException('evidence_context.raw_excerpt must contain 1..20 lines.');
+        }
+        foreach ($excerpt as $line) {
+            if (! is_string($line) || mb_strlen($line, 'UTF-8') > 2048) {
+                throw new InvalidArgumentException('evidence_context.raw_excerpt lines must be strings of at most 2048 characters.');
+            }
+        }
+
+        $actor = $payload['actor'] ?? null;
+        if ($actor !== null && (! is_array($actor) || ($actor !== [] && array_is_list($actor)))) {
+            throw new InvalidArgumentException('actor must be an object or null.');
+        }
+        $metadata = $payload['metadata'] ?? null;
+        if ($metadata !== null && (! is_array($metadata) || ($metadata !== [] && array_is_list($metadata)))) {
+            throw new InvalidArgumentException('metadata must be an object or null.');
+        }
 
         return new self(
             schemaVersion: '1.0',

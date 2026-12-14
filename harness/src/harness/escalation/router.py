@@ -31,6 +31,14 @@ LAYER1_RULE_ROUTES: dict[str, tuple[SkillName, SkillName]] = {
     "NGINX-SENS-001": ("entry_point", "log_analysis"),
     "SIEM-SSH-001": ("entry_point", "log_analysis"),
     "SIEM-SSH-002": ("entry_point", "log_analysis"),
+    "SIEM-AUTH-010": ("log_analysis", "log_analysis"),
+    "SIEM-AUTH-011": ("log_analysis", "log_analysis"),
+    "SIEM-AUTH-012": ("log_analysis", "log_analysis"),
+    "NGINX-SCAN-001": ("entry_point", "log_analysis"),
+    "SIEM-INJ-001": ("log_analysis", "log_analysis"),
+    "SIEM-DRIFT-001": ("port_scan", "log_analysis"),
+    "SIEM-DRIFT-002": ("version_check", "log_analysis"),
+    "SIEM-COLL-001": ("log_analysis", "log_analysis"),
 }
 
 _WEB_AUTH_KEYWORDS = (

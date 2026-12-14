@@ -222,6 +222,19 @@ class IngestAuthenticationTest extends TestCase
         $withLooseDate = $this->alert();
         $withLooseDate['detected_at'] = '2026-12-13 08:15:22';
         $this->send($withLooseDate, $token, $secret)->assertStatus(422)->assertJsonValidationErrors('detected_at');
+
+        $withListMetadata = $this->alert();
+        $withListMetadata['metadata'] = ['not', 'an-object'];
+        $this->send($withListMetadata, $token, $secret)->assertStatus(422);
+    }
+
+    public function test_multibyte_excerpt_under_2048_characters_is_accepted(): void
+    {
+        [, $token, $secret] = IngestToken::issue($this->server());
+        $payload = $this->alert();
+        $payload['evidence_context']['raw_excerpt'] = [str_repeat('é', 1500)];
+
+        $this->send($payload, $token, $secret)->assertStatus(202);
     }
 
     public function test_ingest_is_rate_limited_per_token(): void
@@ -282,7 +295,8 @@ class IngestAuthenticationTest extends TestCase
         $this->send($this->alert(alertId: 'siem-after-revoke'), $t[1], $s[1])->assertStatus(401);
 
         $this->assertSame(
-            ['server.registered', 'ingest_token.issued', 'ingest_token.revoked', 'ingest.rejected'],
+            // The revoked-token 401 is an anonymous caller: logged, never written to audit_logs.
+            ['server.registered', 'ingest_token.issued', 'ingest_token.revoked'],
             AuditLog::orderBy('id')->pluck('event_type')->all(),
         );
     }

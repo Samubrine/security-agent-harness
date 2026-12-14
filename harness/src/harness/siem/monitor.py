@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from harness.siem.collectors import (
     BoundedQueue,
@@ -21,8 +21,10 @@ from harness.siem.collectors import (
     DockerPsSnapshotter,
     FileTailer,
     ListenPortSnapshotter,
+    _Snapshotter,
 )
 from harness.siem.config import SiemConfig, SourceConfig
+from harness.siem.events import RawRecord
 from harness.siem.ingest import IngestClient, IngestRouter, IngestSender
 from harness.siem.pipeline import Pipeline
 from harness.siem.rules import load_rules
@@ -47,9 +49,18 @@ def build_collector(source: SourceConfig, config: SiemConfig, store: EventStore)
                                   log_file=source.log_file, cursor=cursor,
                                   initial_tail=source.initial_tail)
     if source.type == "docker_ps":
-        return DockerPsSnapshotter(source.id, source.host_alias)
+        return DockerPsSnapshotter(source.id, source.host_alias, previous=_previous(cursor))
     root = Path(source.proc_root) if source.proc_root else Path("/proc")
-    return ListenPortSnapshotter(source.id, source.host_alias, proc_root=root)
+    return ListenPortSnapshotter(source.id, source.host_alias, previous=_previous(cursor),
+                                 proc_root=root)
+
+
+def _previous(cursor: dict[str, object] | None) -> dict[str, dict[str, object]] | None:
+    """The persisted inventory of a snapshotter, so a restart diffs against it."""
+    value = cursor.get("previous") if cursor else None
+    if not isinstance(value, dict):
+        return None
+    return {str(k): dict(v) for k, v in value.items() if isinstance(v, dict)}
 
 
 class Monitor:
@@ -89,10 +100,26 @@ class Monitor:
         if self.sender is not None:
             self._spawn("ingest", self._send_loop)
 
-    def stop(self, timeout_s: float = 10.0) -> None:
+    def stop(self, timeout_s: float = 30.0) -> None:
+        """Stop in dependency order and close the store only once nothing can still use it.
+
+        Collectors go first (a ``docker logs`` call can run for its own 15 s timeout), then the
+        pipeline thread drains the queue and commits, then the HTTP sender finishes its request.
+        Closing the store or the HTTP client under a live thread is what used to raise.
+        """
         self.stop_event.set()
-        for thread in self._threads:
-            thread.join(timeout=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        stragglers: list[str] = []
+        for prefix in ("siem-collect:", "siem-pipeline", "siem-ingest"):
+            for thread in self._threads:
+                if thread.name.startswith(prefix):
+                    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if thread.is_alive():
+                        stragglers.append(thread.name)
+        if stragglers:
+            log.warning("threads still running after %.0fs, leaving the store open: %s",
+                        timeout_s, ", ".join(stragglers))
+            return
         if self.sender is not None:
             self.sender.close()
         self.store.close()
@@ -115,14 +142,45 @@ class Monitor:
     def _collect_loop(self, source: SourceConfig, collector: Collector) -> None:
         while not self.stop_event.is_set():
             try:
-                for record in collector.poll():
-                    self.queue.put(record)
-                notes = getattr(collector, "notes", None)
-                while notes:
-                    log.warning("%s: %s", source.id, notes.pop(0))
+                self._poll_once(source, collector)
             except Exception:  # noqa: BLE001 - a broken source must not stop the others
                 log.exception("collector %s failed", source.id)
             self.stop_event.wait(source.poll_seconds)
+
+    def _poll_once(self, source: SourceConfig, collector: Collector) -> None:
+        before = collector.position()
+        records = collector.poll()
+        for index, record in enumerate(records):
+            if not self.queue.try_put(record):
+                # Full: rewind to just after the last record that was queued, so the next poll
+                # reads this one and the rest again instead of skipping them.
+                queued = self._rewind_cursor(collector, before, records, index)
+                collector.rewind(queued)
+                log.warning("%s: queue full, will re-read from the saved cursor", source.id)
+                break
+        notes = getattr(collector, "notes", None)
+        while notes:
+            log.warning("%s: %s", source.id, notes.pop(0))
+
+    @staticmethod
+    def _rewind_cursor(collector: Collector, before: Any,
+                       records: list[RawRecord], index: int) -> Any:
+        if isinstance(collector, _Snapshotter):
+            if index == 0:
+                return before
+            prev_cursor = records[index - 1].cursor
+            if isinstance(prev_cursor, dict) and "previous" in prev_cursor:
+                return prev_cursor["previous"]
+            return before
+        if (
+            isinstance(collector, DockerLogCollector)
+            and index == 0
+            and (before is None or "ts_ns" not in before)
+        ):
+            first_cursor = records[0].cursor
+            if isinstance(first_cursor, dict) and "ts" in first_cursor and "ts_ns" in first_cursor:
+                return {"ts": first_cursor["ts"], "ts_ns": first_cursor["ts_ns"], "seen": 0}
+        return records[index - 1].cursor if index else before
 
     def _pipeline_loop(self) -> None:
         last_prune = 0.0

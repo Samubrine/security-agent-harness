@@ -78,6 +78,10 @@ def check_endpoint(url: str, *, allow_http_loopback: bool = True) -> None:
     raise ValueError(f"refusing ingest endpoint {url!r}: HTTPS is required for non-local hosts")
 
 
+_LAB_NETWORKS = tuple(ipaddress.ip_network(n) for n in
+                      ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
 def _is_local(host: str) -> bool:
     if host in {"localhost", "host.docker.internal"}:
         return True
@@ -85,7 +89,16 @@ def _is_local(host: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.is_loopback or ip.is_private
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped  # type: ignore[assignment]
+    if ip.is_loopback:
+        return True
+    # Plain HTTP is for lab networks only: RFC 1918 (and IPv6 unique-local) ranges. ``is_private``
+    # is wider than that -- it includes link-local 169.254.0.0/16 (cloud metadata endpoints),
+    # 0.0.0.0/8, CGNAT-adjacent and documentation ranges -- none of which is a lab.
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    return any(ip in net for net in _LAB_NETWORKS)
 
 
 @dataclass(frozen=True, slots=True)

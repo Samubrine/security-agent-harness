@@ -34,6 +34,15 @@ LAYER1_CORROBORATION_MAP: dict[str, tuple[str, ...]] = {
     "NGINX-SENS-001": ("sensitive_path_probe", "http_probe_campaign"),
     "SIEM-SSH-001": ("auth_bruteforce",),
     "SIEM-SSH-002": ("auth_success_after_burst", "auth_bruteforce"),
+    # Rules with no deeper Layer 2 corroboration rule are mapped explicitly to ``()``.
+    "SIEM-AUTH-010": (),
+    "SIEM-AUTH-011": (),
+    "SIEM-AUTH-012": (),
+    "NGINX-SCAN-001": ("scanner_user_agent", "http_probe_campaign"),
+    "SIEM-INJ-001": ("injection_attempt_observed",),
+    "SIEM-DRIFT-001": ("service_exposed",),
+    "SIEM-DRIFT-002": (),
+    "SIEM-COLL-001": (),
 }
 
 

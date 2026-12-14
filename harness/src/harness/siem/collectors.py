@@ -17,6 +17,7 @@ Collectors only read. Subprocesses are argv lists (never a shell) with timeouts.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import queue
 import shutil
@@ -42,9 +43,17 @@ MAX_PARTIAL = 64 * 1024
 
 
 class Collector(Protocol):
+    """``poll`` advances the collector's in-memory position past what it returns. The caller
+    takes ``position()`` before polling and ``rewind``s to it (or to the position just after the
+    last record it managed to queue) so a full queue never skips records."""
+
     source_id: str
 
     def poll(self) -> list[RawRecord]: ...
+
+    def position(self) -> Any: ...
+
+    def rewind(self, position: Any) -> None: ...
 
 
 # --------------------------------------------------------------------------- bounded queue
@@ -65,6 +74,14 @@ class BoundedQueue:
         except queue.Full:
             with self._lock:
                 self._dropped[record.source_id] = self._dropped.get(record.source_id, 0) + 1
+            return False
+
+    def try_put(self, record: RawRecord) -> bool:
+        """Enqueue without counting a drop: the caller keeps the record's cursor and re-reads it."""
+        try:
+            self._q.put(record, timeout=self._timeout)
+            return True
+        except queue.Full:
             return False
 
     def get_batch(self, max_items: int, timeout_s: float) -> list[RawRecord]:
@@ -127,18 +144,20 @@ class FileTailer:
             self.log_file = name or "log"
 
     def poll(self) -> list[RawRecord]:
+        """Read new lines and move ``self.cursor`` past them (``rewind`` undoes that)."""
         records: list[RawRecord] = []
+        cursor = dict(self.cursor) if self.cursor is not None else None
         if self.pattern is not None:
             latest = self._latest_match()
             if latest is None:
                 return []
-            following = self.cursor.get("path") if self.cursor else None
-            if self.cursor is not None and following and following != latest.name:
+            following = cursor.get("path") if cursor else None
+            if cursor is not None and following and following != latest.name:
                 # The writer moved on to a newer file. The old one is still on disk under its
                 # own name, so finish it from the saved offset before switching.
-                records += self._read(self.pattern.parent / str(following), dict(self.cursor),
+                records += self._read(self.pattern.parent / str(following), dict(cursor),
                                       final=True)
-                self.cursor = None
+                cursor = None
                 self.start_at = "beginning"
             self.path = latest
         try:
@@ -148,31 +167,38 @@ class FileTailer:
         identity = _identity(stat)
         fingerprint = _fingerprint(self.path)
 
-        if self.cursor is None:
+        if cursor is None:
             offset = stat.st_size if self.start_at == "end" else 0
-            self.cursor = self._new_cursor(identity, offset, fingerprint)
-        elif self.cursor.get("file_id") != identity:
+            cursor = self._new_cursor(identity, offset, fingerprint)
+        elif cursor.get("file_id") != identity:
             # Rotated: finish the old file from the saved offset if logrotate kept it as
             # ``<name>.1``, then start the new file from its beginning.
-            rotated = self._find_rotated()
+            rotated = self._find_rotated(cursor)
             if rotated is not None:
-                records += self._read(rotated, dict(self.cursor), final=True)
+                records += self._read(rotated, dict(cursor), final=True)
             else:
                 self.notes.append(f"{self.path.name}: rotated while offline; old tail unreadable")
-            self.cursor = self._new_cursor(identity, 0, fingerprint)
-        elif (stat.st_size < int(self.cursor.get("offset", 0))
-              or not self._same_head(fingerprint)):
+            cursor = self._new_cursor(identity, 0, fingerprint)
+        elif (stat.st_size < int(cursor.get("offset", 0))
+              or not self._same_head(cursor, fingerprint)):
             # copytruncate, or the file rewritten in place under the same identity.
             self.notes.append(f"{self.path.name}: truncated or rewritten, restarting at offset 0")
-            self.cursor = self._new_cursor(identity, 0, fingerprint)
+            cursor = self._new_cursor(identity, 0, fingerprint)
 
-        if fingerprint and self.cursor.get("fingerprint") != fingerprint:
+        if fingerprint and cursor.get("fingerprint") != fingerprint:
             # The head grew (a file shorter than FINGERPRINT_BYTES): remember the longer head.
-            self.cursor = {**self.cursor, "fingerprint": fingerprint}
-        records += self._read(self.path, self.cursor)
+            cursor = {**cursor, "fingerprint": fingerprint}
+        records += self._read(self.path, cursor)
         if records and records[-1].cursor and records[-1].cursor.get("file_id") == identity:
-            self.cursor = dict(records[-1].cursor)
+            cursor = dict(records[-1].cursor)
+        self.cursor = cursor
         return records
+
+    def position(self) -> dict[str, Any] | None:
+        return dict(self.cursor) if self.cursor is not None else None
+
+    def rewind(self, position: dict[str, Any] | None) -> None:
+        self.cursor = dict(position) if position is not None else None
 
     def _new_cursor(self, identity: str, offset: int, fingerprint: str) -> dict[str, Any]:
         cursor: dict[str, Any] = {"file_id": identity, "offset": offset,
@@ -190,18 +216,17 @@ class FileTailer:
             return None
         return max(matches, key=lambda p: p.name) if matches else None
 
-    def _same_head(self, fingerprint: str) -> bool:
-        assert self.cursor is not None
-        saved = str(self.cursor.get("fingerprint") or "")
+    @staticmethod
+    def _same_head(cursor: dict[str, Any], fingerprint: str) -> bool:
+        saved = str(cursor.get("fingerprint") or "")
         return (not saved or not fingerprint or saved == fingerprint
                 or _prefix_match(saved, fingerprint))
 
-    def _find_rotated(self) -> Path | None:
-        assert self.cursor is not None
+    def _find_rotated(self, cursor: dict[str, Any]) -> Path | None:
         for candidate in (self.path.with_name(self.path.name + ".1"),
                           self.path.with_name(self.path.name + ".0")):
             try:
-                if _identity(candidate.stat()) == self.cursor.get("file_id"):
+                if _identity(candidate.stat()) == cursor.get("file_id"):
                     return candidate
             except FileNotFoundError:
                 continue
@@ -341,12 +366,18 @@ class DockerLogCollector:
                 line=f"{ts} {rest}",
                 fmt="docker" if self.fmt == "auto" else self.fmt,
                 host=self.host,
-                cursor=dict(self.cursor),
+                cursor={"ts": ts, "ts_ns": ns, "seen": seen},
                 origin=f"{self.container}:{ns}:{seen}",
                 log_file=self.log_file,
                 log_alias=self.log_alias,
             ))
         return out
+
+    def position(self) -> dict[str, Any] | None:
+        return dict(self.cursor) if self.cursor is not None else None
+
+    def rewind(self, position: dict[str, Any] | None) -> None:
+        self.cursor = dict(position) if position is not None else None
 
 
 @dataclass
@@ -355,6 +386,8 @@ class _Snapshotter:
 
     source_id: str
     host: str
+    #: The inventory the next poll diffs against. It is persisted (as the source's cursor, in the
+    #: same transaction as the events it produced) so a restart still sees what changed offline.
     previous: dict[str, dict[str, Any]] | None = None
 
     def snapshot(self) -> dict[str, dict[str, Any]] | None:  # pragma: no cover - abstract
@@ -367,15 +400,38 @@ class _Snapshotter:
         now = datetime.now(UTC)
         out: list[RawRecord] = []
         if self.previous is None:
-            for _key, fields in sorted(current.items()):
-                out.append(self._record(self.inventory_action, fields, now, kind="state"))
+            running: dict[str, dict[str, Any]] = {}
+            for key, fields in sorted(current.items()):
+                running[key] = fields
+                out.append(self._record(self.inventory_action, fields, now, kind="state",
+                                        cursor={"previous": dict(running)}))
         else:
+            running = dict(self.previous)
             for key in sorted(set(current) - set(self.previous)):
-                out.append(self._record(self.added_action, current[key], now))
+                running[key] = current[key]
+                out.append(self._record(self.added_action, current[key], now,
+                                        cursor={"previous": dict(running)}))
             for key in sorted(set(self.previous) - set(current)):
-                out.append(self._record(self.removed_action, self.previous[key], now))
+                running.pop(key, None)
+                out.append(self._record(self.removed_action, self.previous[key], now,
+                                        cursor={"previous": dict(running)}))
         self.previous = current
+        if out:
+            # The last record carries the full current inventory as its cursor, so the pipeline
+            # persists it in the same transaction as the events it produced.
+            last = out[-1]
+            out[-1] = RawRecord(
+                source_id=last.source_id, line=last.line, fmt=last.fmt, host=last.host,
+                cursor={"previous": current}, origin=last.origin, log_file=last.log_file,
+                log_alias=last.log_alias, received_at=last.received_at, preset=last.preset,
+            )
         return out
+
+    def position(self) -> dict[str, dict[str, Any]] | None:
+        return dict(self.previous) if self.previous is not None else None
+
+    def rewind(self, position: dict[str, dict[str, Any]] | None) -> None:
+        self.previous = dict(position) if position is not None else None
 
     inventory_action = "state"
     added_action = "added"
@@ -384,13 +440,14 @@ class _Snapshotter:
     category = "host"
 
     def _record(self, action: str, fields: dict[str, Any], now: datetime, *,
-                kind: str = "event") -> RawRecord:
+                kind: str = "event", cursor: dict[str, Any] | None = None) -> RawRecord:
         message = f"{action} " + " ".join(f"{k}={v}" for k, v in sorted(fields.items()))
         return RawRecord(
             source_id=self.source_id,
             line=message,
             fmt="event",
             host=self.host,
+            cursor=cursor,
             received_at=now,
             preset={
                 "@timestamp": now,
@@ -461,9 +518,12 @@ class ListenPortSnapshotter(_Snapshotter):
                     continue
                 addr, _, port_hex = cols[1].rpartition(":")
                 port = int(port_hex, 16)
-                key = f"tcp/{port}"
-                ports.setdefault(key, {"destination.port": port, "network.transport": "tcp",
-                                       "network.type": family})
+                bind = _proc_addr(addr, family)
+                # The bind address is part of the identity: 127.0.0.1:8080 -> 0.0.0.0:8080 is an
+                # exposure change, not the same port.
+                key = f"tcp/{bind}/{port}"
+                ports.setdefault(key, {"destination.ip": bind, "destination.port": port,
+                                       "network.transport": "tcp", "network.type": family})
         if not found_any:
             return self._ss_fallback()
         return ports
@@ -479,10 +539,39 @@ class ListenPortSnapshotter(_Snapshotter):
             cols = line.split()
             if len(cols) < 4:
                 continue
-            _, _, port = cols[3].rpartition(":")
+            host, _, port = cols[3].rpartition(":")
             if port.isdigit():
-                ports[f"tcp/{port}"] = {"destination.port": int(port), "network.transport": "tcp"}
+                bind = _ss_addr(host)
+                ports[f"tcp/{bind}/{port}"] = {"destination.ip": bind,
+                                               "destination.port": int(port),
+                                               "network.transport": "tcp"}
         return ports
+
+
+def _proc_addr(addr: str, family: str) -> str:
+    """Decode a ``/proc/net/tcp{,6}`` hex address (little-endian 32-bit words) to text."""
+    try:
+        raw = bytes.fromhex(addr)
+        if family == "ipv4" and len(raw) == 4:
+            return str(ipaddress.IPv4Address(raw[::-1]))
+        if family == "ipv6" and len(raw) == 16:
+            words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+            ip = ipaddress.IPv6Address(words)
+            return str(ip.ipv4_mapped or ip)
+    except ValueError:
+        pass
+    return addr
+
+
+def _ss_addr(host: str) -> str:
+    host = host.strip("[]").split("%", 1)[0]
+    if host in {"*", ""}:
+        return "0.0.0.0"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
 
 
 def overflow_record(source_id: str, host: str, dropped: int, total: int) -> RawRecord:
