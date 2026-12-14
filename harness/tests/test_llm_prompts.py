@@ -45,6 +45,16 @@ def test_parses_fenced_json() -> None:
     assert isinstance(turn.next_action, StopAction)
 
 
+def test_parse_agent_turn_skips_non_object_fenced_blocks() -> None:
+    text = (
+        '```json\n["not", "an", "object"]\n```\n'
+        '```json\n{"plan": [], "next_action": {"kind": "stop", "reason": "ok"}}\n```'
+    )
+    turn = parse_agent_turn(text)
+    assert isinstance(turn.next_action, StopAction)
+    assert turn.next_action.reason == "ok"
+
+
 def test_parses_bare_json() -> None:
     turn = parse_agent_turn('{"plan": [], "next_action": {"kind": "stop", "reason": "done"}}')
     assert turn.next_action.kind == "stop"

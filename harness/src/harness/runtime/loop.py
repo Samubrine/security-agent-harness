@@ -488,11 +488,11 @@ class InvestigationLoop:
         except ModelClientError as exc:
             # A malformed turn is a failure of this step, not of the run: the model gets another
             # chance, and the budget is what stops a model that never produces valid output.
-            self.budgets.failure()
             self.state.consecutive_failures += 1
             self.events.append("VALIDATION_FAILED", {"scope": "agent_turn", "reason": str(exc)})
-            self._turn_errors = [*self._turn_errors, str(exc)[:300]][-3:]
-            return None if self._failures_exhausted() else {"stop": False, "retry": True, "proposal": None}
+            self._record_turn_error(str(exc))
+            self.budgets.failure()
+            return {"stop": False, "retry": True, "proposal": None}
 
         self.events.append(
             "PLAN_PROPOSED",
@@ -545,8 +545,8 @@ class InvestigationLoop:
             "cite only a hypothesis the model already stated"
         )
 
-    def _failures_exhausted(self) -> bool:
-        return self.state.consecutive_failures >= self.config.budgets.max_consecutive_failures
+    def _record_turn_error(self, message: str) -> None:
+        self._turn_errors = [*self._turn_errors, message[:300]][-3:]
 
     # -- validation ------------------------------------------------------------------------
 
@@ -595,8 +595,9 @@ class InvestigationLoop:
                 "VALIDATION_FAILED",
                 {"scope": "capability_proposal", "capability": proposal.capability, "reason": reason},
             )
-            self.budgets.failure()
+            self._record_turn_error(f"proposal rejected ({proposal.capability}): {reason}")
             self.state.consecutive_failures += 1
+            self.budgets.failure()
             return False
 
         self.budgets.success()
@@ -1517,6 +1518,8 @@ class InvestigationLoop:
                 "denied": not bad_arguments,
             }
         )
+        if bad_arguments:
+            self._record_turn_error(f"bad arguments ({proposal.capability}): {reason}")
         self.events.append(
             "PROVIDER_REJECTED",
             {"provider": provider_id, "capability": proposal.capability, "reason": reason},

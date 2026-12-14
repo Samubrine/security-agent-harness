@@ -16,15 +16,11 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import urlparse
 
 from harness.errors import ConfigError, EgressViolation, ModelClientError
 from harness.models import ModelMetadata
+from harness.policy.egress import classify_endpoint
 from harness.util import estimate_tokens
-
-#: Hosts that are unambiguously this machine. A bind-all address is deliberately absent:
-#: 0.0.0.0 means "every interface", which is the opposite of staying local.
-LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1"})
 
 #: Environment variable holding a bearer token for an OpenAI-compatible gateway. Read from the
 #: environment rather than a CLI flag so the secret never appears in a process listing or a run
@@ -62,12 +58,14 @@ class ModelClient(Protocol):
 
 def is_loopback(endpoint: str | None) -> bool:
     """True only for a same-machine endpoint. A Unix socket path counts as local."""
-    if not endpoint:
+    if not isinstance(endpoint, str):
         return False
-    if endpoint.startswith("unix:") or endpoint.startswith("/"):
+    text = endpoint.strip()
+    if not text:
+        return False
+    if text.startswith("unix:") or (text.startswith("/") and not text.startswith("//")):
         return True
-    parsed = urlparse(endpoint if "://" in endpoint else f"http://{endpoint}")
-    return (parsed.hostname or "").lower() in LOOPBACK_HOSTS
+    return classify_endpoint(text) == "loopback"
 
 
 def enforce_local(endpoint: str | None, *, allow_remote: bool, backend: str) -> None:

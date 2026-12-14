@@ -8,7 +8,6 @@ and immediate feedback.
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -344,7 +343,7 @@ class InteractiveSession:
     def cmd_tools(self) -> None:
         from harness.runtime.runner import _build_registry, VulnerabilitySnapshot
         snap_path = Path("tests/fixtures/vuln/snapshot_2026-09.json")
-        snap = VulnerabilitySnapshot.load(snap_path) if snap_path.exists() else VulnerabilitySnapshot(snapshot_id="empty", created_at=datetime.now(), cpe_matches=[])
+        snap = VulnerabilitySnapshot.load(snap_path) if snap_path.exists() else VulnerabilitySnapshot(snapshot_id="empty", entries=[])
         req = RunRequest(
             objective="inspect",
             skill="port_scan",
@@ -477,13 +476,12 @@ class InteractiveSession:
             sev = f.get("severity", "LOW").upper()
             color = "red" if sev in {"CRITICAL", "HIGH"} else ("yellow" if sev == "MEDIUM" else "cyan")
             status = f.get("status", "possible")
-            conf = f.get("confidence", "medium")
-            title = f.get("title", "")
-            evidence = ""
             claims = f.get("claims", [])
-            if claims and isinstance(claims[0], dict):
-                obs = claims[0].get("observations", [])
-                evidence = obs[0] if obs else ""
+            first_claim = claims[0] if claims and isinstance(claims[0], dict) else {}
+            conf = f.get("confidence") or first_claim.get("confidence", "medium")
+            title = f.get("title", "")
+            obs = first_claim.get("supports") or first_claim.get("observations") or []
+            evidence = obs[0] if obs else ""
             table.add_row(f"[{color}]{sev}[/{color}]", title, status, conf, evidence)
         self.console.print(table)
 

@@ -140,3 +140,24 @@ def test_interactive_session_methods(tmp_path: Path, monkeypatch) -> None:
     session.run_investigation("Enumerate exposed services on lab-web-01.")
     assert len(session.last_findings) >= 1
     session.cmd_findings()
+
+
+def test_tui_cmd_tools_without_snapshot_and_cmd_findings_supports(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    console = Console(record=True)
+    session = InteractiveSession(console)
+
+    session.cmd_tools()
+    session.last_findings = [
+        {
+            "severity": "high",
+            "title": "Test finding",
+            "status": "confirmed",
+            "claims": [{"confidence": "high", "supports": ["obs-123"]}],
+        }
+    ]
+    session.cmd_findings()
+    rendered = console.export_text()
+    assert "obs-123" in rendered
+    assert "high" in rendered
