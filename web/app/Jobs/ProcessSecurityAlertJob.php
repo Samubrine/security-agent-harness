@@ -167,9 +167,16 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
             $planner = (string) ($harness['planner'] ?? 'scripted');
             $baseUrl = (string) ($llm['base_url'] ?? '');
             $apiKey = (string) ($llm['api_key'] ?? '');
-            if ($planner === 'llm' && $baseUrl !== '') {
-                $parsedHost = strtolower((string) parse_url($baseUrl, PHP_URL_HOST));
-                $isLocal = in_array($parsedHost, ['127.0.0.1', 'localhost', '::1'], true);
+            if ($planner === 'llm') {
+                if (($llm['available'] ?? true) === false || trim($baseUrl) === '' || trim((string) ($llm['model'] ?? '')) === '') {
+                    $alert->update([
+                        'pipeline_status' => 'failed',
+                        'processed_at' => now()->utc(),
+                        'error_message' => 'No usable LLM profile is configured for this alert owner (GOV-09). Select an available model in Pengaturan.',
+                    ]);
+
+                    return;
+                }
                 $parsedPort = parse_url($baseUrl, PHP_URL_PORT);
                 $backend = $parsedPort === 11434 && ! str_ends_with($baseUrl, '/v1') ? 'ollama' : 'openai';
                 array_push(
@@ -178,7 +185,7 @@ class ProcessSecurityAlertJob implements ShouldBeUnique, ShouldQueue
                     '--model', (string) ($llm['model'] ?? 'qwen3:14b'),
                     '--endpoint', $baseUrl,
                 );
-                if (! $isLocal) {
+                if (LlmProfiles::isRemoteUrl($baseUrl)) {
                     $command[] = '--allow-remote-egress';
                 }
                 if ($apiKey !== '') {

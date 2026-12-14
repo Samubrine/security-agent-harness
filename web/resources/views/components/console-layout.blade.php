@@ -2,8 +2,10 @@
 @php
     use App\Models\SecurityAlert;
     use App\Support\AlertPresenter;
+    use App\Support\LlmProfiles;
 
     $user = auth()->user();
+    $activeModel = LlmProfiles::configFor($user)['model'] ?? config('agent.llm.model');
     $initials = collect(preg_split('/\s+/', trim(preg_replace('/\s*\(.*\)/', '', $user->name))))
         ->filter()->take(1)->map(fn ($p) => mb_strtoupper(mb_substr($p, 0, 1)))->implode('') ?: '?';
 
@@ -74,7 +76,7 @@
         <div class="topbar-actions">
             <span class="agent-pill" title="Model bahasa yang dipakai asisten AI">
                 <i class="agent-dot" aria-hidden="true"></i>
-                <span class="agent-model">{{ config('agent.llm.model') }}</span>
+                <span class="agent-model">{{ $activeModel !== '' ? $activeModel : 'Model belum diatur' }}</span>
                 <span class="sr-only" id="agent-status" role="status">Asisten siap</span>
             </span>
             <a class="round-btn" href="{{ route('alerts.index', ['status' => 'belum']) }}"

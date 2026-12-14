@@ -72,6 +72,10 @@ class LlmClient
      */
     public function chat(array $messages, array $tools = []): LlmReply
     {
+        if (trim($this->baseUrl) === '' || trim($this->model) === '') {
+            throw new LlmException('No usable LLM profile is configured for this account. Select an available model in Pengaturan.');
+        }
+
         $payload = [
             'model' => $this->model,
             'messages' => $messages,

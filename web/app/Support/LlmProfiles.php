@@ -17,6 +17,9 @@ final class LlmProfiles
 {
     private const LOOPBACK = ['127.0.0.1', 'localhost', '::1', '[::1]'];
 
+    /** Profiles that represent on-host execution even if later cleared or removed from config. */
+    private const LOCAL_KEYS = ['ollama'];
+
     /**
      * Every profile, for the settings page. No API key is included.
      *
@@ -30,7 +33,7 @@ final class LlmProfiles
                 'key' => $key,
                 'label' => (string) ($p['label'] ?? $key),
                 'model' => (string) ($p['model'] ?? ''),
-                'remote' => self::isRemote($p),
+                'remote' => self::isRemoteProfile($key, $p),
                 'available' => self::isAvailable($p),
             ];
         }
@@ -38,13 +41,23 @@ final class LlmProfiles
         return $out;
     }
 
-    /** The profile the user is on: their choice while it is still configured, else the default. */
+    /**
+     * The profile the user is on: their choice while configured, keeping a saved local choice
+     * pinned if it becomes unavailable so it fails closed rather than falling back to remote.
+     */
     public static function currentKey(?User $user): string
     {
         $defined = self::defined();
         $choice = $user?->llm_profile;
-        if (is_string($choice) && isset($defined[$choice]) && self::isAvailable($defined[$choice])) {
-            return $choice;
+        if (is_string($choice) && $choice !== '') {
+            if (isset($defined[$choice]) && self::isAvailable($defined[$choice])) {
+                return $choice;
+            }
+
+            // GOV-09: never silently promote a saved local choice to a remote default when local is unavailable.
+            if (self::isLocalProfile($choice, $defined[$choice] ?? null)) {
+                return $choice;
+            }
         }
 
         return self::defaultKey();
@@ -54,51 +67,72 @@ final class LlmProfiles
     {
         $defined = self::defined();
         $default = (string) config('agent.llm_default_profile', 'byok');
-        if (isset($defined[$default])) {
+        if (isset($defined[$default]) && self::isAvailable($defined[$default])) {
             return $default;
         }
 
-        return (string) (array_key_first($defined) ?? 'byok');
+        // GOV-09: a local default must not silently promote to a remote profile when local is unavailable.
+        $defaultIsLocal = self::isLocalProfile($default, $defined[$default] ?? null);
+        foreach ($defined as $key => $profile) {
+            if (! self::isAvailable($profile)) {
+                continue;
+            }
+            if ($defaultIsLocal && self::isRemoteProfile($key, $profile)) {
+                continue;
+            }
+
+            return $key;
+        }
+
+        return isset($defined[$default]) ? $default : (string) (array_key_first($defined) ?? $default);
     }
 
     /**
      * config('agent.llm') with the user's profile applied: what LlmClient, HarnessRunner and the
-     * alert pipeline connect to.
+     * alert pipeline connect to. Returns a non-working config (empty base_url/model, available=false)
+     * when the selected profile cannot be used so callers fail closed without remote fallback.
      *
      * @return array<string, mixed>
      */
     public static function configFor(?User $user): array
     {
         $base = (array) config('agent.llm');
-        $profile = self::defined()[self::currentKey($user)] ?? null;
-        if ($profile === null) {
-            return $base;
+        $key = self::currentKey($user);
+        $profile = self::defined()[$key] ?? null;
+        if ($profile === null || ! self::isAvailable($profile)) {
+            return array_replace($base, [
+                'base_url' => '',
+                'api_key' => null,
+                'model' => '',
+                'available' => false,
+                'profile' => $key,
+            ]);
         }
 
         return array_replace($base, [
             'base_url' => rtrim((string) $profile['base_url'], '/'),
             'api_key' => $profile['api_key'],
             'model' => (string) $profile['model'],
+            'available' => true,
+            'profile' => $key,
         ]);
-    }
-
-    public static function exists(string $key): bool
-    {
-        return isset(self::defined()[$key]);
-    }
-
-    public static function available(string $key): bool
-    {
-        $p = self::defined()[$key] ?? null;
-
-        return $p !== null && self::isAvailable($p);
     }
 
     public static function remote(string $key): bool
     {
-        $p = self::defined()[$key] ?? null;
+        return self::isRemoteProfile($key, self::defined()[$key] ?? null);
+    }
 
-        return $p === null || self::isRemote($p);
+    /** Whether an endpoint URL leaves this machine (i.e. host is not loopback). */
+    public static function isRemoteUrl(?string $baseUrl): bool
+    {
+        $url = trim((string) $baseUrl);
+        if ($url === '') {
+            return true;
+        }
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+
+        return ! in_array($host, self::LOOPBACK, true);
     }
 
     /**
@@ -123,21 +157,29 @@ final class LlmProfiles
         return $out;
     }
 
-    /** @param array<string, mixed> $p */
-    private static function isRemote(array $p): bool
+    /** @param array<string, mixed>|null $profile */
+    private static function isLocalProfile(string $key, ?array $profile): bool
     {
-        $host = strtolower((string) parse_url((string) ($p['base_url'] ?? ''), PHP_URL_HOST));
+        if ($profile !== null && trim((string) ($profile['base_url'] ?? '')) !== '') {
+            return ! self::isRemoteUrl((string) $profile['base_url']);
+        }
 
-        return ! in_array($host, self::LOOPBACK, true);
+        return in_array($key, self::LOCAL_KEYS, true);
     }
 
-    /** Configured on the server: an endpoint, and a key unless it is local. @param array<string, mixed> $p */
+    /** @param array<string, mixed>|null $profile */
+    private static function isRemoteProfile(string $key, ?array $profile): bool
+    {
+        return ! self::isLocalProfile($key, $profile);
+    }
+
+    /** Configured on the server: an endpoint, a model, and a key unless it is local. @param array<string, mixed> $p */
     private static function isAvailable(array $p): bool
     {
-        if (trim((string) ($p['base_url'] ?? '')) === '') {
+        if (trim((string) ($p['base_url'] ?? '')) === '' || trim((string) ($p['model'] ?? '')) === '') {
             return false;
         }
 
-        return ! self::isRemote($p) || trim((string) ($p['api_key'] ?? '')) !== '';
+        return ! self::isRemoteUrl((string) $p['base_url']) || trim((string) ($p['api_key'] ?? '')) !== '';
     }
 }

@@ -85,7 +85,12 @@ class HarnessRunner
             throw new HarnessException("Unknown skill `{$skill}`.");
         }
 
-        $planner = $this->config['planner'] === 'llm' && $this->llm['api_key'] ? 'llm' : 'scripted';
+        if ($this->config['planner'] === 'llm' && (($this->llm['available'] ?? true) === false || trim((string) ($this->llm['base_url'] ?? '')) === '' || trim((string) ($this->llm['model'] ?? '')) === '')) {
+            throw new HarnessException('No usable LLM profile is configured for this account. Select an available model in Pengaturan.');
+        }
+
+        $baseUrl = (string) ($this->llm['base_url'] ?? '');
+        $planner = $this->config['planner'] === 'llm' && ($this->llm['api_key'] || ! LlmProfiles::isRemoteUrl($baseUrl)) ? 'llm' : 'scripted';
 
         if ($planner === 'llm') {
             // A model that cannot produce a valid plan must not cost the user the answer. The
@@ -171,14 +176,19 @@ class HarnessRunner
             'COLUMNS' => '400',
         ];
         if ($planner === 'llm') {
+            $baseUrl = (string) $this->llm['base_url'];
             array_push(
                 $command,
                 '--model-backend', 'openai',
                 '--model', $this->llm['model'],
-                '--endpoint', $this->llm['base_url'],
-                '--allow-remote-egress',
+                '--endpoint', $baseUrl,
             );
-            $env['HARNESS_MODEL_API_KEY'] = (string) $this->llm['api_key'];
+            if (LlmProfiles::isRemoteUrl($baseUrl)) {
+                $command[] = '--allow-remote-egress';
+            }
+            if (($this->llm['api_key'] ?? '') !== '') {
+                $env['HARNESS_MODEL_API_KEY'] = (string) $this->llm['api_key'];
+            }
         }
 
         $this->progress?->emit(['type' => 'harness', 'label' => 'Started the harness'.($planner === 'llm' ? ' (AI planner)' : '').' for '.str_replace('_', ' ', $skill).($target ? ' on '.$target : '')]);

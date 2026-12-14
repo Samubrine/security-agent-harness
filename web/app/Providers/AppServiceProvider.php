@@ -48,8 +48,8 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        // One per request: the live progress channel and the operator's approvals for the next run.
-        $this->app->singleton(Progress::class);
+        // One per request/job scope: the live progress channel for the next run.
+        $this->app->scoped(Progress::class);
         // Stateless (cache-backed, keyed per user): a plain binding avoids sharing state across requests/workers (M-8).
         $this->app->bind(ApprovalLedger::class);
         // Scoped: built for the signed-in owner's model and reset between requests and queued jobs.
@@ -65,8 +65,8 @@ class AppServiceProvider extends ServiceProvider
         $this->app->bind(SkillCatalog::class, fn () => SkillCatalog::fromConfig());
         $this->app->singleton(NvdClient::class, fn () => NvdClient::fromConfig());
 
-        // The agent's toolbox. Adding a capability = one AgentTool class + one line here.
-        $this->app->singleton(ToolRegistry::class, fn (Application $app) => new ToolRegistry([
+        // The agent's toolbox (scoped because RunInvestigationTool holds the scoped HarnessRunner).
+        $this->app->scoped(ToolRegistry::class, fn (Application $app) => new ToolRegistry([
             $app->make(RunInvestigationTool::class),
             $app->make(ListInvestigationsTool::class),
             $app->make(GetInvestigationTool::class),
