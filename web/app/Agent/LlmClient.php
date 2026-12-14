@@ -5,6 +5,7 @@ namespace App\Agent;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -97,13 +98,13 @@ class LlmClient
                 // SVC-03: Outbound HTTP clients MUST NOT disable TLS verification.
                 if (str_contains($e->getMessage(), 'cURL error 60') || str_contains($e->getMessage(), 'certificate')) {
                     throw new LlmException(
-                        'TLS certificate verification failed for the LLM gateway at '.$this->baseUrl
-                        .'. Run `python scripts/setup.py` or set AGENT_CA_BUNDLE to a valid PEM bundle.',
+                        'TLS certificate verification failed for the LLM gateway. Run `python scripts/setup.py` or set AGENT_CA_BUNDLE to a valid PEM bundle.',
                         0,
                         $e,
                     );
                 }
-                throw new LlmException('Could not reach the LLM gateway at '.$this->baseUrl.': '.$e->getMessage(), 0, $e);
+                Log::warning('LLM gateway unreachable', ['error' => $e->getMessage()]);
+                throw new LlmException('Could not reach the LLM gateway. Check LLM_BASE_URL and network access.', 0, $e);
             }
 
             if ($response->status() !== 429 || $attempt >= self::RATE_LIMIT_RETRIES) {
@@ -211,11 +212,12 @@ class LlmClient
 
     private function describeFailure(Response $response): string
     {
-        $detail = $response->json('error.message') ?? $response->json('detail') ?? Str::limit($response->body(), 300);
+        // M-9: the upstream body is logged, never shown to the operator or stored in a chat reply.
+        Log::warning('LLM gateway error', ['status' => $response->status(), 'body' => Str::limit($response->body(), 500)]);
 
         return match ($response->status()) {
             401, 403 => 'The LLM gateway rejected the API key (HTTP '.$response->status().'). Check LLM_API_KEY in .env.',
-            default => 'The LLM gateway returned HTTP '.$response->status().': '.(is_string($detail) ? $detail : json_encode($detail)),
+            default => 'The LLM gateway returned HTTP '.$response->status().'. See the application log for details.',
         };
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Agent\Harness\JsonOutput;
 use App\Jobs\RollbackExecutedActionJob;
 use App\Models\ActionApproval;
 use App\Models\AuditLog;
@@ -400,7 +401,7 @@ class ActionExecutionService
                 targetAlias: $targetAlias,
                 status: 'failed',
                 reasons: ['harness_execution_exception'],
-                summary: Str::limit('Action execution failed unexpectedly: '.$e->getMessage(), 500),
+                summary: JsonOutput::sanitize('Action execution failed unexpectedly: '.$e->getMessage()),
                 approvalId: $approvalId,
                 dryRun: $dryRun,
             );
@@ -534,7 +535,7 @@ class ActionExecutionService
                 rollbackAction: (string) ($claim['target']['rollback_action'] ?? 'none'),
                 status: 'failed',
                 reasons: ['harness_rollback_exception'],
-                summary: Str::limit('Rollback failed unexpectedly: '.$e->getMessage(), 500),
+                summary: JsonOutput::sanitize('Rollback failed unexpectedly: '.$e->getMessage()),
                 dryRun: $dryRun,
             );
         }
@@ -697,7 +698,7 @@ class ActionExecutionService
                 targetAlias: (string) ($action['target_alias'] ?? $alert->host_alias),
                 status: 'failed',
                 reasons: ['harness_process_failed'],
-                summary: Str::limit(preg_replace('/\s+/', ' ', $err) ?: 'Harness execute-action failed.', 500),
+                summary: JsonOutput::sanitize($err ?: 'Harness execute-action failed.'),
                 approvalId: (string) ($approvalRecord['approval_id'] ?? ''),
                 dryRun: $dryRun,
             );
@@ -780,7 +781,7 @@ class ActionExecutionService
                 rollbackAction: (string) ($receipt['rollback_action'] ?? 'none'),
                 status: 'failed',
                 reasons: ['harness_rollback_failed'],
-                summary: Str::limit(preg_replace('/\s+/', ' ', $err) ?: 'Harness rollback-action failed.', 500),
+                summary: JsonOutput::sanitize($err ?: 'Harness rollback-action failed.'),
                 dryRun: $dryRun,
             );
         } finally {
@@ -1079,14 +1080,7 @@ class ActionExecutionService
      */
     private function parseJsonObject(string $output): ?array
     {
-        $start = strpos($output, '{');
-        $end = strrpos($output, '}');
-        if ($start === false || $end === false) {
-            return null;
-        }
-        $decoded = json_decode(substr($output, $start, $end - $start + 1), true);
-
-        return is_array($decoded) ? $decoded : null;
+        return JsonOutput::parseObject($output);
     }
 
     /**
