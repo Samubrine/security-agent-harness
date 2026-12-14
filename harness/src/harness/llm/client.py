@@ -27,6 +27,14 @@ from harness.util import estimate_tokens
 #: manifest.
 API_KEY_ENV = "HARNESS_MODEL_API_KEY"
 
+#: Backend-specific credential variables, consulted before the generic ``OPENAI_API_KEY``.
+_BACKEND_KEY_ENV: dict[str, str] = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
+
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 
 
@@ -84,6 +92,16 @@ def enforce_local(endpoint: str | None, *, allow_remote: bool, backend: str) -> 
     )
 
 
+def _token_count(value: Any, fallback: int) -> int:
+    """A backend may send ``"prompt_tokens": null``; fall back to the heuristic rather than crash."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
 def _heuristic_usage(system: str, user: str, text: str) -> tuple[int, int]:
     return estimate_tokens(system + user), estimate_tokens(text)
 
@@ -110,9 +128,13 @@ class OpenAICompatClient:
         self._allow_remote = allow_remote
         self.backend = backend
         if not api_key:
+            # The backend's own key comes first: a run against DeepSeek must not send whatever
+            # OPENAI_API_KEY happens to be exported to a different provider's endpoint.
+            specific = _BACKEND_KEY_ENV.get(backend)
             for env_var in (
                 API_KEY_ENV,
                 "HARNESS_API_KEY",
+                *((specific,) if specific else ()),
                 "OPENAI_API_KEY",
                 "DEEPSEEK_API_KEY",
                 "ANTHROPIC_API_KEY",
@@ -174,8 +196,8 @@ class OpenAICompatClient:
         in_toks, out_toks = _heuristic_usage(system, user, text)
         return ModelResponse(
             text=text,
-            input_tokens=int(usage.get("prompt_tokens", in_toks)),
-            output_tokens=int(usage.get("completion_tokens", out_toks)),
+            input_tokens=_token_count(usage.get("prompt_tokens"), in_toks),
+            output_tokens=_token_count(usage.get("completion_tokens"), out_toks),
             raw=body,
         )
 

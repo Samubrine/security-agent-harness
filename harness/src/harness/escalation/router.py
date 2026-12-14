@@ -269,7 +269,9 @@ class AlertTriageQueue:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(str(self.db_path), timeout=10.0)
+        # Autocommit mode: transactions are opened explicitly (BEGIN IMMEDIATE) so the
+        # read-check-insert in `acquire` cannot interleave with another worker's.
+        con = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         con.execute("PRAGMA journal_mode=WAL")
         return con
 
@@ -293,35 +295,64 @@ class AlertTriageQueue:
     def acquire(self, alert_id: str, *, now: datetime | None = None) -> tuple[bool, str]:
         when = now or utcnow()
         cutoff = (when - timedelta(hours=1)).isoformat()
-        with self._connect() as con:
-            row = con.execute(
-                "SELECT status, run_id FROM triage_queue WHERE alert_id = ?",
-                (alert_id,),
-            ).fetchone()
-            if row is not None:
-                status, run_id = row
-                return False, f"duplicate alert {alert_id!r} already recorded (status={status}, run_id={run_id})"
+        con = self._connect()
+        try:
+            # BEGIN IMMEDIATE takes the write lock before the duplicate/budget reads, so two
+            # concurrent acquirers serialise instead of both passing the check.
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                row = con.execute(
+                    "SELECT status, run_id FROM triage_queue WHERE alert_id = ?",
+                    (alert_id,),
+                ).fetchone()
+                retry = False
+                if row is not None:
+                    status, run_id = row
+                    if status != "failed":
+                        con.execute("ROLLBACK")
+                        return False, f"duplicate alert {alert_id!r} already recorded (status={status}, run_id={run_id})"
+                    retry = True
 
-            (recent_count,) = con.execute(
-                "SELECT COUNT(*) FROM triage_queue WHERE enqueued_at >= ?",
-                (cutoff,),
-            ).fetchone()
-            if int(recent_count) >= self.max_runs_per_hour:
-                return (
-                    False,
-                    f"hourly triage budget exhausted ({recent_count}/{self.max_runs_per_hour} runs in last hour)",
-                )
+                (recent_count,) = con.execute(
+                    "SELECT COUNT(*) FROM triage_queue WHERE enqueued_at >= ? AND alert_id != ?",
+                    (cutoff, alert_id),
+                ).fetchone()
+                if int(recent_count) >= self.max_runs_per_hour:
+                    con.execute("ROLLBACK")
+                    return (
+                        False,
+                        f"hourly triage budget exhausted ({recent_count}/{self.max_runs_per_hour} runs in last hour)",
+                    )
 
-            con.execute(
-                "INSERT INTO triage_queue(alert_id, status, run_id, enqueued_at) VALUES (?, ?, ?, ?)",
-                (alert_id, "triaging", None, when.isoformat()),
-            )
+                if retry:
+                    con.execute(
+                        "UPDATE triage_queue SET status = ?, run_id = NULL, enqueued_at = ?, finished_at = NULL "
+                        "WHERE alert_id = ? AND status = 'failed'",
+                        ("triaging", when.isoformat(), alert_id),
+                    )
+                else:
+                    con.execute(
+                        "INSERT INTO triage_queue(alert_id, status, run_id, enqueued_at) VALUES (?, ?, ?, ?)",
+                        (alert_id, "triaging", None, when.isoformat()),
+                    )
+                con.execute("COMMIT")
+            except BaseException:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
         return True, "acquired"
 
     def complete(self, alert_id: str, *, status: str, run_id: str | None = None, now: datetime | None = None) -> None:
         when = now or utcnow()
-        with self._connect() as con:
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
                 "UPDATE triage_queue SET status = ?, run_id = ?, finished_at = ? WHERE alert_id = ?",
                 (status, run_id, when.isoformat(), alert_id),
             )
+            con.execute("COMMIT")
+        finally:
+            con.close()

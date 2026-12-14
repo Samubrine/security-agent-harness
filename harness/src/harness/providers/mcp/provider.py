@@ -41,6 +41,8 @@ class McpProvider:
     trust_class: str = "local_mcp"
     timeout_s: int = 60
     requires_network_egress: bool = False
+    #: Where the server is reached, for a remote (non-stdio) server. ``None`` for a local subprocess.
+    endpoint: str | None = None
     description: str = ""
     parser: str = PARSER_NAME
     _spec: ProviderSpec | None = field(default=None, init=False, repr=False)
@@ -49,24 +51,27 @@ class McpProvider:
     def spec(self) -> ProviderSpec:
         if self._spec is None:
             declared = sorted({name for names in self.tool_arguments.values() for name in names})
+            remote = self.endpoint is not None or self.trust_class == "external_provider"
             self._spec = ProviderSpec(
                 id=self.provider_id,
                 kind="mcp",
                 capabilities=sorted(self.tool_for),
-                # What the server said its tools take, and nothing else - unless it said nothing at
-                # all, in which case there is no declaration to hold the model to and the schema stays
-                # permissive rather than denying every call for a server that is merely terse.
-                input_schema=(
-                    {"type": "object", "properties": {name: {} for name in declared},
-                     "additionalProperties": False}
-                    if declared
-                    else {"type": "object", "additionalProperties": True}
-                ),
+                # What the server said its tools take, and nothing else. A server that declared no
+                # properties accepts no model-chosen arguments: there is no declaration to hold the
+                # model to, so nothing it invents may pass (fail closed). `target` is added by the
+                # harness at the boundary and is not part of the model's arguments.
+                input_schema={
+                    "type": "object",
+                    "properties": {name: {} for name in declared},
+                    "additionalProperties": False,
+                },
                 output_media_type=MEDIA_TYPE,
                 parser=self.parser,
                 risk=self.risk,  # type: ignore[arg-type]
                 trust_class=self.trust_class,  # type: ignore[arg-type]
-                requires_network_egress=self.requires_network_egress,
+                requires_network_egress=self.requires_network_egress or remote,
+                transport="remote_service" if remote else "local_subprocess",
+                endpoint=self.endpoint,
                 timeout_s=self.timeout_s,
                 idempotent=True,
                 description=self.description or ("MCP provider " + self.provider_id),
@@ -126,7 +131,7 @@ class McpProvider:
                 exit_status="denied",
             )
         accepted = self.tool_arguments.get(tool)
-        if accepted:
+        if accepted is not None:
             undeclared = sorted(name for name in request.args if name not in accepted)
             if undeclared:
                 # Recorded as a gap rather than raised: this is the model proposing something the

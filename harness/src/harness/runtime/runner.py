@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 
+from collections.abc import Mapping
 from dataclasses import replace, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,8 @@ class RunRequest:
     events_db_path: Path | None = None
     #: Optional explicit set of scope aliases to retain in the run's GrantBook (e.g. host + logs).
     grant_aliases: tuple[str, ...] = ()
+    #: Optional host alias pinning ``LogQueryProvider`` during alert investigations.
+    pinned_host: str | None = None
 
     def resolved_runs_root(self) -> Path:
         return Path(self.runs_root) if self.runs_root else Path(self.root) / "runs"
@@ -222,6 +225,18 @@ def _register_parsers(parsers: ParserRegistry) -> None:
     parsers.register(LOG_QUERY_MEDIA_TYPE, LOG_QUERY_PARSER_NAME, parse_log_query_json)
 
 
+def _pinned_host_for(request: RunRequest) -> str | None:
+    if request.pinned_host and request.pinned_host.strip():
+        return request.pinned_host.strip()
+    if isinstance(request.alert_context, Mapping):
+        target = request.alert_context.get("target")
+        if isinstance(target, Mapping):
+            host_alias = target.get("host_alias")
+            if isinstance(host_alias, str) and host_alias.strip():
+                return host_alias.strip()
+    return None
+
+
 def _build_registry(
     request: RunRequest,
     snapshot: VulnerabilitySnapshot,
@@ -247,20 +262,22 @@ def _build_registry(
         registry.register(NmapProvider())
         live_log_root = Path(request.log_root) if request.log_root else None
         registry.register(LogFileProvider(root=live_log_root))
-        if request.events_db_path is not None:
-            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
     elif mode == "fixture":
         registry.register(SyntheticProvider(fixture_root=fixture_root / "nmap"))
         registry.register(LogFileProvider(root=fixture_log_root))
-        if request.events_db_path is not None:
-            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
     else:
         # "auto": preserves exact existing behaviour for `harness run`, tests, and eval/.
         registry.register(SyntheticProvider(fixture_root=fixture_root / "nmap"))
         registry.register(NmapProvider())
         registry.register(LogFileProvider(root=fixture_log_root))
-        if request.events_db_path is not None:
-            registry.register(LogQueryProvider(db_path=Path(request.events_db_path)))
+
+    if request.events_db_path is not None:
+        registry.register(
+            LogQueryProvider(
+                db_path=Path(request.events_db_path),
+                pinned_host=_pinned_host_for(request),
+            )
+        )
 
     registry.register(CveMatcherProvider(snapshot=snapshot, observations=observations))
     for provider in request.extra_providers:
@@ -485,7 +502,11 @@ def _execute_run(request: RunRequest, closers: list[Any]) -> RunArtifacts:
     if request.mcp_config is not None:
         from harness.providers.mcp.config import load_mcp_providers
 
-        mcp_providers = load_mcp_providers(Path(request.mcp_config), root=Path(request.root))
+        mcp_providers = load_mcp_providers(
+            Path(request.mcp_config),
+            root=Path(request.root),
+            allow_remote=request.allow_remote,
+        )
     request = replace(request, extra_providers=tuple(request.extra_providers) + tuple(mcp_providers))
     registry = _build_registry(
         request, snapshot, observations=lambda: list(loop_state.get("observations", [])), run_id=run_id

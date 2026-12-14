@@ -75,6 +75,11 @@ def _parse_iso(value: Any) -> datetime | None:
         return None
 
 
+def _fts5_quote(term: str) -> str:
+    """Quote free text as one FTS5 string so operators (``AND``, ``NEAR``, ``*``, ``col:``) are inert."""
+    return '"' + term.replace('"', '""') + '"'
+
+
 def _open_readonly(db_path: Path) -> sqlite3.Connection:
     resolved = db_path.resolve()
     uri = f"file:{resolved.as_posix()}?mode=ro"
@@ -275,6 +280,9 @@ class LogQueryProvider:
     db_path: Path | None = None
     max_limit: int = MAX_QUERY_LIMIT
     event_store_cls: Any | None = None
+    #: The host alias an alert investigation is scoped to. When set, queries are pinned to it and a
+    #: different model-supplied ``host`` is refused. Unset for free-form (non-alert) runs.
+    pinned_host: str | None = None
 
     @property
     def spec(self) -> ProviderSpec:
@@ -356,6 +364,20 @@ class LogQueryProvider:
 
         src_ip = request.args.get("src_ip")
         host = request.args.get("host")
+        pinned = (self.pinned_host or "").strip()
+        if pinned:
+            # An alert investigation is scoped to one host alias. A model-chosen `host` must not move
+            # the query to a different host's events; with no `host` the query is pinned to the alias.
+            if host not in (None, "") and str(host) != pinned:
+                return failed_result(
+                    request=request,
+                    provider=self.spec.id,
+                    error=f"`host` {str(host)!r} does not match the alert\'s scoped host alias {pinned!r}",
+                    impact="a log query outside the granted target was refused before querying SQLite",
+                    kind="permission_denied",
+                    exit_status="denied",
+                )
+            host = pinned
         category = request.args.get("category")
         action = request.args.get("action")
         user = request.args.get("user")
@@ -595,7 +617,7 @@ class LogQueryProvider:
                 if _has_fts(con) and "rowid" not in search.lower():
                     join_sql = " JOIN events_fts f ON f.rowid = e.rowid"
                     clauses.append("events_fts MATCH ?")
-                    params.append(search)
+                    params.append(_fts5_quote(search))
                 elif "message" in cols:
                     clauses.append("e.message LIKE ?")
                     params.append(f"%{search}%")

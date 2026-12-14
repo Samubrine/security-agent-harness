@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,7 @@ from harness.escalation.tiers import (
     APPROVAL_VALIDITY_SECONDS,
     DEFAULT_OWNER_ALLOWLIST_IPS,
     DEFAULT_ROLLBACK_TTL_SECONDS,
+    MIN_ROLLBACK_TTL_SECONDS,
     canonical_action_hash,
     is_tier3_action,
     tier_for_action_type,
@@ -72,11 +74,15 @@ def compute_approval_hmac(approval: ApprovalRecord | Mapping[str, Any], secret: 
     return f"hmac-sha256:{digest}"
 
 
+def receipt_digest(receipt: ActionExecutionReceipt | RollbackReceipt) -> str:
+    """SHA-256 over the receipt's canonical JSON form, excluding the digest field itself."""
+    body = receipt.model_dump(mode="json", exclude={"receipt_sha256"})
+    return f"sha256:{sha256_text(canonical_json(body))}"
+
+
 def _verify_receipt_sha256(receipt: ActionExecutionReceipt) -> bool:
     """Verify immutable SHA-256 integrity of an ActionExecutionReceipt before rollback (#49 H-01)."""
-    fields = receipt.model_dump(mode="json", exclude={"receipt_sha256"})
-    expected = f"sha256:{sha256_text(canonical_json(fields))}"
-    return hmac.compare_digest(expected, receipt.receipt_sha256)
+    return hmac.compare_digest(receipt_digest(receipt), receipt.receipt_sha256)
 
 
 def _consume_ledger_id(state_dir: Path, filename: str, item_id: str) -> bool:
@@ -186,6 +192,15 @@ class LocalReversibleAdapter:
         self.state_dir = Path(state_dir) if state_dir is not None else None
 
     @staticmethod
+    def _nft_set(proto: str, ip: Any) -> str:
+        """``blocked_<proto>_v6`` for an IPv6 element, ``blocked_<proto>_v4`` otherwise."""
+        try:
+            family = "v6" if ipaddress.ip_address(str(ip)).version == 6 else "v4"
+        except ValueError:
+            family = "v4"
+        return f"blocked_{proto}_{family}"
+
+    @staticmethod
     def build_apply_argv(template_id: str, target_alias: str, params: Mapping[str, Any]) -> list[str]:
         if template_id == "block_ip_nftables":
             proto = str(params.get("protocol", "tcp")).lower()
@@ -195,7 +210,7 @@ class LocalReversibleAdapter:
                 "element",
                 "inet",
                 "aegis_guard",
-                f"blocked_{proto}_v4",
+                LocalReversibleAdapter._nft_set(proto, params["src_ip"]),
                 "{",
                 f"{params['src_ip']}",
                 "timeout",
@@ -274,7 +289,7 @@ class LocalReversibleAdapter:
                 "element",
                 "inet",
                 "aegis_guard",
-                f"blocked_{proto}_v4",
+                LocalReversibleAdapter._nft_set(proto, rollback_params["src_ip"]),
                 "{",
                 f"{rollback_params['src_ip']}",
                 "}",
@@ -442,14 +457,17 @@ class LocalReversibleAdapter:
         return argv, summary
 
 
+_PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
+
+
 def _finalize_receipt(fields: dict[str, Any]) -> ActionExecutionReceipt:
-    digest = f"sha256:{sha256_text(canonical_json(fields))}"
-    return ActionExecutionReceipt(**fields, receipt_sha256=digest)
+    receipt = ActionExecutionReceipt(**fields, receipt_sha256=_PLACEHOLDER_DIGEST)
+    return receipt.model_copy(update={"receipt_sha256": receipt_digest(receipt)})
 
 
 def _finalize_rollback_receipt(fields: dict[str, Any]) -> RollbackReceipt:
-    digest = f"sha256:{sha256_text(canonical_json(fields))}"
-    return RollbackReceipt(**fields, receipt_sha256=digest)
+    receipt = RollbackReceipt(**fields, receipt_sha256=_PLACEHOLDER_DIGEST)
+    return receipt.model_copy(update={"receipt_sha256": receipt_digest(receipt)})
 
 
 def _parse_iso_dt(value: Any) -> datetime | None:
@@ -640,7 +658,8 @@ def execute_approved_action(
         target_alias=action.target_alias,
         parameters=action.parameters,
         scope=scope,
-        evidence_ips=evidence_ips,
+        # GOV-04: an omitted evidence set means "no verified evidence", never "skip the check".
+        evidence_ips=evidence_ips if evidence_ips is not None else (),
         owner_allowlist=owner_allowlist or DEFAULT_OWNER_ALLOWLIST_IPS,
     )
     if not validation.valid or validation.template is None:
@@ -726,6 +745,29 @@ def execute_approved_action(
     )
 
 
+_ROLLBACK_PARAM_FILLERS: dict[str, Any] = {"ttl_seconds": MIN_ROLLBACK_TTL_SECONDS, "requests_per_minute": 1}
+
+
+def _revalidate_rollback_params(receipt: ActionExecutionReceipt, template: Any, scope: Any) -> list[str]:
+    """Re-run the template's own parameter validation over a receipt's ``rollback_params``."""
+    params = dict(receipt.rollback_params)
+    if params.pop("target_alias", receipt.target_alias) != receipt.target_alias:
+        return ["rollback_target_alias_mismatch"]
+    for key in template.required_params:
+        if key not in params and key in _ROLLBACK_PARAM_FILLERS:
+            params[key] = _ROLLBACK_PARAM_FILLERS[key]
+    result = validate_template_parameters(
+        template_id=template.template_id,
+        action_type=template.action_type,
+        target_alias=receipt.target_alias,
+        parameters=params,
+        scope=scope,
+        evidence_ips=None,
+        owner_allowlist=DEFAULT_OWNER_ALLOWLIST_IPS,
+    )
+    return list(result.reasons)
+
+
 def rollback_action(
     receipt: ActionExecutionReceipt,
     *,
@@ -775,6 +817,13 @@ def rollback_action(
             ["receipt_integrity_mismatch"],
             "ActionExecutionReceipt SHA-256 verification failed; refusing tampered receipt (#49 H-01).",
         )
+    template = ACTION_TEMPLATES.get(receipt.template_id)
+    if template is None or template.rollback_action != rb_action:
+        return _reject(
+            "denied",
+            ["rollback_action_template_mismatch"],
+            f"Rollback action {rb_action!r} does not belong to template {receipt.template_id!r}.",
+        )
     if rb_action not in ALLOWLISTED_ROLLBACK_ACTIONS:
         return _reject(
             "denied",
@@ -809,6 +858,14 @@ def rollback_action(
             "denied",
             ["target_out_of_scope"],
             f"Rollback target {receipt.target_alias!r} is outside signed scope {scope.scope_id!r}.",
+        )
+
+    problems = _revalidate_rollback_params(receipt, template, scope)
+    if problems:
+        return _reject(
+            "denied",
+            ["rollback_params_invalid", *problems],
+            f"Rollback parameters failed re-validation: {', '.join(problems)}.",
         )
 
     if not dry_run and isinstance(exec_adapter, LocalReversibleAdapter) and exec_adapter.state_dir is None:

@@ -65,7 +65,7 @@ class ReplayModelClient:
         payload: dict[str, Any] = record.response or {}
         return ModelResponse(
             text=str(payload.get("text", "")),
-            input_tokens=int(payload.get("input_tokens", 0)),
-            output_tokens=int(payload.get("output_tokens", 0)),
+            input_tokens=int(payload.get("input_tokens") or 0),
+            output_tokens=int(payload.get("output_tokens") or 0),
             raw=dict(payload.get("raw") or {}),
         )

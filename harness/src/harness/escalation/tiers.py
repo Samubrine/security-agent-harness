@@ -31,15 +31,21 @@ MIN_ROLLBACK_TTL_SECONDS = 60
 MAX_ROLLBACK_TTL_SECONDS = 86400  # 24 hours max (§16)
 APPROVAL_VALIDITY_SECONDS = 900  # 15 minutes (APR-03)
 
+#: Container networks `isolate_container` may disconnect from / reconnect to. Anything else is refused.
+ALLOWED_CONTAINMENT_NETWORKS: frozenset[str] = frozenset({"labnet"})
+
 DEFAULT_OWNER_ALLOWLIST_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "10.77.0.10"})
 PROTECTED_USERNAMES: frozenset[str] = frozenset({"root", "admin", "administrator", "aegis", "postgres", "www-data", "nginx"})
 
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$><\r\n\x00]|\$\(|\\n|\\r")
 _FORBIDDEN_PARAM_KEYS = frozenset({"cmd", "command", "shell", "script", "exec", "argv", "raw_command", "bash", "sh"})
-_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# Names that end up as argv elements (`docker stop <name>`) may not start with "-": a leading dash
+# turns a name into an option (`--privileged`, `-f`) for the command that receives it.
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
+_NETWORK_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
 _ROUTE_RE = re.compile(r"^/[A-Za-z0-9._/?=&%-]{0,127}$")
 _USERNAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,63}$")
-_SERVICE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,64}$")
+_SERVICE_RE = re.compile(r"^[A-Za-z0-9._:@][A-Za-z0-9._:@-]{0,63}$")
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$", re.IGNORECASE)
 
 
@@ -286,6 +292,9 @@ ACTION_TEMPLATES: dict[str, ActionTemplate] = {
     ),
 }
 
+#: Containment templates whose named aliases must resolve to `net:` scope resources.
+_NET_RESOURCE_TEMPLATES: frozenset[str] = frozenset({"isolate_container", "stop_lab_service"})
+
 ALLOWLISTED_ROLLBACK_ACTIONS: frozenset[str] = frozenset(
     t.rollback_action for t in ACTION_TEMPLATES.values() if t.rollback_action is not None
 )
@@ -339,6 +348,17 @@ def _has_shell_metacharacters(value: Any) -> bool:
     return False
 
 
+def _same_ip(left: str, right: str) -> bool:
+    """Whether two address strings name the same host (``::1`` == ``0:0:0:0:0:0:0:1``)."""
+    try:
+        a, b = ipaddress.ip_address(left), ipaddress.ip_address(right)
+    except ValueError:
+        return False
+    a = getattr(a, "ipv4_mapped", None) or a
+    b = getattr(b, "ipv4_mapped", None) or b
+    return a == b
+
+
 def _validate_ip(
     ip_raw: Any,
     *,
@@ -355,11 +375,18 @@ def _validate_ip(
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return ["invalid_src_ip"]
+    # `::ffff:127.0.0.1` is the IPv4 loopback in disguise; judge the address it maps to.
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
     if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_link_local:
         reasons.append("protected_loopback_or_special_ip")
-    if ip_str in set(owner_allowlist) or ip_str in DEFAULT_OWNER_ALLOWLIST_IPS:
+    protected = set(owner_allowlist) | DEFAULT_OWNER_ALLOWLIST_IPS
+    if ip_str in protected or str(addr) in protected or any(_same_ip(ip_str, p) for p in protected):
         reasons.append("owner_allowlist_ip_protected")
-    if evidence_ips is not None and ip_str not in set(evidence_ips):
+    if evidence_ips is not None and not any(
+        ip_str == e or str(addr) == e or _same_ip(ip_str, e) for e in set(evidence_ips)
+    ):
         reasons.append("ip_not_in_verified_evidence")
     return reasons
 
@@ -482,10 +509,29 @@ def validate_template_parameters(
         elif scope is not None and calias not in scope.aliases:
             reasons.append("container_out_of_scope")
 
+    if scope is not None and template.template_id in _NET_RESOURCE_TEMPLATES:
+        # Containment templates act on a lab machine, so every alias they name must resolve to a
+        # network resource (`net:`), not a filesystem or other grant that happens to be in scope.
+        if target_alias in scope.aliases and not str(scope.aliases[target_alias]).startswith("net:"):
+            reasons.append("target_alias_not_a_network_resource")
+        for key in ("container_alias", "service_name"):
+            name = raw_params.get(key)
+            if isinstance(name, str) and name in scope.aliases and not str(scope.aliases[name]).startswith("net:"):
+                reasons.append(f"{key}_not_a_network_resource")
+
+    if "network_name" in raw_params and raw_params["network_name"] is not None:
+        nname = raw_params["network_name"]
+        if not isinstance(nname, str) or not _NETWORK_RE.match(nname):
+            reasons.append("invalid_network_name")
+        elif nname not in ALLOWED_CONTAINMENT_NETWORKS:
+            reasons.append("network_not_allowlisted")
+
     if "service_name" in raw_params and raw_params["service_name"] is not None:
         sname = raw_params["service_name"]
         if not isinstance(sname, str) or not _SERVICE_RE.match(sname):
             reasons.append("invalid_service_name")
+        elif scope is not None and sname not in scope.aliases:
+            reasons.append("service_out_of_scope")
 
     if "service" in raw_params and raw_params["service"] is not None:
         svc = raw_params["service"]
