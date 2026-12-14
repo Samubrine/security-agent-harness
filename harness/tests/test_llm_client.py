@@ -110,3 +110,13 @@ def test_openai_client_sends_no_auth_header_without_a_key(monkeypatch) -> None:
     monkeypatch.setattr(httpx, "post", fake_post)
     build_client(backend="openai", model_id="m").complete(system="s", user="u", step=1)
     assert seen["headers"] == {}
+
+
+def test_is_loopback_matches_egress_policy_and_rejects_protocol_relative() -> None:
+    assert is_loopback("http://127.0.1.1:8080") is True
+    assert is_loopback("http://[::ffff:127.0.0.1]:8080") is True
+    assert is_loopback("::1") is True
+    assert is_loopback("/var/run/llama.sock") is True
+    assert is_loopback("//evil.example/v1") is False
+    assert is_loopback("http://[::1") is False
+    assert is_loopback("http://10.0.0.5:11434") is False
