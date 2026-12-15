@@ -140,8 +140,8 @@ services:
         WORKDIR /workspace
         # `nmap` is the live provider's binary. Without it the adapter can only degrade, which is
         # how this lab was validated before: `native:nmap` reported a provider failure and the
-        # synthetic provider answered instead. No raw-socket capability is needed - with
-        # `cap_drop: [ALL]` nmap substitutes a TCP connect scan for its default SYN scan.
+        # synthetic provider answered instead. No raw-socket capability is needed - `NmapProvider`
+        # passes `--unprivileged` so nmap runs a TCP connect scan even as UID 0 under `cap_drop: [ALL]`.
         RUN apt-get update \
          && apt-get install -y --no-install-recommends nmap \
          && rm -rf /var/lib/apt/lists/*

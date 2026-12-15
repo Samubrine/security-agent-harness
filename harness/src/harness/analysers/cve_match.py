@@ -134,6 +134,20 @@ class CveCandidate:
     observation_ids: list[str] = field(default_factory=list)
 
 
+# Nmap service probes emit legacy CPE vendor names for some products (for instance
+# ``igor_sysoev`` for nginx), while NVD/snapshot entries use ``nginx`` / ``f5``. Normalise at
+# match time so ``parse_cpe`` and ``matched_cpe`` keep the exact observed CPE.
+_CPE_VENDOR_PRODUCT_ALIASES: dict[tuple[str, str], tuple[str, str]] = {
+    ("igor_sysoev", "nginx"): ("nginx", "nginx"),
+    ("f5", "nginx"): ("nginx", "nginx"),
+}
+
+
+def _canonical_vendor_product(vendor: str, product: str) -> tuple[str, str]:
+    key = (vendor.lower(), product.lower())
+    return _CPE_VENDOR_PRODUCT_ALIASES.get(key, key)
+
+
 class VulnerabilitySnapshot:
     """An immutable, digest-stamped set of version-range entries.
 
@@ -205,12 +219,13 @@ class VulnerabilitySnapshot:
             if parsed is None:
                 continue
             _, vendor, product, cpe_version = parsed
+            target_vp = _canonical_vendor_product(vendor, product)
             version = (versions or {}).get(cpe) or cpe_version
             key = version_key(version)
             if key is None:
                 continue
             for entry in self.entries:
-                if entry["vendor"] != vendor or entry["product"] != product:
+                if _canonical_vendor_product(entry["vendor"], entry["product"]) != target_vp:
                     continue
                 if not self._in_range(key, entry):
                     continue

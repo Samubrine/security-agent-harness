@@ -98,7 +98,10 @@ class NmapProvider:
                 kind="provider_failure",
             )
 
-        argv = [self.binary, "-sV", "-T4", "-oX", "-"]
+        # Force TCP connect scanning (--unprivileged): inside hardened containers with
+        # cap_drop: [ALL] running as UID 0, nmap otherwise assumes raw-socket privileges from
+        # euid==0 and aborts on eth0 instead of falling back to -sT.
+        argv = [self.binary, "--unprivileged", "-sV", "-T4", "-oX", "-"]
         if ports:
             argv += ["-p", str(ports)]
         argv.append(host)

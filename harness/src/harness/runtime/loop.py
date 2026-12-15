@@ -783,7 +783,7 @@ class InvestigationLoop:
             grant_id=proposal.grant,
             args=dict(proposal.args),
             taint=taint_level,
-            proposal_authored_under_taint=taint_level == "T3",
+            proposal_authored_under_taint=taint_level == "T3" or bool(self.alert_context),
             novel_resource=self._novel_resource(proposal),
         )
         self.provenance.add(
@@ -1565,9 +1565,10 @@ class InvestigationLoop:
 
     def _current_taint(self) -> str:
         levels = {"T0": 0, "T1": 1, "T2": 2, "T3": 3}
-        # An alert-driven run starts from T3: the alert text is advisory context that shaped the
-        # objective and the prompt, so a proposal authored under it is authored under taint.
-        worst = "T3" if self.alert_context else "T1"
+        # Observation/data taint starts at T1 (run configuration) and rises to the highest
+        # observation taint seen so far. Alert context is T3 prompt context and is tracked via
+        # `proposal_authored_under_taint`, not as tainted provider arguments.
+        worst = "T1"
         for obs in self.state.observations.values():
             if levels.get(obs.taint, 0) > levels[worst]:
                 worst = obs.taint
