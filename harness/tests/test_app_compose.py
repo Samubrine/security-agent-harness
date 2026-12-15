@@ -95,3 +95,12 @@ def test_lab_logs_are_mounted_read_only_everywhere() -> None:
 def test_the_image_runs_as_an_unprivileged_user() -> None:
     users = re.findall(r"^USER\s+(\S+)", DOCKERFILE.read_text(encoding="utf-8"), re.M)
     assert users and users[-1] not in {"root", "0"}
+
+
+def test_lab_harness_authority_mount_handles_unset_home_and_xdg() -> None:
+    lab = _load(LAB_COMPOSE)
+    volumes = [str(v) for v in lab["services"]["lab-harness"]["volumes"]]
+    authority_mounts = [v for v in volumes if ":/authority" in v]
+    assert authority_mounts == [
+        "${XDG_CONFIG_HOME:-${HOME:-${USERPROFILE:-}}/.config}/security-agent-harness:/authority:ro"
+    ]
