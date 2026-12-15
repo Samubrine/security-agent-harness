@@ -54,6 +54,12 @@ return [
 
     'url' => env('APP_URL', 'http://localhost'),
 
+    // Behind a reverse proxy that rewrites Host to its upstream (e.g. https://aegis.example ->
+    // http://10.0.0.5:8000), Laravel would build every asset, form and redirect URL from the
+    // upstream address, which the browser then blocks as mixed content / CSP. When true, every
+    // generated URL uses APP_URL (scheme included) instead of the incoming request.
+    'force_url' => (bool) env('APP_FORCE_URL', false),
+
     /*
     |--------------------------------------------------------------------------
     | Application Timezone

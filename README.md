@@ -137,6 +137,27 @@ and signs the lab scope, installs Composer/npm dependencies, prepares `web/.env`
 and seeders, builds frontend assets, and configures a CA bundle on Windows if needed. Run
 `python scripts/setup.py --check` for a read-only check.
 
+#### Docker (demo or lab box)
+
+Prerequisites: **Docker** with Compose v2.24+ on Linux. Nothing else is installed on the host.
+
+```bash
+make lab-up            # the targets first: the app stack joins their internal network
+make app-up            # build and start web, queue, scheduler and the SIEM collector
+make app-bootstrap     # register the lab for test@example.com and issue the collector's tokens
+# open http://127.0.0.1:8000 and log in as test@example.com / password
+```
+
+`compose.yaml` runs one image (`docker/Dockerfile`: PHP 8.4, Python 3.13, nmap) in four roles.
+First boot generates `APP_KEY`, the approval HMAC secret and the scope keypair, migrates and seeds
+the database; all of it persists in named volumes. The UI binds to loopback unless
+`SAH_WEB_BIND`/`SAH_WEB_PORT` say otherwise, and only the read-only collector gets the Docker
+socket (it runs in the host network namespace to watch the host's ports). LLM settings go in
+`docker/app.env` (copy `docker/app.env.example`). The stack never changes the lab: it attaches to
+`sah-lab_labnet` as an external network, so the targets keep `internal: true` and no published
+ports. Behind an HTTPS reverse proxy, set `APP_URL=https://your.domain` and `APP_FORCE_URL=true`
+(root `.env`) so assets, forms and redirects use the public URL rather than the upstream address.
+
 #### Manual setup
 
 ```bash
@@ -415,13 +436,16 @@ The repository holds two applications that talk over a frozen JSON contract, plu
 README.md, Makefile       entry points (`make help`)
 .github/
   workflows/ci.yml        merge gate: Python (ruff + pytest), Python 3.13, Contracts, Laravel
-                          (Pint + Vite build + PHPUnit), Package, install on Linux/macOS/Windows
+                          (Pint + Vite build + PHPUnit), Docker image, Package, install on
+                          Linux/macOS/Windows
   workflows/release.yml   v* tags: reuse CI's checked wheel and publish a GitHub release
   workflows/audit.yml     report-only pip-audit, composer audit and npm audit
   workflows/lab-smoke.yml build and boot the lab, check isolation, banners and logs, replay the
                           SIEM fixtures against it and check the collector's alerts
   dependabot.yml          grouped updates for actions, pip, composer and npm
 scripts/setup.py          one-command setup for the whole stack
+compose.yaml              the app stack in Docker: web, queue, scheduler, SIEM collector (`make app-up`)
+docker/                   its image (Dockerfile), role entrypoint and lab bootstrap script
 docs/
   QUICKSTART.md           cross-platform first run
   contracts/              siem_alert_v1 and investigation_result_v1 JSON schemas + examples

@@ -37,7 +37,7 @@ EVAL_ARGS ?=
 E2E_ARGS  ?= --llm scripted
 
 .DEFAULT_GOAL := help
-.PHONY: help install test test-web lint lab-up lab-down scope run replay eval e2e doctor
+.PHONY: help install test test-web lint lab-up lab-down app-up app-bootstrap app-down scope run replay eval e2e doctor
 
 help:
 	@echo "make install    - install the package and dev dependencies into .venv"
@@ -46,6 +46,9 @@ help:
 	@echo "make lint       - byte-compile and (when available) lint every first-party tree"
 	@echo "make lab-up     - start the egress-isolated lab targets (no host ports published)"
 	@echo "make lab-down   - stop the lab and remove its network"
+	@echo "make app-up     - build and start the app stack in Docker (web, queue, scheduler, siem)"
+	@echo "make app-bootstrap - register the lab and issue the collector's ingest tokens (OWNER=email)"
+	@echo "make app-down   - stop the app stack (its volumes are kept)"
 	@echo "make scope      - create the scope keypair outside the repo and sign the lab scope record"
 	@echo "make run        - run one investigation (SKILL= OBJECTIVE= RUN=)"
 	@echo "make replay     - replay a recorded run (RUN=)"
@@ -79,6 +82,21 @@ lab-up:
 
 lab-down:
 	docker compose -f $(LAB_COMPOSE) down --volumes --remove-orphans
+
+# The app stack (compose.yaml, issue #69) joins the lab's network, so `lab-up` comes first.
+# DOCKER_GID lets the read-only SIEM collector use the Docker socket (`docker logs`/`docker ps`).
+APP_COMPOSE := docker compose -f $(REPO_ROOT)/compose.yaml
+OWNER ?= test@example.com
+
+app-up:
+	@docker network inspect sah-lab_labnet >/dev/null 2>&1 || { echo "app-up: run 'make lab-up' first"; exit 1; }
+	DOCKER_GID=$$(stat -c %g /var/run/docker.sock) $(APP_COMPOSE) up --build --detach
+
+app-bootstrap:
+	$(APP_COMPOSE) exec web bootstrap-lab $(OWNER)
+
+app-down:
+	$(APP_COMPOSE) down
 
 scope:
 	cd $(HARNESS_DIR) && $(PY) -m scripts.gen_scope_keypair --skip-if-exists \

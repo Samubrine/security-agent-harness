@@ -8,3 +8,7 @@
 # the only setting that keeps a content address meaningful across checkouts.
 harness/tests/fixtures/**/artifacts/**  -text
 harness/eval/results/**                 -text
+
+# Shell scripts are copied into Linux images and executed there: a CRLF checkout on Windows would
+# leave `bash\r` in the shebang and break every container role.
+*.sh                                    text eol=lf
