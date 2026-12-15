@@ -1,6 +1,6 @@
 [project]
 name = "security-agent-harness"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local-first agentic security investigation harness (deterministic spine, local model brain)"
 readme = "README.md"
 requires-python = ">=3.12"
