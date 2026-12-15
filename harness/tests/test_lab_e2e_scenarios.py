@@ -725,18 +725,22 @@ def test_e2e_s6_llm_switching_and_k1_byok_redaction(
         assert secret not in replay_text
 
 
-def test_e2e_s6_live_demo_script_llm_flag_selection() -> None:
+def _load_e2e_demo_module() -> Any:
     import importlib.util
+    import sys
 
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "e2e_demo.py"
     assert script_path.is_file()
     spec = importlib.util.spec_from_file_location("e2e_demo", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    import sys
-
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_e2e_s6_live_demo_script_llm_flag_selection() -> None:
+    mod = _load_e2e_demo_module()
 
     sel_ollama = mod.resolve_llm_profile("ollama", env={})
     assert sel_ollama.backend == "ollama"
@@ -757,4 +761,149 @@ def test_e2e_s6_live_demo_script_llm_flag_selection() -> None:
     assert sel_byok.model_id == "deepseek-chat"
     assert sel_byok.endpoint == "https://api.deepseek.com/v1"
     assert sel_byok.allow_remote is True
+
+
+def test_e2e_compose_env_and_authority_dir_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_e2e_demo_module()
+    win_home = str(tmp_path / "win-user")
+
+    # HOME unset -> populated from USERPROFILE; authority dir resolves under USERPROFILE/.config
+    compose_env = mod._compose_env({"USERPROFILE": win_home})
+    assert compose_env["HOME"] == win_home
+    assert mod._authority_dir({"USERPROFILE": win_home}) == Path(win_home) / ".config" / "security-agent-harness"
+
+    # HOME blank -> populated from USERPROFILE; blank XDG_CONFIG_HOME ignored
+    blank_env = {"HOME": "   ", "USERPROFILE": win_home, "XDG_CONFIG_HOME": ""}
+    assert mod._compose_env(blank_env)["HOME"] == win_home
+    assert mod._authority_dir(blank_env) == Path(win_home) / ".config" / "security-agent-harness"
+
+    # Explicit HOME and XDG_CONFIG_HOME are preserved
+    linux_env = {"HOME": "/home/alice", "XDG_CONFIG_HOME": "/custom/xdg"}
+    assert mod._compose_env(linux_env)["HOME"] == "/home/alice"
+    assert mod._authority_dir(linux_env) == Path("/custom/xdg") / "security-agent-harness"
+
+    # Neither HOME nor USERPROFILE -> falls back to Path.home()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fallback-home"))
+    assert mod._compose_env({})["HOME"] == str(tmp_path / "fallback-home")
+    assert mod._authority_dir({}) == tmp_path / "fallback-home" / ".config" / "security-agent-harness"
+
+
+def test_e2e_container_compose_calls_populate_home_when_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_e2e_demo_module()
+    user_home = tmp_path / "userprofile"
+    auth_dir = user_home / ".config" / "security-agent-harness"
+    auth_dir.mkdir(parents=True)
+    for fname in ("scope_ed25519_private.pem", "scope_ed25519_public.pem", "lab_scope.signed.json"):
+        (auth_dir / fname).write_text("stub", encoding="utf-8")
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+
+    alert_file = tmp_path / "alert.json"
+    alert_file.write_text("{}", encoding="utf-8")
+
+    staged_runs = tmp_path / "runs"
+    monkeypatch.setattr(mod, "HARNESS_DIR", tmp_path)
+
+    captured: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> Any:
+        captured.append((cmd, env))
+        res = MagicMock()
+        res.returncode = 0
+        res.stderr = ""
+        if "run" in cmd:
+            res.stdout = json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "alert_id": "live-e2e-s4-tier3",
+                    "detected_at": "2026-12-15T00:00:00Z",
+                    "processed_at": "2026-12-15T00:00:01Z",
+                    "pipeline_status": "failed",
+                    "alert_summary": {
+                        "siem_source": "aegis-siem",
+                        "rule_id": "SIEM-VULN-NGINX-001",
+                        "rule_name": "Vulnerable nginx service",
+                        "siem_severity": "high",
+                        "host_alias": "lab-web-02",
+                    },
+                    "investigation": None,
+                    "escalation": None,
+                    "error": "stubbed",
+                }
+            )
+        else:
+            res.stdout = ""
+        return res
+
+    monkeypatch.setattr(mod, "_run", _fake_run)
+
+    # _ensure_harness_image: image inspect returns 1, then docker compose build runs with HOME populated
+    def _fake_run_build(
+        cmd: list[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> Any:
+        captured.append((cmd, env))
+        res = MagicMock()
+        res.returncode = 1 if cmd[:3] == ["docker", "image", "inspect"] else 0
+        res.stdout = ""
+        res.stderr = ""
+        return res
+
+    monkeypatch.setattr(mod, "_run", _fake_run_build)
+    mod._ensure_harness_image()
+    assert len(captured) == 2
+    build_cmd, build_env = captured[1]
+    assert build_cmd[:2] == ["docker", "compose"]
+    assert build_env is not None and build_env["HOME"] == str(user_home)
+
+    captured.clear()
+    monkeypatch.setattr(mod, "_run", _fake_run)
+    result = mod._run_container_investigate_alert(alert_file=alert_file, run_name="e2e-live-s4")
+    assert result.alert_id == "live-e2e-s4-tier3"
+    assert (staged_runs / "e2e-live-s4-alert.json").is_file()
+    assert len(captured) == 1
+    run_cmd, run_env = captured[0]
+    assert run_cmd[:2] == ["docker", "compose"]
+    assert "/authority/lab_scope.signed.json" in run_cmd
+    assert run_env is not None and run_env["HOME"] == str(user_home)
+
+
+def test_e2e_ensure_container_authority_uses_authority_dir_and_compose_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_e2e_demo_module()
+    user_home = tmp_path / "winhome"
+    expected_dir = user_home / ".config" / "security-agent-harness"
+
+    sub_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_sub_run(cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool) -> Any:
+        sub_calls.append((cmd, env))
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr(mod.subprocess, "run", _fake_sub_run)
+    signed, pub = mod._ensure_container_authority(env={"USERPROFILE": str(user_home)})
+
+    assert signed == expected_dir / "lab_scope.signed.json"
+    assert pub == expected_dir / "scope_ed25519_public.pem"
+    assert len(sub_calls) == 2
+    assert "scripts.gen_scope_keypair" in sub_calls[0][0]
+    assert str(expected_dir / "scope_ed25519_private.pem") in sub_calls[0][0]
+    assert "scripts.sign_lab_scope" in sub_calls[1][0]
+    assert str(signed) in sub_calls[1][0]
+    assert sub_calls[0][1]["HOME"] == str(user_home)
+    assert sub_calls[1][1]["HOME"] == str(user_home)
 

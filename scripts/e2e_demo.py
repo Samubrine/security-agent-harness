@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -130,7 +131,33 @@ class ScenarioOutcome:
     details: dict[str, Any]
 
 
-def _run(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+def _compose_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess env for `docker compose`, populating HOME when unset/blank."""
+    merged = dict(os.environ if env is None else env)
+    if not merged.get("HOME", "").strip():
+        fallback_home = merged.get("USERPROFILE", "").strip() or str(Path.home())
+        merged["HOME"] = fallback_home
+    return merged
+
+
+def _authority_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Resolve the host directory holding signed scope material for `lab-harness`."""
+    environ = os.environ if env is None else env
+    config_home = environ.get("XDG_CONFIG_HOME", "").strip()
+    if config_home:
+        return Path(config_home) / "security-agent-harness"
+    home = environ.get("HOME", "").strip() or environ.get("USERPROFILE", "").strip()
+    base = Path(home) if home else Path.home()
+    return base / ".config" / "security-agent-harness"
+
+
+def _run(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    input_text: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=REPO_ROOT,
@@ -138,6 +165,7 @@ def _run(cmd: list[str], *, check: bool = True, input_text: str | None = None) -
         input=input_text,
         capture_output=True,
         check=check,
+        env=dict(env) if env is not None else None,
     )
 
 
@@ -185,6 +213,7 @@ def _ensure_harness_image() -> None:
     build = _run(
         ["docker", "compose", "-f", str(REPO_ROOT / "lab" / "docker-compose.yml"), "--profile", "harness", "build", "lab-harness"],
         check=False,
+        env=_compose_env(),
     )
     if build.returncode != 0:
         raise SystemExit(f"Failed to build {HARNESS_IMAGE}:\n{build.stderr.strip()}")
@@ -271,26 +300,43 @@ def _ensure_host_scope(work_dir: Path, *, log_dir: Path) -> tuple[Path, Path]:
     return scope_path, pub
 
 
-def _ensure_container_authority() -> tuple[Path, Path]:
+def _ensure_container_authority(env: Mapping[str, str] | None = None) -> tuple[Path, Path]:
     """Ensure ~/.config/security-agent-harness has signed lab scope for `lab-harness` container."""
-    config_home = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(config_home) if config_home else Path.home() / ".config"
-    scope_dir = base / "security-agent-harness"
+    scope_dir = _authority_dir(env)
     priv = scope_dir / "scope_ed25519_private.pem"
     pub = scope_dir / "scope_ed25519_public.pem"
     signed = scope_dir / "lab_scope.signed.json"
     if not (priv.is_file() and pub.is_file() and signed.is_file()):
-        env = {**os.environ, "PYTHONPATH": str(HARNESS_DIR)}
+        sub_env = {**_compose_env(env), "PYTHONPATH": str(HARNESS_DIR)}
         subprocess.run(
-            [sys.executable, "-m", "scripts.gen_scope_keypair", "--skip-if-exists"],
+            [
+                sys.executable,
+                "-m",
+                "scripts.gen_scope_keypair",
+                "--skip-if-exists",
+                "--private-key",
+                str(priv),
+                "--public-key",
+                str(pub),
+            ],
             cwd=HARNESS_DIR,
-            env=env,
+            env=sub_env,
             check=True,
         )
         subprocess.run(
-            [sys.executable, "-m", "scripts.sign_lab_scope"],
+            [
+                sys.executable,
+                "-m",
+                "scripts.sign_lab_scope",
+                "--private-key",
+                str(priv),
+                "--public-key",
+                str(pub),
+                "--out",
+                str(signed),
+            ],
             cwd=HARNESS_DIR,
-            env=env,
+            env=sub_env,
             check=True,
         )
     return signed, pub
@@ -519,9 +565,11 @@ def _run_container_investigate_alert(
     *,
     alert_file: Path,
     run_name: str,
+    env: Mapping[str, str] | None = None,
 ) -> InvestigationResultV1:
     """Run `harness investigate-alert` inside `lab-harness` container on `labnet` (real nmap)."""
-    _ensure_container_authority()
+    compose_env = _compose_env(env)
+    _ensure_container_authority(env=compose_env)
     host_runs = HARNESS_DIR / "runs"
     host_runs.mkdir(parents=True, exist_ok=True)
     staged_alert = host_runs / f"{run_name}-alert.json"
@@ -552,7 +600,7 @@ def _run_container_investigate_alert(
         out_rel,
         "--json",
     ]
-    res = _run(cmd, check=False)
+    res = _run(cmd, check=False, env=compose_env)
     if res.returncode != 0:
         raise SystemExit(f"Container investigate-alert failed ({run_name}):\n{res.stdout}\n{res.stderr}")
     return InvestigationResultV1.model_validate_json(res.stdout)

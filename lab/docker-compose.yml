@@ -171,7 +171,8 @@ services:
       - harness-state:/workspace/state
       # Authority material stays outside the repository (the Makefile writes it there) and is
       # mounted read-only, so the container can verify a scope it cannot rewrite.
-      - ${HOME}/.config/security-agent-harness:/authority:ro
+      # Fall back to USERPROFILE when HOME is unset/blank (Windows) and honour XDG_CONFIG_HOME.
+      - ${XDG_CONFIG_HOME:-${HOME:-${USERPROFILE:-}}/.config}/security-agent-harness:/authority:ro
     networks:
       labnet:
         # 10.77.0.10 is the management address that appears as the legitimate source of traffic
