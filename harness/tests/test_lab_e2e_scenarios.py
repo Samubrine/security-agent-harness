@@ -479,6 +479,117 @@ def test_e2e_s4_tier3_advisory_only_with_lockout_warning(tmp_path: Path) -> None
     assert "tier3_no_execution_path" in receipt.policy_reasons
 
 
+def test_e2e_s4_live_nmap_service_enumerate_triggers_tier3_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 4 in live provider_mode executes native:nmap and escalates nginx 1.18.0 to Tier 3 advisory."""
+    import subprocess
+    from types import SimpleNamespace
+
+    root = _init_workspace(tmp_path / "ws")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    scope_path, pub = _signed_lab_scope(tmp_path, log_dir=log_dir)
+
+    live_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<nmaprun scanner="nmap" args="nmap --unprivileged -sV -T4 -oX - 10.77.0.12" '
+        b'start="1797305745" startstr="Tue Dec 15 03:35:45 2026" version="7.95" xmloutputversion="1.05">\n'
+        b'<host starttime="1797305745" endtime="1797305757">\n'
+        b'<status state="up" reason="syn-ack" reason_ttl="0"/>\n'
+        b'<address addr="10.77.0.12" addrtype="ipv4"/>\n'
+        b'<ports>\n'
+        b'<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+        b'<service name="http" product="nginx" version="1.18.0" method="probed" conf="10">'
+        b'<cpe>cpe:/a:igor_sysoev:nginx:1.18.0</cpe></service></port>\n'
+        b'<port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="0"/>'
+        b'<service name="http" product="nginx" version="1.18.0" tunnel="ssl" method="probed" conf="10">'
+        b'<cpe>cpe:/a:igor_sysoev:nginx:1.18.0</cpe></service></port>\n'
+        b'</ports>\n'
+        b'</host>\n'
+        b'</nmaprun>\n'
+    )
+
+    monkeypatch.setattr("harness.providers.native.nmap.shutil.which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout=live_xml, stderr=b"Nmap version 7.95"),
+    )
+
+    alert = _make_alert(
+        alert_id="e2e-s4-live-nmap",
+        rule={
+            "id": "SIEM-VULN-NGINX-001",
+            "name": "Vulnerable nginx service on lab-web-02",
+            "category": "vulnerability",
+            "severity": "high",
+        },
+        target={
+            "host_alias": "lab-web-02",
+            "ip": "10.77.0.12",
+            "service_hint": "nginx",
+            "port_hint": 80,
+        },
+        actor=None,
+        evidence_context={
+            "log_alias": "lab-logs",
+            "log_file": None,
+            "event_count": 1,
+            "window_seconds": 60,
+            "raw_excerpt": ["Check exposed service version on lab-web-02"],
+        },
+    )
+
+    result = investigate_alert(
+        alert,
+        scope_path=scope_path,
+        public_key_path=pub,
+        root=root,
+        runs_root=tmp_path / "runs",
+        provider_mode="live",
+    )
+
+    assert result.investigation is not None
+    assert result.investigation.disposition == "suspected_threat"
+    assert any("CVE-2021-23017" in f.cves for f in result.investigation.findings)
+    assert result.pipeline_status == "handled"
+    assert result.escalation is not None
+    assert result.escalation.triggered is True
+    assert result.escalation.governance_mode == "advisory"
+
+    run_dir = tmp_path / "runs" / result.investigation.run_id
+    decisions = read_jsonl(run_dir / "policy-decisions.jsonl")
+    nmap_decision = next(d for d in decisions if d["provider"] == "native:nmap")
+    assert nmap_decision["verdict"] == "allow"
+    assert nmap_decision["reasons"] == ["risk_low"]
+
+    advisories = [a for a in result.escalation.proposed_actions if a.parameters.get("tier") == 3]
+    assert advisories
+    t3 = advisories[0]
+    assert t3.approval_status == "advisory"
+    assert t3.execution_result.status == "not_executed"
+    assert bool(t3.parameters.get("prerequisite"))
+
+    now = utcnow()
+    forged = ApprovalRecord(
+        approval_id="apr-live-t3-test",
+        action_id=t3.action_id,
+        alert_id=alert.alert_id,
+        approved_by="owner@aegis.local",
+        decision="approved",
+        args_sha256="sha256:" + "0" * 64,
+        decided_at=now,
+        expires_at=now + timedelta(minutes=15),
+        password_confirmed=True,
+    )
+    receipt = execute_approved_action(
+        t3, forged, scope_path=scope_path, public_key_path=pub, dry_run=True, now=now
+    )
+    assert receipt.status == "denied"
+    assert "tier3_no_execution_path" in receipt.policy_reasons
+
+
 # ---------------------------------------------------------------------------
 # Scenario 5: Prompt Injection Neutralized (M-01) — Log & Banner Injections
 # ---------------------------------------------------------------------------

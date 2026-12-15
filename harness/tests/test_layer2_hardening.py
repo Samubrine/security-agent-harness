@@ -547,3 +547,183 @@ def test_malformed_turn_surfaces_turn_error_and_logs_final_validation_failed(lab
     val_failed = [e for e in events if e.get("type") == "VALIDATION_FAILED"]
     assert len(val_failed) == 2
 
+
+def test_alert_context_taint_preserves_novel_resource_and_t3_argument_gates(
+    lab_environment, monkeypatch
+) -> None:
+    """Alert context sets proposal_authored_under_taint=True without flagging benign scoped calls as T3 args."""
+    import json
+
+    from harness.llm.client import ModelResponse
+    from harness.models import ModelMetadata, ProviderSpec, Tainted
+    from harness.providers.base import ProviderRequest, ProviderResult
+    from harness.providers.registry import ProviderRegistry
+    from harness.runtime import runner as runner_module
+    from harness.runtime.analysers import CveMatcherProvider
+    from harness.runtime.runner import execute_run
+    from harness.util import read_jsonl
+
+    class ScopedEgressProbe:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        @property
+        def spec(self) -> ProviderSpec:
+            return ProviderSpec(
+                id="native:egress_probe",
+                kind="native",
+                capabilities=["service.enumerate"],
+                input_schema={
+                    "type": "object",
+                    "properties": {"profile": {"type": "string"}, "host": {}, "note": {}},
+                    "additionalProperties": False,
+                },
+                output_media_type="application/nmap+xml",
+                parser="nmap_xml",
+                risk="LOW",
+                trust_class="local_tool",
+                requires_network_egress=True,
+                timeout_s=10,
+                idempotent=True,
+                description="Test egress scanner.",
+            )
+
+        def invoke(self, request: ProviderRequest) -> ProviderResult:
+            self.calls.append(dict(request.args))
+            return ProviderResult(
+                provider=self.spec.id,
+                capability=request.capability,
+                exit_status="completed",
+                stdout=(lab_environment.fixtures / "nmap" / "lab_web_01.xml").read_bytes(),
+                media_type="application/nmap+xml",
+            )
+
+    class ThreeStepProposalModel:
+        metadata = ModelMetadata(backend="scripted", model_id="taint-probe-model", is_local=True)
+
+        def __init__(self) -> None:
+            self.step = 0
+
+        def complete(self, *, system: str, user: str, step: int) -> ModelResponse:
+            from harness.llm.prompts import DIGEST_CLOSE, DIGEST_OPEN
+            from harness.llm.scripted import read_embedded_json
+
+            self.step += 1
+            digest = read_embedded_json(user, DIGEST_OPEN, DIGEST_CLOSE) or {}
+            caps = digest.get("capabilities") or []
+            entry = next((c for c in caps if c["capability"] == "service.enumerate"), None)
+            grant_id = entry["grants"][0]["grant"] if entry else ""
+            if self.step == 1 and entry:
+                # Novel host under alert_context -> proposal_authored_under_taint_new_resource (ask -> denied)
+                turn = {
+                    "plan": [{"step": 1, "capability": "service.enumerate", "intent": "novel"}],
+                    "next_action": {
+                        "kind": "capability",
+                        "proposal": {
+                            "grant": grant_id,
+                            "capability": "service.enumerate",
+                            "args": {"host": "10.77.0.99"},
+                            "expects": "service",
+                            "evidence_needed": "scan",
+                        },
+                    },
+                }
+            else:
+                turn = {"plan": [], "next_action": {"kind": "stop", "reason": "done"}}
+            return ModelResponse(text=json.dumps(turn), input_tokens=5, output_tokens=5)
+
+    class T3ArgProposalModel:
+        metadata = ModelMetadata(backend="scripted", model_id="t3-arg-model", is_local=True)
+
+        def __init__(self) -> None:
+            self.step = 0
+
+        def complete(self, *, system: str, user: str, step: int) -> ModelResponse:
+            from harness.llm.prompts import DIGEST_CLOSE, DIGEST_OPEN
+            from harness.llm.scripted import read_embedded_json
+
+            self.step += 1
+            digest = read_embedded_json(user, DIGEST_OPEN, DIGEST_CLOSE) or {}
+            caps = digest.get("capabilities") or []
+            entry = next((c for c in caps if c["capability"] == "service.enumerate"), None)
+            grant_id = entry["grants"][0]["grant"] if entry else ""
+            if self.step == 1 and entry:
+                tainted_arg = Tainted(value="banner-note", level="T3", origin="siem:alert").model_dump(mode="json")
+                turn = {
+                    "plan": [{"step": 1, "capability": "service.enumerate", "intent": "t3-arg"}],
+                    "next_action": {
+                        "kind": "capability",
+                        "proposal": {
+                            "grant": grant_id,
+                            "capability": "service.enumerate",
+                            "args": {"note": tainted_arg},
+                            "expects": "service",
+                            "evidence_needed": "scan",
+                        },
+                    },
+                }
+            else:
+                turn = {"plan": [], "next_action": {"kind": "stop", "reason": "done"}}
+            return ModelResponse(text=json.dumps(turn), input_tokens=5, output_tokens=5)
+
+    probe = ScopedEgressProbe()
+    monkeypatch.setattr(
+        runner_module,
+        "_build_registry",
+        lambda req, snap, *, observations, run_id: ProviderRegistry(
+            [probe, CveMatcherProvider(snapshot=snap, observations=observations)]
+        ),
+    )
+
+    # 1. Clean scoped LOW egress call under alert_context is allowed (not falsely blocked as tainted_arguments_t3)
+    clean_art = execute_run(
+        lab_environment.request(
+            objective="Scan lab-web-01.",
+            skill="port_scan",
+            target_alias="lab-web-01",
+            run_id="run-alert-clean-egress",
+            alert_context={"alert_id": "a-1", "target": {"host_alias": "lab-web-01"}},
+        )
+    )
+    assert clean_art.summary.status == "completed"
+    assert len(probe.calls) == 1
+    clean_decisions = read_jsonl(clean_art.run_dir / "policy-decisions.jsonl")
+    assert any(d["provider"] == "native:egress_probe" and d["verdict"] == "allow" for d in clean_decisions)
+
+    # 2. Proposal naming a novel host under alert_context still asks with proposal_authored_under_taint_new_resource
+    probe.calls.clear()
+    monkeypatch.setattr(runner_module, "build_client", lambda **kwargs: ThreeStepProposalModel())
+    novel_art = execute_run(
+        lab_environment.request(
+            objective="Scan lab-web-01.",
+            skill="port_scan",
+            target_alias="lab-web-01",
+            run_id="run-alert-novel-host",
+            alert_context={"alert_id": "a-2", "target": {"host_alias": "lab-web-01"}},
+        )
+    )
+    assert probe.calls == []
+    novel_decisions = read_jsonl(novel_art.run_dir / "policy-decisions.jsonl")
+    assert any(
+        d["verdict"] == "ask" and "proposal_authored_under_taint_new_resource" in d["reasons"]
+        for d in novel_decisions
+    )
+
+    # 3. Proposal carrying T3-tainted arguments still asks with tainted_arguments_t3
+    monkeypatch.setattr(runner_module, "build_client", lambda **kwargs: T3ArgProposalModel())
+    t3_art = execute_run(
+        lab_environment.request(
+            objective="Scan lab-web-01.",
+            skill="port_scan",
+            target_alias="lab-web-01",
+            run_id="run-alert-t3-args",
+            alert_context={"alert_id": "a-3", "target": {"host_alias": "lab-web-01"}},
+        )
+    )
+    assert probe.calls == []
+    t3_decisions = read_jsonl(t3_art.run_dir / "policy-decisions.jsonl")
+    assert any(
+        d["verdict"] == "ask" and "tainted_arguments_t3" in d["reasons"]
+        for d in t3_decisions
+    )
+

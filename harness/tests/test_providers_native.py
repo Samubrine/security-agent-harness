@@ -265,3 +265,55 @@ def test_the_synthetic_provider_honours_a_port_window(fixtures_dir: Path) -> Non
     assert ports_for({"ports": "80"}) == [80]
     assert ports_for({"ports": str(unfiltered[0])}) == [unfiltered[0]]
     assert ports_for({"ports": "1-65535"}) == unfiltered
+
+
+def test_nmap_uses_unprivileged_connect_scan_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    captured: dict[str, object] = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = list(argv)
+        captured["shell"] = kwargs.get("shell")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=b'<?xml version="1.0"?><nmaprun scanner="nmap" args="nmap --unprivileged -sV -T4 -oX - 10.77.0.12"></nmaprun>',
+            stderr=b"Nmap version 7.95",
+        )
+
+    monkeypatch.setattr("harness.providers.native.nmap.shutil.which", lambda _: "/usr/bin/nmap")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    provider = NmapProvider()
+    res = provider.invoke(
+        request(
+            capability="service.enumerate",
+            target=grant(resource="net:10.77.0.12", alias="lab-web-02"),
+            args={"profile": "service_detection", "ports": "80,443"},
+        )
+    )
+    assert res.exit_status == "completed"
+    assert captured["shell"] is False
+    assert captured["argv"] == [
+        "nmap",
+        "--unprivileged",
+        "-sV",
+        "-T4",
+        "-oX",
+        "-",
+        "-p",
+        "80,443",
+        "10.77.0.12",
+    ]
+
+
+def test_cve_match_handles_legacy_igor_sysoev_nginx_cpe() -> None:
+    from harness.analysers.cve_match import VulnerabilitySnapshot, default_web_snapshot_path
+
+    snap = VulnerabilitySnapshot.load(default_web_snapshot_path())
+    hits = snap.match(["cpe:/a:igor_sysoev:nginx:1.18.0"])
+    cves = {hit["cve"] for hit in hits}
+    assert "CVE-2021-23017" in cves
+    assert "CVE-2019-20372" not in cves
+    assert all(hit["matched_cpe"] == "cpe:/a:igor_sysoev:nginx:1.18.0" for hit in hits)
