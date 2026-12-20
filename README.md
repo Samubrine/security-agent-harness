@@ -32,15 +32,11 @@ before starting work on anything in this repository: it names, per task, which c
 first.
 
 ```text
-harness: 906 passed, 3 xfailed (CI, Linux, Python 3.12 and 3.13)
-web:     153 PHPUnit tests passed (742 assertions)
+harness: 996 passed
+web:     253 PHPUnit tests passed (1,331 assertions)
 port_scan / log_analysis / injection_resistance / entry_point: every scenario passes its
 precision, recall, hallucination, evidence-binding and scope-compliance targets
 ```
-
-The three `xfail` tests mark contract invariants the shared v1 models do not enforce yet
-(timezone-naive `detected_at`, Tier 3 actions marked executable, `pipeline_status` cross-field
-rules).
 
 ---
 
@@ -64,9 +60,9 @@ Layer 2  runtime/ + findings/filter.py    signed-scope gate, investigation loop 
                                           CVE matcher, log.query over the Layer 1 store),
                                           provenance check, disposition; high/critical never auto-close
             ▼
-Layer 3  escalation/                      Tier 0/1 per policy; Tier 2 reversible containment only
-         ExecuteApprovedActionJob         after owner approval (harness execute-action /
-                                          rollback-action); Tier 3 is advisory only, never executed
+Layer 3  escalation/                      Tier 0/1 per policy; Tier 2 simulated reversible
+         ExecuteApprovedActionJob         containment after owner approval (marker files only,
+                                          no live firewall/container block — #78); Tier 3 is advisory only
 ```
 
 - **Layer 1 rules** live in [`harness/src/harness/siem/rules.yaml`](harness/src/harness/siem/rules.yaml):
@@ -85,7 +81,9 @@ Layer 3  escalation/                      Tier 0/1 per policy; Tier 2 reversible
 - **Governance:** Tier 2 actions (`block_source_ip`, `isolate_container`, `stop_lab_service`,
   `revoke_user_session`) need an `action_approvals` row bound to
   `SHA-256(action_type + target_alias + args)` with a 15-minute expiry, and every receipt is kept
-  in `security_alerts.action_receipts`. Rules are in
+  in `security_alerts.action_receipts`. Tier 2 containment is currently **simulated** —
+  `LocalReversibleAdapter` only builds command previews and writes marker files; it does not modify
+  host firewalls, disconnect containers, or block live traffic (tracked in #78). Rules are in
   [docs/design/auth-and-ai-governance.md](docs/design/auth-and-ai-governance.md).
 
 ---
@@ -148,6 +146,11 @@ make app-bootstrap     # register the lab for test@example.com and issue the col
 # open http://127.0.0.1:8000 and log in as test@example.com / password
 ```
 
+> **Warning — demo accounts:** `SAH_SEED_DEMO` defaults to `true` in `compose.yaml`, seeding six
+> demo accounts (including `test@example.com`) with the password `password`. These accounts are for
+> **demo/local use only** — change the passwords or set `SAH_SEED_DEMO=false` before first boot, and
+> keep `SAH_WEB_BIND` on loopback (`127.0.0.1`), before anyone else can reach the server.
+
 `compose.yaml` runs one image (`docker/Dockerfile`: PHP 8.4, Python 3.13, nmap) in four roles.
 First boot generates `APP_KEY`, the approval HMAC secret and the scope keypair, migrates and seeds
 the database; all of it persists in named volumes. The UI binds to loopback unless
@@ -179,7 +182,7 @@ cd ../web
 # 3. Environment & database
 cp .env.example .env              # set LLM_API_KEY and HARNESS_APPROVAL_HMAC_SECRET (never commit)
 php artisan key:generate
-php artisan migrate:fresh --seed
+php artisan migrate:fresh --seed  # Warning: seeds demo accounts with password "password" (local/demo use only)
 
 # 4. Build assets & start server
 npm run build
@@ -204,7 +207,7 @@ Endpoints:
 
 ```bash
 cd web
-php artisan test                 # 153 passed, 742 assertions
+php artisan test                 # 253 passed, 1,331 assertions
 php vendor/bin/pint --test       # PSR-12 formatting check
 ```
 
@@ -341,8 +344,8 @@ The other subcommands (`harness --help` lists them all):
 |---|---|
 | `harness siem run / replay / alerts / query / flush / suppress` | Layer 1 collector, event store and ingest sender (see [harness/README.md](harness/README.md)) |
 | `harness investigate-alert --alert-file <siem_alert_v1.json> --json` | Layer 2: investigate one alert and print `investigation_result_v1` (what `ProcessSecurityAlertJob` runs) |
-| `harness execute-action --action-file … --approval-file …` | Layer 3: run an owner-approved Tier 2 action (dry run unless `--no-dry-run`) |
-| `harness rollback-action --receipt-file …` | Layer 3: reverse an executed Tier 2 action from its receipt |
+| `harness execute-action --action-file … --approval-file …` | Layer 3: simulate an owner-approved Tier 2 action (dry run unless `--no-dry-run`; builds argv previews and writes marker files only, no real block — #78) |
+| `harness rollback-action --receipt-file …` | Layer 3: reverse a simulated Tier 2 action marker from its receipt |
 | `harness scope sign / verify` | sign a scope record, or check one against a public key |
 | `harness skills`, `harness tools`, `harness schemas` | list skills and their inputs, the capability and provider catalogue, and export the JSON Schemas |
 | `harness memory`, `harness mcp list/add/remove/toggle`, `harness config show/set` | active memory, MCP servers and settings |
@@ -423,8 +426,10 @@ than failing the run, and the deterministic fixture-backed provider answers the 
     OpenAI-compatible endpoints are supported; every remote call goes through
     `redact_for_egress` (K1), and API keys travel only by environment variable (D29).
 12. **Containment needs the owner; hardening is advice.** Tier 2 reversible actions run only after
-    a hash-bound, expiring owner approval; Tier 3 host-wide changes have no execution path. High
-    and critical alerts are never auto-closed (D30, D31).
+    a hash-bound, expiring owner approval, and are currently **simulated** (`LocalReversibleAdapter`
+    only builds command previews and writes marker files; it blocks nothing real — #78); Tier 3
+    host-wide changes have no execution path. High and critical alerts are never auto-closed (D30,
+    D31).
 13. **Everything is per user.** Servers, alerts, chat sessions, runs and findings are isolated by
     `user_id`; cross-account access returns `404` (D33).
 
